@@ -6,7 +6,9 @@
 
 set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+if [[ -z "${ANSIBLE_INVENTORY:-}" ]]; then
+    cd "$SCRIPT_DIR"
+fi
 
 # Defaults
 MODE=""
@@ -64,13 +66,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-INVENTORY="inventory_local.py"
-chmod +x "$INVENTORY"
+INVENTORY="${ANSIBLE_INVENTORY:-inventory_local.py}"
 
 run_one() {
     local m="$1" x="$2" c="$3" th="$4"
     echo "=== mode=$m transport=$x connections=$c threads=$th ==="
-    ansible-playbook -i "$INVENTORY" playbooks/bench_run.yml \
+    ansible-playbook -i "$INVENTORY" "$SCRIPT_DIR/playbooks/bench_run.yml" \
         -e "bench_mode=$m" \
         -e "bench_transport=$x" \
         -e "bench_connections=$c" \
