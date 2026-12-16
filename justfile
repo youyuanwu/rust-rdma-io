@@ -5,9 +5,15 @@
 # Single-threaded test runs avoid kernel resource contention (see README).
 export RUST_TEST_THREADS := "1"
 
+RDMA_ROOT := "."
+RESOURCE_GROUP := env("AZURE_RESOURCE_GROUP", "rdma-bench-rg")
+
 # List available recipes.
 default:
     @just --list
+
+import 'just/deps.just'
+import 'just/test.just'
 
 # Check that build-time RDMA dependencies are installed.
 check-deps:

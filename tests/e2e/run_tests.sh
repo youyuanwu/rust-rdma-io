@@ -6,7 +6,6 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
 
 PLAYBOOK=""
 EXTRA_ARGS=()
@@ -19,14 +18,22 @@ for arg in "$@"; do
     fi
 done
 
+if [[ -n "${ANSIBLE_INVENTORY:-}" && -z "$PLAYBOOK" ]]; then
+    echo "Specify a playbook for a custom inventory; the default suite installs software RXE." >&2
+    exit 1
+fi
+
 # Default playbook
 PLAYBOOK="${PLAYBOOK:-playbooks/run_tests.yml}"
 # Strip prefix if running from repo root
 PLAYBOOK="${PLAYBOOK#tests/e2e/}"
 
-INVENTORY="inventory_local.py"
-
-chmod +x "$INVENTORY"
+if [[ -z "${ANSIBLE_INVENTORY:-}" ]]; then
+    cd "$SCRIPT_DIR"
+elif [[ "$PLAYBOOK" == playbooks/* ]]; then
+    PLAYBOOK="$SCRIPT_DIR/$PLAYBOOK"
+fi
+INVENTORY="${ANSIBLE_INVENTORY:-inventory_local.py}"
 
 echo "=== Running RDMA E2E Tests ==="
 echo "Playbook: $PLAYBOOK"
@@ -38,7 +45,7 @@ echo ""
 
 # Check inventory
 echo "=== Inventory ==="
-./"$INVENTORY" --list | python3 -c "import sys,json; hosts=json.load(sys.stdin).get('vms',{}).get('hosts',[]); [print(f'  {h}') for h in hosts]" 2>/dev/null || echo "  No VMs found"
+ansible-inventory -i "$INVENTORY" --graph vms
 echo ""
 
 ansible-playbook -i "$INVENTORY" "$PLAYBOOK" -v "${EXTRA_ARGS[@]}"

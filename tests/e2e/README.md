@@ -1,6 +1,8 @@
 # E2E Tests with Ansible
 
-End-to-end tests that run against local QEMU/KVM VMs provisioned with Terraform.
+Run the Ansible playbooks on local QEMU/KVM VMs provisioned with Terraform
+or on [Azure Boost Guest RDMA VMs](azure/README.md). The local workflow
+does not require an Azure subscription or the Azure CLI.
 
 ## Prerequisites
 
@@ -78,6 +80,18 @@ See [docs/future/RdmaBenchmark.md](../../docs/future/RdmaBenchmark.md) for full 
 The `inventory_local.py` script reads VM IPs from libvirt DHCP leases.
 
 ## Remote / hardware hosts
+
+For Azure provisioning, inventory generation, and `just` recipes, see the
+[Azure guide](azure/README.md). The shell runners default to libvirt. To use
+a generated inventory instead, run from the repository root:
+
+```bash
+ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/test_connectivity.yml
+ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_bench.sh --mode rh2 --transport read-ring
+```
+
+With a custom inventory, specify a playbook explicitly: the default suite
+installs software RXE. Deploy the benchmark binaries before running a benchmark.
 
 The playbooks also work against non-libvirt hosts (e.g. cloud VMs with a real
 RoCEv2 NIC). Supply your own inventory with a `vms` group containing `vm1`
