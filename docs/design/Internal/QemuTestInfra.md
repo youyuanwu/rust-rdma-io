@@ -142,28 +142,13 @@ sets `LIBVIRT_DEFAULT_URI=qemu:///system` to see the VMs. User must be in the
 | Test orchestration | Shell scripts | Ansible playbooks |
 | Reproducibility | Depends on runner | Fully deterministic |
 
-## CI Integration (Future)
+## CI Integration
 
-### GitHub Actions (QEMU, no KVM)
+### GitHub Actions (QEMU/KVM)
 
-```yaml
-qemu-rdma-test:
-  runs-on: ubuntu-latest
-  timeout-minutes: 60
-  steps:
-    - uses: actions/checkout@v6
-    - name: Install QEMU, libvirt, Terraform, Ansible
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y qemu-kvm libvirt-daemon-system \
-            libvirt-clients libvirt-dev virtinst qemu-utils ansible
-        sudo systemctl start libvirtd
-    - uses: hashicorp/setup-terraform@v3
-    - run: ./tests/infra-local/scripts/start-vm.sh --no-kvm -y
-    - run: ./tests/e2e/run_tests.sh
-    - run: ./tests/infra-local/scripts/destroy-vm.sh -y
-      if: always()
-```
+The [CI workflow](../../../.github/workflows/ci.yml) checks for `/dev/kvm`
+and verifies libvirt supports KVM before provisioning both VMs. The job
+requires hardware acceleration; `--no-kvm` remains available for local runs.
 
 ### Self-Hosted Runner (KVM)
 

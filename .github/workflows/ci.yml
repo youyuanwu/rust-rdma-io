@@ -12,7 +12,6 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_TEST_THREADS: "1"
-  RUST_VERSION: "1.98.0"
 
 jobs:
   build-siw:
@@ -49,13 +48,11 @@ jobs:
           sudo ./scripts/unload-hw-rdma.sh
           sudo ./scripts/setup-siw.sh
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - name: Set up Rust and Cargo cache
+        uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: "${{ env.RUST_VERSION }}"
           components: clippy, rustfmt
-
-      # - uses: Swatinem/rust-cache@v2
+          cache: true
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -123,10 +120,10 @@ jobs:
           sudo ./scripts/unload-hw-rdma.sh
           sudo ./scripts/setup-rxe.sh
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - name: Set up Rust and Cargo cache
+        uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: "${{ env.RUST_VERSION }}"
+          cache: true
 
       - name: Build
         run: cargo build --all-targets
@@ -160,10 +157,10 @@ jobs:
 
       - uses: taiki-e/install-action@protoc
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - name: Set up Rust and Cargo cache
+        uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: "${{ env.RUST_VERSION }}"
+          cache: true
 
       - name: Build bench release
         run: cargo build -p rdma-io-bench --release
@@ -183,21 +180,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install QEMU, libvirt, and Ansible
+      - name: Install QEMU/KVM, libvirt, and Ansible
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 libvirt-daemon-system \
               libvirt-clients libvirt-dev virtinst qemu-utils ansible
+          sudo usermod -aG kvm libvirt-qemu
           sudo systemctl start libvirtd
           sudo usermod -aG libvirt $USER
+
+      - name: Verify KVM acceleration
+        run: |
+          if [ ! -c /dev/kvm ]; then
+            echo "::error::This runner does not expose /dev/kvm."
+            exit 1
+          fi
+          sg libvirt -c "virsh -c qemu:///system domcapabilities --virttype kvm" > /dev/null
 
       - uses: hashicorp/setup-terraform@v4
 
       - name: Generate SSH key
         run: ssh-keygen -t rsa -f ~/.ssh/id_rsa -N "" -q
 
-      - name: Deploy RDMA VMs
-        run: sg libvirt -c "./tests/infra-local/scripts/start-vm.sh --no-kvm -y"
+      - name: Deploy RDMA VMs with KVM
+        run: sg libvirt -c "./tests/infra-local/scripts/start-vm.sh -y"
 
       - name: Wait for VMs to be ready
         run: |
