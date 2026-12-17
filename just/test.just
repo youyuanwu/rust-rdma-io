@@ -35,6 +35,7 @@ CM_REPRO_PLAYBOOK := PLAYBOOKS / "perftest_cm_repro.yml"
 # Benchmark deploy / run playbooks.
 DEPLOY_BENCH_PLAYBOOK := PLAYBOOKS / "deploy_bench.yml"
 RUN_BENCH_PLAYBOOK := PLAYBOOKS / "bench_run.yml"
+COLLECTOR := RDMA_ROOT / "tests/benchv3/collect.py"
 
 # Playbook that builds the rdma-io integration tests and runs them on an RDMA host.
 UNIT_TEST_PLAYBOOK := PLAYBOOKS / "run_unit_tests.yml"
@@ -191,64 +192,18 @@ run-bench *ARGS: inventory
     for kv in {{ARGS}}; do extra+=(-e "bench_${kv}"); done
     ansible-playbook -i {{quote(INVENTORY)}} {{RUN_BENCH_PLAYBOOK}} "${extra[@]}"
 
+# Collect hardware-sized sweeps. Preview offline: just bench-collect dry_run=true vcpus=8
+[positional-arguments]
+bench-collect *ARGS:
+    @python3 {{quote(COLLECTOR)}} --inventory {{quote(env("ANSIBLE_INVENTORY", INVENTORY))}} --output {{quote(BENCH_OUT)}} "$@"
+
 # Compare modes and transports. `cpus` sets both connections and worker threads.
 # TCP runs once regardless of transport. `in_flight` applies to rh2 and tcp, not rh3.
 # Between runs, wait `settle` seconds or reboot both VMs with `reboot_between=true`.
 # Example: just bench-matrix "rh2 tcp" "read-ring" 1
+[positional-arguments]
 bench-matrix modes="rh2 rh3 tcp" transports="send-recv read-ring credit-ring" cpus="8" duration="10" payload="64" require_mw="false" settle="15" reboot_between="false" in_flight="1": inventory
-    #!/usr/bin/env bash
-    set -euo pipefail
-    mkdir -p {{quote(BENCH_OUT)}}
-    count=0
-    failed=()
-    first=1
-    run_one() {
-      local m="$1" x="$2"
-      # Between combos (not before the first), let the NIC recover. Precedence:
-      # reboot (reliable clean NIC at high cpus) > idle `settle`.
-      if [ "$first" -eq 0 ]; then
-        if [ "{{reboot_between}}" = "true" ]; then
-          echo "--- rebooting both VMs before next combo (clean NIC) ---"
-          ansible vms -i {{quote(INVENTORY)}} -b -m reboot
-          sleep 5   # let RDMA come up after SSH is back
-        elif [ "{{settle}}" -gt 0 ]; then
-          echo "--- settling {{settle}}s before next combo ---"
-          sleep {{settle}}
-        fi
-      fi
-      first=0
-      echo "=== mode=$m transport=$x connections={{cpus}} threads={{cpus}} in_flight={{in_flight}} duration={{duration}} payload={{payload}} require_mw={{require_mw}} ==="
-      if ansible-playbook -i {{quote(INVENTORY)}} {{RUN_BENCH_PLAYBOOK}} \
-        -e "bench_out_dir={{BENCH_OUT}}" \
-        -e "bench_mode=$m" \
-        -e "bench_transport=$x" \
-        -e "bench_require_mw={{require_mw}}" \
-        -e "bench_connections={{cpus}}" \
-        -e "bench_threads={{cpus}}" \
-        -e "bench_in_flight={{in_flight}}" \
-        -e "bench_duration={{duration}}" \
-        -e "bench_payload={{payload}}"; then
-        count=$((count + 1))
-      else
-        echo "!!! FAILED: mode=$m transport=$x" >&2
-        failed+=("$m/$x")
-      fi
-    }
-    for m in {{modes}}; do
-      if [ "$m" = "tcp" ]; then
-        # TCP baseline has no RDMA transport — run once.
-        run_one tcp tcp
-      else
-        for x in {{transports}}; do
-          run_one "$m" "$x"
-        done
-      fi
-    done
-    echo "=== matrix complete: $count run(s); results in {{BENCH_OUT}}/bench-*.json ==="
-    if [ ${#failed[@]} -gt 0 ]; then
-      echo "=== ${#failed[@]} combo(s) failed: ${failed[*]} ===" >&2
-      exit 1
-    fi
+    @python3 {{quote(COLLECTOR)}} --inventory {{quote(INVENTORY)}} --output {{quote(BENCH_OUT)}} --legacy bench "$@"
 
 # Sweep the direct transport-level echo benchmark (`--mode echo`) across
 # transports x in-flight depths. Unlike bench-matrix, `tcp` here is a *transport*
@@ -264,57 +219,16 @@ bench-matrix modes="rh2 rh3 tcp" transports="send-recv read-ring credit-ring" cp
 # Examples:
 #   just echo-matrix                                   # default sweep at 8x8
 #   just echo-matrix "send-recv tcp" "1 8 32" 8 10 1024
+[positional-arguments]
 echo-matrix transports="send-recv read-ring credit-ring tcp" in_flights="1 4 16 64" cpus="8" duration="10" payload="64" mw_fallback="true" settle="15" reboot_between="false" ring_queue_depth="0": inventory
+    @python3 {{quote(COLLECTOR)}} --inventory {{quote(INVENTORY)}} --output {{quote(BENCH_OUT)}} --legacy echo "$@"
+
+# Summarize flat results with charts, or regenerate a collection's CSV and Markdown.
+bench-report collection="":
     #!/usr/bin/env bash
     set -euo pipefail
-    mkdir -p {{quote(BENCH_OUT)}}
-    count=0
-    failed=()
-    first=1
-    run_one() {
-      local x="$1" nf="$2"
-      # Between combos (not before the first), let the NIC recover. Precedence:
-      # reboot (reliable clean NIC at high cpus) > idle `settle`.
-      if [ "$first" -eq 0 ]; then
-        if [ "{{reboot_between}}" = "true" ]; then
-          echo "--- rebooting both VMs before next combo (clean NIC) ---"
-          ansible vms -i {{quote(INVENTORY)}} -b -m reboot
-          sleep 5   # let RDMA come up after SSH is back
-        elif [ "{{settle}}" -gt 0 ]; then
-          echo "--- settling {{settle}}s before next combo ---"
-          sleep {{settle}}
-        fi
-      fi
-      first=0
-      echo "=== mode=echo transport=$x in_flight=$nf connections={{cpus}} threads={{cpus}} duration={{duration}} payload={{payload}} mw_fallback={{mw_fallback}} ring_queue_depth={{ring_queue_depth}} ==="
-      if ansible-playbook -i {{quote(INVENTORY)}} {{RUN_BENCH_PLAYBOOK}} \
-        -e "bench_out_dir={{BENCH_OUT}}" \
-        -e "bench_mode=echo" \
-        -e "bench_transport=$x" \
-        -e "bench_in_flight=$nf" \
-        -e "bench_mw_fallback={{mw_fallback}}" \
-        -e "bench_connections={{cpus}}" \
-        -e "bench_threads={{cpus}}" \
-        -e "bench_duration={{duration}}" \
-        -e "bench_ring_queue_depth={{ring_queue_depth}}" \
-        -e "bench_payload={{payload}}"; then
-        count=$((count + 1))
-      else
-        echo "!!! FAILED: transport=$x in_flight=$nf" >&2
-        failed+=("$x/if$nf")
-      fi
-    }
-    for x in {{transports}}; do
-      for nf in {{in_flights}}; do
-        run_one "$x" "$nf"
-      done
-    done
-    echo "=== echo matrix complete: $count run(s); results in {{BENCH_OUT}}/bench-echo-*.json ==="
-    if [ ${#failed[@]} -gt 0 ]; then
-      echo "=== ${#failed[@]} combo(s) failed: ${failed[*]} ===" >&2
-      exit 1
+    if [[ -n {{quote(collection)}} ]]; then
+        python3 {{quote(COLLECTOR)}} --report {{quote(collection)}}
+    else
+        python3 {{quote(E2E / "summarize-bench.py")}} -i {{quote(BENCH_OUT)}} -o {{quote(BENCH_OUT / "bench-report.md")}}
     fi
-
-# Summarize all build/bench/bench-*.json results into a Markdown report with charts.
-bench-report:
-    python3 {{E2E}}/summarize-bench.py -i {{quote(BENCH_OUT)}} -o {{quote(BENCH_OUT / "bench-report.md")}}

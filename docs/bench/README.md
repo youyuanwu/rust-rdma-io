@@ -29,8 +29,13 @@ the directory is organized so results scale across **hardware environments** and
 | Environment | Hardware / NIC era | Scoreboard | Environment README |
 |---|---|---|---|
 | **azure-mana-rocev2** | Azure MANA RoCEv2, 64-vCPU E-series VMs | [▶ scoreboard](azure-mana-rocev2/scoreboard.md) | [README](azure-mana-rocev2/README.md) |
+| **azure-mana-rocev2-small** | Azure MANA RoCEv2, one physical core per VM | [▶ scoreboard](azure-mana-rocev2-small/scoreboard.md) | [README](azure-mana-rocev2-small/README.md) |
 
 ## Adding results / a new environment
+
+Use the [hardware-sized collector](../../tests/e2e/README.md#hardware-sized-benchmark-collection)
+to plan sweeps, archive repeated samples and generate a per-run comparison report.
+Keep different hardware configurations in separate environment scoreboards.
 
 See the [collection protocol](collection.md) for the full workflow. In brief:
 

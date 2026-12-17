@@ -1,0 +1,161 @@
+"""Report archived peak sweeps without mixing configurations or repetitions."""
+
+import csv
+import json
+import math
+from collections import defaultdict
+from pathlib import Path
+
+import grid
+
+
+def read_sample(path, point):
+    data = json.loads(path.read_text())
+    expected = {k: point[k] for k in ("mode", "transport", "connections", "threads", "in_flight")}
+    expected.update(payload_bytes=point["payload"], duration_secs=point["duration"], errors=0)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a benchmark result")
+    for key, value in expected.items():
+        if data.get(key) != value:
+            raise ValueError(f"{path}: expected {key}={value}, got {data.get(key)}")
+    latency = data.get("latency_us")
+    if not isinstance(latency, dict):
+        raise ValueError(f"{path}: missing latency_us")
+    for key in ("throughput_rps", "total_requests", "p50", "p99",
+                "cpu_seconds", "cpu_us_per_op", "peak_rss_kb"):
+        if key in ("cpu_seconds", "cpu_us_per_op", "peak_rss_kb") and key not in data:
+            continue
+        value = latency.get(key) if key in ("p50", "p99") else data.get(key)
+        if (not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0
+                or (key in ("throughput_rps", "total_requests") and value == 0)):
+            raise ValueError(f"{path}: invalid {key}={value}")
+    return data
+
+
+def metric(value, decimals=1):
+    return "n/r" if value is None else f"{value:.{decimals}f}"
+
+
+def ratios(row, baseline, peak):
+    def ratio(a, b, percent=False):
+        if a is None or not b:
+            return "n/r"
+        r = a / b
+        if percent:
+            return metric(r * 100, 1 if r < 0.1 else 0) + "%"
+        return metric(r, 2 if r < 0.1 else 1) + "x"
+
+    if row["transport"] == "tcp":
+        return ["-", "-", "baseline"]
+    return [ratio(baseline.get("cpu_us_per_op"), row["cpu_us_per_op"]),
+            ratio(row["p99_us"], baseline.get("p99_us")),
+            ratio(row["throughput_rps"], peak.get("throughput_rps"), True)]
+
+
+def board(title, rows, characterization=False):
+    def config(r):
+        return (r["threads"], r["connections"], r["in_flight"])
+
+    if characterization:
+        fixed = min(map(config, rows))
+        rows = [r for r in rows if config(r) == fixed]
+    baseline = {}
+    peaks = {}
+    for row in sorted(rows, key=lambda r: r["throughput_rps"]):
+        peaks[row["transport"]] = row
+        if row["transport"] == "tcp":
+            baseline[config(row)] = row
+    lines = [f"## {title}", "",
+             "| transport | peak throughput | CPU/op | cores@peak | p99 | CPU-effx | p99x | tput% |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    configs = []
+    for transport in ("send-recv", "read-ring", "credit-ring", "tcp"):
+        if transport not in peaks:
+            lines.append(f"| {transport} | pending | - | - | - | - | - | - |")
+            continue
+        r = peaks[transport]
+        comparison = ratios(r, baseline.get(config(r), {}), peaks.get("tcp", {}))
+        lines.append(f"| {transport} | {r['throughput_rps']:.1f} | {metric(r['cpu_us_per_op'], 3)} "
+                     f"| {metric(r['cores'], 3)} | {r['p99_us']} | {' | '.join(comparison)} |")
+        configs.append(f"{transport}: {r['mode']} {config(r)} [{r['sample']}]")
+    lines += ["", "Configs (threads, connections, in-flight): " + "; ".join(configs), "",
+              "| transport | mode | config | throughput | CPU/op | cores | p50 | p99 | peak RSS MiB | Gbps | vs matched TCP | sample |",
+              "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|"]
+    for r in rows:
+        matched = baseline.get(config(r), {})
+        comparison = " / ".join(ratios(r, matched, matched))
+        rss = r["peak_rss_kb"]
+        rate = f"{r['throughput_rps']:.1f}"
+        if r is peaks[r["transport"]]:
+            rate = f"**{rate}**"
+        lines.append(f"| {r['transport']} | {r['mode']} | {config(r)} | {rate} "
+                     f"| {metric(r['cpu_us_per_op'], 3)} | {metric(r['cores'], 3)} "
+                     f"| {r['p50_us']} | {r['p99_us']} | {metric(rss / 1024 if rss is not None else None)} "
+                     f"| {r['gbps']:.3f} | {comparison} | {r['sample']} |")
+    return lines + [""]
+
+
+def report(directory: Path):
+    config = json.loads((directory / "config.json").read_text())
+    status = json.loads((directory / "status.json").read_text())
+    if "error" in status:
+        raise ValueError(f"incomplete collection: {status['error']}")
+    skipped = set(status["skipped"])
+    groups = defaultdict(list)
+    rows = []
+    for index, point in enumerate(config["points"]):
+        if index in skipped:
+            continue
+        for repeat in range(1, config["settings"]["repeats"] + 1):
+            sample = f"{index:05d}-{repeat}"
+            r = read_sample(directory / "results" / f"{sample}.json", point)
+            scenario = grid.scenario_of(r["mode"], r["transport"])
+            cpu = r.get("cpu_seconds")
+            row = dict(sample=sample, scenario=scenario, mode=r["mode"], transport=r["transport"],
+                       connections=r["connections"], threads=r["threads"], in_flight=r["in_flight"],
+                       payload_bytes=r["payload_bytes"], total_requests=r["total_requests"], errors=r["errors"],
+                       throughput_rps=r["throughput_rps"], cpu_us_per_op=r.get("cpu_us_per_op"),
+                       cores=cpu / r["duration_secs"] if cpu is not None else None,
+                       p50_us=r["latency_us"]["p50"], p99_us=r["latency_us"]["p99"],
+                       peak_rss_kb=r.get("peak_rss_kb"), gbps=r["throughput_rps"] * r["payload_bytes"] * 8e-9)
+            groups[scenario, r["payload_bytes"]].append(row)
+            rows.append(row)
+    if not rows:
+        raise ValueError("no completed samples")
+    with (directory / "summary.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    lines = ["# RDMA vs TCP", "", f"- **Date:** {config['date']}",
+             f"- **Environment:** [{directory.parent.name}](environment.json)",
+             f"- **Commit:** `{config['commit']}`", f"- **Command:** `{config['command']}`",
+             f"- {len(rows)} samples; {len(skipped)} points skipped after saturation. [Plan](config.json)", "",
+             "Peak = fastest recorded sample; CPU/op and latency in us, rates in req/s. "
+             "CPU and p99 ratios use the same threads, connections and depth. "
+             "Summary tput% compares peaks; detail compares matched rates. "
+             "Missing matches are n/r. Pending = not collected.", "",
+             "## Coverage", "", "| workload | send-recv | read-ring | credit-ring | TCP |",
+             "|---|---|---|---|---|"]
+    boards = []
+    for scenario in grid.SCENARIOS:
+        payloads = sorted(set(grid.PAYLOADS) | {p for s, p in groups if s == scenario})
+        for payload in payloads:
+            group = groups[scenario, payload]
+            title = f"{scenario} {payload} B"
+            paths = {r["transport"] for r in group}
+            cells = ["collected" if t in paths else "pending"
+                     for t in ("send-recv", "read-ring", "credit-ring", "tcp")]
+            lines.append(f"| {title} | {' | '.join(cells)} |")
+            if group:
+                boards.extend(board(title, group))
+            if scenario == "grpc" and payload == 64:
+                lines.append(f"| grpc CPU and memory | {' | '.join(cells)} |")
+                if group:
+                    boards.extend(board("grpc CPU and memory (fixed configuration)", group, True))
+            elif payload == 64:
+                for path in grid.paths_for(scenario):
+                    if path.mode.endswith(("-busy", "-park")):
+                        state = "collected" if any(r["mode"] == path.mode for r in group) else "pending"
+                        lines.append(f"| {path.mode} | N/A | {state} | N/A | {cells[-1]} |")
+    (directory / "report.md").write_text("\n".join(lines + [""] + boards))
+    print(f"Report: {directory / 'report.md'}")

@@ -1,4 +1,16 @@
 ---
+- name: Check memory headroom before a collection sample
+  hosts: vm1:vm2
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require available memory on both hosts
+      ansible.builtin.command: awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo
+      register: available_mb
+      changed_when: false
+      failed_when: available_mb.rc != 0 or available_mb.stdout | int < bench_min_available_mb | int
+      when: bench_min_available_mb is defined
+
 - name: Start Benchmark Server
   hosts: vm1
   tasks:
