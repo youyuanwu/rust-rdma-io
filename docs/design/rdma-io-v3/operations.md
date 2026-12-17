@@ -65,11 +65,13 @@ via `ibv_post_send` or `ibv_post_recv`, not through a driver submission queue:
 | Entry point | When does it post? | What does the caller get? |
 |---|---|---|
 | `qp.submit(op).await` or `qp.read(...).await` | When polled and capacity is available | The operation's typed output, including any buffer |
-| `qp.try_submit(op)` | Before returning success; never waits | A `Submitted<Op>` future, or the unposted operation with `Full` or a specific error |
+| `qp.try_submit(op)` | Before returning success; never waits | A `Submitted<Op>` future or `PostError<Op>` |
 
 `Submitted<Op>` gives one caller the right to collect a result. It can be ready
 on its first poll. An immediate posting failure returns the operation without
-leaving a ticket or reservation behind. Never report `Full` for work that
+leaving a ticket or reservation behind. `PostError::Rejected(error, op)`
+returns the unposted input, including on `Error::WouldBlock`. A
+`PostError::Fault(error)` closes the QP without returning an input that
 may already have reached the NIC.
 
 If only [uncollected results](resources.md#backpressure) prevent progress,
@@ -96,8 +98,8 @@ buffer's protection domain and 32-bit SGE length before admission. SEND
 uses the selected payload; RECV uses the full writable view. Each call
 posts one WR with a stack-local SGE, or no SGE for an empty range. No
 `.await` separates registry installation, the verbs call and confirmation.
-The waiting path waits for admission and produces a ticket; the higher-level
-`submit` API will also await that ticket.
+The waiting path waits for admission and produces a ticket; the public
+`submit` API also awaits that ticket.
 
 When verbs returns an error and `bad_wr` identifies the sole WR, roll
 back the route and preserve the provider error and operation. A missing
@@ -109,7 +111,7 @@ Never retry such a request or treat provider `ENOMEM` as queue saturation.
 
 1. **Admit.** Validate the protection domain, access flags, lengths and
    local/remote bounds. Check the [resource budgets](resources.md) before
-   posting. Wait for capacity or return `Full` according to the entry point.
+   posting. Wait for capacity or return `Error::WouldBlock` according to the entry point.
 2. **Post.** Coordinate competing posters and close on each QP. Before
    calling verbs, publish a bounded routing entry with a generation-tagged
    `wr_id` and retain the [operation resources](operation-ownership.md).

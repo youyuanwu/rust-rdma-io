@@ -17,7 +17,7 @@ setup; do not require optional features for unrelated operations.
 all required capacity and post directly on the calling thread. Reject
 impossible requests immediately. On temporary exhaustion:
 
-- `try_submit` returns `Full` with the unposted operation. It never registers
+- `try_submit` returns `Error::WouldBlock` with the unposted operation. It never registers
   a waiter, waits for the driver or polls a CQ to make room.
 - `submit` keeps the operation and buffer in the application future. The
   capacity manager records only the waiter's waker and resource needs.
@@ -44,7 +44,7 @@ outstanding work.
 
 Unlike a staged io_uring submission, a posted RDMA request cannot be made
 to free queue space by flushing submissions. The driver reaps completions.
-Do not spin, retry provider errors as `Full` or introduce an overflow queue.
+Do not spin, retry provider errors as `Error::WouldBlock` or introduce an overflow queue.
 
 ## Capacity lifetime
 

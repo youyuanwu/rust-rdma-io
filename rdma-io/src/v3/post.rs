@@ -5,19 +5,23 @@ use std::{fmt, ptr};
 
 use rdma_io_sys::{ibv_recv_wr, ibv_send_wr, rdma_wrap_ibv_post_recv, rdma_wrap_ibv_post_send};
 
+use super::cm::VerbsQp;
 use super::op::private::{Direction, Prepared};
 use super::registry::{Limits, Posting, Registry};
 use super::{Operation, Submitted};
 use crate::pd::ProtectionDomain;
-use crate::qp::QueuePair;
 use crate::wc::WorkCompletion;
 use crate::wr::{RecvWr, SendFlags, SendWr, WrOpcode};
 use crate::{Error, Result};
 
-pub(super) enum PostError<Op> {
+/// Immediate submission failure. Only `Rejected` is safe to retry.
+#[derive(thiserror::Error)]
+pub enum PostError<Op> {
     /// Admission failed or the provider identified this WR as unposted.
+    #[error("operation rejected: {0}")]
     Rejected(Error, Op),
     /// The driver must supervise a fault; the input cannot be returned for retry.
+    #[error("posting fault: {0}")]
     Fault(Error),
 }
 
@@ -46,13 +50,13 @@ pub(super) trait Target: Send + Sync {
     unsafe fn post_recv(&self, wr: &mut ibv_recv_wr, bad: &mut *mut ibv_recv_wr) -> i32;
 }
 
-impl Target for QueuePair {
+impl Target for VerbsQp {
     fn qp_num(&self) -> u32 {
         self.qp_num()
     }
 
     fn pd(&self) -> &ProtectionDomain {
-        &self._pd
+        self.pd()
     }
 
     unsafe fn post_send(&self, wr: &mut ibv_send_wr, bad: &mut *mut ibv_send_wr) -> i32 {
@@ -69,10 +73,6 @@ pub(super) struct Submitter<Q> {
     pub(super) registry: Registry,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "public QP operations await connection setup")
-)]
 impl<Q: Target> Submitter<Q> {
     pub(super) fn new(qp: Q, send: Limits, recv: Limits) -> Self {
         Self {
@@ -183,6 +183,7 @@ impl<Q> Submitter<Q> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qp::QueuePair;
     use crate::v3::{PoolConfig, RdmaBuf, RdmaBufMut, RegisteredBuf, RegisteredBufPool, op};
     use futures::FutureExt;
     use rdma_io_sys::ibv_sge;
@@ -293,7 +294,7 @@ mod tests {
         let recv_cq = ctx.create_cq(16).unwrap();
         let qp = loopback_qp(&pd, &send_cq, &recv_cq);
         let mut driver = CompletionDriver::new(send_cq, recv_cq).unwrap();
-        let submitter = driver.attach(qp, LIMITS, LIMITS).unwrap();
+        let submitter = driver.attach(VerbsQp::Raw(qp), LIMITS, LIMITS).unwrap();
         let mut dst = RegisteredBuf::register(&pd, vec![0; 64]).unwrap();
         dst.set_len(0).unwrap();
         let src = RegisteredBuf::register(&pd, b"-ping-".to_vec()).unwrap();
@@ -339,7 +340,10 @@ mod tests {
                     .await
                     .unwrap();
                 let submitter = endpoint.submitter.upgrade().unwrap();
-                connect_loopback(&submitter.qp, &pd);
+                let VerbsQp::Raw(qp) = &submitter.qp else {
+                    panic!("expected raw loopback QP");
+                };
+                connect_loopback(qp, &pd);
                 for payload in [b"ping", b"pong"] {
                     let src = RegisteredBuf::register(&pd, payload.to_vec()).unwrap();
                     let dst = RegisteredBuf::register(&pd, vec![0; 16]).unwrap();

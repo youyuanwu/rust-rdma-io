@@ -544,9 +544,9 @@ impl CmId {
 pub struct CmQueuePair {
     qp: *mut ibv_qp,
     cm_id_raw: Option<NonNull<rdma_cm_id>>,
-    _pd: Arc<ProtectionDomain>,
-    _send_cq: Option<Arc<CompletionQueue>>,
-    _recv_cq: Option<Arc<CompletionQueue>>,
+    pub(crate) _pd: Arc<ProtectionDomain>,
+    pub(crate) _send_cq: Option<Arc<CompletionQueue>>,
+    pub(crate) _recv_cq: Option<Arc<CompletionQueue>>,
 }
 
 // Safety: ibv_qp is thread-safe (protected by internal locking in libibverbs).
@@ -566,8 +566,7 @@ impl CmQueuePair {
         };
         // Safety: QP was created by rdma_create_qp on this CM ID. The retained
         // PD/CQ Arcs and the caller's owning CmId remain alive for this call.
-        // rdma_destroy_qp synchronously consumes that QP. Once it returns, no
-        // HCA work owned by this QP can access its formerly posted MRs.
+        // This is not a substitute for draining outstanding work requests.
         unsafe { rdma_destroy_qp(cm_id_raw.as_ptr()) };
     }
 

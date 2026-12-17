@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::cm::VerbsQp as QueuePair;
 use super::op::private::Direction;
 use super::post::Submitter;
 use super::registry::Limits;
 use crate::cq::CompletionQueue;
-use crate::qp::QueuePair;
 use crate::wc::WorkCompletion;
 use crate::{Error, Result};
 
@@ -78,7 +78,8 @@ impl CompletionDriver {
         send: Limits,
         recv: Limits,
     ) -> Result<Arc<Submitter<QueuePair>>> {
-        if !Arc::ptr_eq(&qp._send_cq, &self.send.cq) || !Arc::ptr_eq(&qp._recv_cq, &self.recv.cq) {
+        let (sq, rq) = qp.cqs();
+        if !Arc::ptr_eq(sq, &self.send.cq) || !Arc::ptr_eq(rq, &self.recv.cq) {
             return Err(Error::InvalidArg("QP uses a different CQ pair".into()));
         }
         self.insert(Submitter::new(qp, send, recv))
@@ -145,9 +146,16 @@ impl<C, Q> CompletionDriver<C, Q> {
 }
 
 impl<C: PollCq, Q> CompletionDriver<C, Q> {
+    pub(super) fn sweep(&mut self) -> Result<usize> {
+        self.sweep_with(|_, error| Err(error))
+    }
+
     /// Poll each direction once. Even after a fault, account for all CQEs
     /// already removed from hardware and make progress on the other CQ.
-    pub(super) fn sweep(&mut self) -> Result<usize> {
+    pub(super) fn sweep_with(
+        &mut self,
+        mut fail_qp: impl FnMut(u32, Error) -> Result<()>,
+    ) -> Result<usize> {
         let mut total = 0;
         let mut fault = None;
         for direction in [Direction::Recv, Direction::Send] {
@@ -186,6 +194,12 @@ impl<C: PollCq, Q> CompletionDriver<C, Q> {
                     }
                 };
                 tracing::error!(qp_num, ?direction, wr_id = wc.wr_id(), %error, "CQ routing fault");
+                if !self.stopped {
+                    if let Err(error) = fail_qp(qp_num, error) {
+                        fault.get_or_insert(error);
+                    }
+                    continue;
+                }
                 fault.get_or_insert(error);
             }
         }
@@ -298,7 +312,16 @@ mod tests {
         flush.inner.status = rdma_io_sys::IBV_WC_WR_FLUSH_ERR;
         flush.inner.vendor_err = 77;
         driver.send.cq.entries.extend([wc1, wc1, wc2, flush]);
-        assert!(matches!(driver.sweep(), Err(Error::ConnectionFault(_))));
+        let mut faults = Vec::new();
+        let count = driver
+            .sweep_with(|number, error| {
+                assert!(matches!(error, Error::ConnectionFault(_)));
+                faults.push(number);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(faults, [1]);
         assert_eq!(first.now_or_never().unwrap().0.unwrap(), 10);
         assert_eq!(second.now_or_never().unwrap().0.unwrap(), 20);
         assert!(matches!(

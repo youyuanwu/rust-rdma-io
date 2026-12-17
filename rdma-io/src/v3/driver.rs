@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::poll_fn;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
@@ -11,15 +12,17 @@ use std::task::{Context, Poll};
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
 
-use super::Reactor;
+use super::cm::{Connection, Resolving, Source, VerbsQp};
 use super::completion::{CompletionDriver, fd::FdCompletion};
 use super::events::{DeviceEvents, Watch};
 use super::op::private::Direction;
 use super::post::Submitter;
+use super::qp::Lifecycle;
 use super::registry::Limits;
+use super::{CloseReason, PreparedQueuePair, QueuePair, Reactor};
 use crate::device;
 use crate::pd::ProtectionDomain;
-use crate::qp::{QpInitAttr, QueuePair};
+use crate::qp::QpInitAttr;
 use crate::wr::QpType;
 use crate::{Error, Result};
 
@@ -77,7 +80,9 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
     /// Build an unspawned driver. Once running, v3 owns consumption of this
     /// context's asynchronous device events and sets its async fd nonblocking.
     /// Drivers sharing a context coordinate automatically. Do not concurrently
-    /// retrieve events from that context outside v3.
+    /// retrieve events from that context outside v3. For CM connections use
+    /// [`crate::cm::RdmaCmDeviceList::context_by_name`], not a separately
+    /// opened verbs context, even for the same device.
     pub fn build(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, RdmaDriver)> {
         let events = DeviceEvents::new(&ctx);
         let shared = match self.mode {
@@ -102,6 +107,8 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
             ctx,
             reactor: self.reactor,
             shared,
+            listeners: Vec::new(),
+            resolving: Vec::new(),
             routes: HashMap::new(),
             quarantined: false,
             rx,
@@ -112,19 +119,65 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
     }
 }
 
-const RUNNING: u8 = 0;
+pub(super) const RUNNING: u8 = 0;
 const GRACEFUL: u8 = 1;
 const ABORT: u8 = 2;
+const SETUP_BUDGET: usize = 32;
+
+struct Setup {
+    owner: mpsc::UnboundedSender<Control>,
+    reply: oneshot::Sender<Result<Endpoint>>,
+}
 
 enum Control {
+    #[cfg(test)]
     Create {
         pd: Arc<ProtectionDomain>,
         attr: QpInitAttr,
-        owner: mpsc::UnboundedSender<Control>,
-        reply: oneshot::Sender<Result<Endpoint>>,
+        setup: Setup,
     },
-    Release(Weak<Submitter<QueuePair>>),
+    Listen {
+        addr: SocketAddr,
+        accepts: mpsc::UnboundedReceiver<Setup>,
+        reply: oneshot::Sender<Result<SocketAddr>>,
+    },
+    Resolve(SocketAddr, Setup),
+    Establish {
+        qp: Weak<Submitter<VerbsQp>>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Wake,
+}
+
+const EXITED: Error = Error::ConnectionFault("driver exited");
+const SHUTDOWN: Error = Error::ConnectionFault("driver shutting down");
+
+/// A bound RC listener. Dropping it does not affect previously accepted QPs.
+pub struct Listener {
+    addr: SocketAddr,
+    driver: DriverHandle,
+    accepts: mpsc::UnboundedSender<Setup>,
+}
+
+impl Listener {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Wait for a request and create its QP without starting the handshake.
+    pub async fn prepare_accept(&self) -> Result<PreparedQueuePair> {
+        let (setup, rx) = self.driver.setup()?;
+        self.accepts
+            .unbounded_send(setup)
+            .map_err(|_| Error::ConnectionFault("listener closed"))?;
+        rx.await
+            .map_err(|_| self.driver.setup_error())?
+            .map(PreparedQueuePair)
+    }
+
+    pub async fn accept(&self) -> Result<QueuePair> {
+        self.prepare_accept().await?.connect().await
+    }
 }
 
 /// Cloneable control handle. Requests are idempotent; abort overrides shutdown.
@@ -152,50 +205,131 @@ impl DriverHandle {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "internal setup for the forthcoming connection API"
-        )
-    )]
+    fn setup_error(&self) -> Error {
+        if self.shutdown.load(Ordering::Acquire) == RUNNING {
+            EXITED
+        } else {
+            SHUTDOWN
+        }
+    }
+
+    fn setup(&self) -> Result<(Setup, oneshot::Receiver<Result<Endpoint>>)> {
+        if self.shutdown.load(Ordering::Acquire) != RUNNING {
+            return Err(SHUTDOWN);
+        }
+        let (reply, rx) = oneshot::channel();
+        Ok((
+            Setup {
+                owner: self.tx.clone(),
+                reply,
+            },
+            rx,
+        ))
+    }
+
+    /// Bind an RC listener. Port zero requests an ephemeral CM port.
+    pub async fn listen(&self, addr: SocketAddr) -> Result<Listener> {
+        if self.shutdown.load(Ordering::Acquire) != RUNNING {
+            return Err(SHUTDOWN);
+        }
+        let (tx, accepts) = mpsc::unbounded();
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .unbounded_send(Control::Listen {
+                addr,
+                accepts,
+                reply,
+            })
+            .map_err(|_| EXITED)?;
+        let addr = rx.await.map_err(|_| self.setup_error())??;
+        Ok(Listener {
+            addr,
+            driver: self.clone(),
+            accepts: tx,
+        })
+    }
+
+    /// Resolve the peer and create an RC QP ready for preposted receives.
+    pub async fn prepare_connect(&self, addr: SocketAddr) -> Result<PreparedQueuePair> {
+        let (setup, rx) = self.setup()?;
+        self.tx
+            .unbounded_send(Control::Resolve(addr, setup))
+            .map_err(|_| EXITED)?;
+        rx.await
+            .map_err(|_| self.setup_error())?
+            .map(PreparedQueuePair)
+    }
+
+    pub async fn connect(&self, addr: SocketAddr) -> Result<QueuePair> {
+        self.prepare_connect(addr).await?.connect().await
+    }
+
+    #[cfg(test)]
     pub(super) async fn create_qp(
         &self,
         pd: Arc<ProtectionDomain>,
         attr: QpInitAttr,
     ) -> Result<Endpoint> {
-        if self.shutdown.load(Ordering::Acquire) != RUNNING {
-            return Err(Error::ConnectionFault("driver shutting down"));
-        }
-        let (reply, rx) = oneshot::channel();
+        let (setup, rx) = self.setup()?;
         self.tx
-            .unbounded_send(Control::Create {
-                pd,
-                attr,
-                owner: self.tx.clone(),
-                reply,
-            })
-            .map_err(|_| Error::ConnectionFault("driver exited"))?;
-        rx.await
-            .map_err(|_| Error::ConnectionFault("driver exited"))?
+            .unbounded_send(Control::Create { pd, attr, setup })
+            .map_err(|_| EXITED)?;
+        rx.await.map_err(|_| EXITED)?
     }
 }
 
 /// The application-side owner, distinct from the driver's route and tickets.
 pub(super) struct Endpoint {
-    pub(super) submitter: Weak<Submitter<QueuePair>>,
+    pub(super) submitter: Weak<Submitter<VerbsQp>>,
+    pub(super) pd: Arc<ProtectionDomain>,
+    pub(super) life: Arc<Lifecycle>,
     owner: mpsc::UnboundedSender<Control>,
+}
+
+impl Endpoint {
+    pub(super) async fn establish(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.owner
+            .unbounded_send(Control::Establish {
+                qp: self.submitter.clone(),
+                reply,
+            })
+            .map_err(|_| EXITED)?;
+        rx.await.map_err(|_| EXITED)?
+    }
+
+    fn request(&self, level: u8) {
+        if self.life.request.fetch_max(level, Ordering::AcqRel) < level {
+            let _ = self.owner.unbounded_send(Control::Wake);
+        }
+    }
+
+    pub(super) fn request_close(&self) {
+        if let Some(qp) = self.submitter.upgrade() {
+            qp.registry.stop_admission(Direction::Send);
+        }
+        self.request(GRACEFUL);
+    }
+
+    pub(super) fn abort_with(&self, reason: CloseReason) {
+        if let Some(qp) = self.submitter.upgrade() {
+            qp.stop();
+        }
+        self.life.finish(reason);
+        self.request(ABORT);
+    }
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        if let Some(submitter) = self.submitter.upgrade() {
-            submitter.stop();
-            let _ = self
-                .owner
-                .unbounded_send(Control::Release(self.submitter.clone()));
-        }
+        self.abort_with(CloseReason::LocalAbort);
     }
+}
+
+struct Listening<N> {
+    source: Source<N>,
+    accepts: mpsc::UnboundedReceiver<Setup>,
+    pending: Option<Setup>,
 }
 
 struct Progress<R: Reactor> {
@@ -204,6 +338,8 @@ struct Progress<R: Reactor> {
     ctx: Arc<device::Context>,
     reactor: R,
     shared: Option<Box<CompletionDriver>>,
+    listeners: Vec<Listening<R::Notifier>>,
+    resolving: Vec<(Resolving<R::Notifier>, Setup)>,
     routes: HashMap<u32, Route<R::Notifier>>,
     quarantined: bool,
     rx: mpsc::UnboundedReceiver<Control>,
@@ -213,10 +349,35 @@ struct Progress<R: Reactor> {
 struct Route<N> {
     qp_fault: Watch,
     cq_faults: Option<[Watch; 2]>,
-    submitter: Arc<Submitter<QueuePair>>,
+    submitter: Arc<Submitter<VerbsQp>>,
     fd: Option<Box<FdCompletion<N>>>,
-    released: bool,
+    cm: Option<Connection<N>>,
+    life: Arc<Lifecycle>,
     flushing: bool,
+}
+
+impl<N> Route<N> {
+    fn terminate(&self, reason: CloseReason) {
+        self.submitter.stop();
+        self.life.request.store(ABORT, Ordering::Release);
+        self.life.finish(reason);
+    }
+
+    fn quiesce(&self, cx: &mut Context<'_>, graceful: bool) -> Result<bool> {
+        let registry = &self.submitter.registry;
+        let sends = registry.quiesce(Direction::Send, cx, graceful)?;
+        if graceful && !sends {
+            return Ok(false);
+        }
+        let receives = registry.quiesce(Direction::Recv, cx, false)?;
+        Ok(sends && receives)
+    }
+}
+
+impl<N> Drop for Route<N> {
+    fn drop(&mut self) {
+        self.terminate(CloseReason::DriverExited);
+    }
 }
 
 impl<R: Reactor> Progress<R> {
@@ -225,6 +386,7 @@ impl<R: Reactor> Progress<R> {
         pd: Arc<ProtectionDomain>,
         attr: QpInitAttr,
         owner: mpsc::UnboundedSender<Control>,
+        cm: Option<Connection<R::Notifier>>,
     ) -> Result<Endpoint> {
         if self.shutdown.load(Ordering::Acquire) != RUNNING {
             return Err(Error::ConnectionFault("driver shutting down"));
@@ -254,7 +416,10 @@ impl<R: Reactor> Progress<R> {
             }
         };
         let (send, recv) = driver.cqs();
-        let qp = pd.create_qp(send, recv, &attr)?;
+        let qp = match &cm {
+            Some(cm) => cm.create_qp(&pd, &attr, send, recv)?,
+            None => VerbsQp::Raw(pd.create_qp(send, recv, &attr)?),
+        };
         let qp_fault = self.events.watch_qp(&qp);
         let number = qp.qp_num();
         if self.routes.contains_key(&number) {
@@ -265,8 +430,11 @@ impl<R: Reactor> Progress<R> {
             operations: depth as usize,
         };
         let submitter = driver.attach(qp, limits(attr.max_send_wr), limits(attr.max_recv_wr))?;
+        let life = Arc::new(Lifecycle::new());
         let endpoint = Endpoint {
             submitter: Arc::downgrade(&submitter),
+            pd,
+            life: life.clone(),
             owner,
         };
         self.routes.insert(
@@ -276,20 +444,153 @@ impl<R: Reactor> Progress<R> {
                 cq_faults,
                 submitter,
                 fd,
-                released: false,
+                cm,
+                life,
                 flushing: false,
             },
         );
         Ok(endpoint)
     }
 
+    fn control(&mut self, message: Control) {
+        let running = self.shutdown.load(Ordering::Acquire) == RUNNING;
+        match message {
+            #[cfg(test)]
+            Control::Create { pd, attr, setup } => {
+                if !setup.reply.is_canceled() {
+                    let _ = setup.reply.send(self.create(pd, attr, setup.owner, None));
+                }
+            }
+            Control::Listen {
+                addr,
+                accepts,
+                reply,
+            } => {
+                if !running {
+                    let _ = reply.send(Err(SHUTDOWN));
+                } else if !reply.is_canceled() {
+                    let result = Source::listen(&self.reactor, addr).map(|(source, addr)| {
+                        self.listeners.push(Listening {
+                            source,
+                            accepts,
+                            pending: None,
+                        });
+                        addr
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+            Control::Resolve(addr, setup) => {
+                if !running {
+                    let _ = setup.reply.send(Err(SHUTDOWN));
+                } else if !setup.reply.is_canceled() {
+                    match Resolving::new(&self.reactor, addr) {
+                        Ok(resolve) => self.resolving.push((resolve, setup)),
+                        Err(error) => {
+                            let _ = setup.reply.send(Err(error));
+                        }
+                    }
+                }
+            }
+            Control::Establish { qp, reply } => {
+                let route = qp.upgrade().and_then(|qp| {
+                    self.routes
+                        .get_mut(&qp.registry.qp_num())
+                        .filter(|route| Arc::ptr_eq(&route.submitter, &qp))
+                });
+                if !running {
+                    let _ = reply.send(Err(SHUTDOWN));
+                } else if let Some(route) = route
+                    && route.life.request.load(Ordering::Acquire) == RUNNING
+                    && let Some(cm) = &mut route.cm
+                {
+                    if !reply.is_canceled() && cm.establish(reply).is_err() {
+                        route.terminate(CloseReason::CmFailure);
+                    }
+                } else {
+                    let _ = reply.send(Err(Error::ConnectionFault("QP closed during setup")));
+                }
+            }
+            Control::Wake => {}
+        }
+    }
+
+    fn poll_setup(&mut self, cx: &mut Context<'_>) {
+        let mut ready = Vec::new();
+        let mut index = 0;
+        while index < self.resolving.len() && ready.len() < SETUP_BUDGET {
+            let (resolve, setup) = &mut self.resolving[index];
+            if setup.reply.poll_canceled(cx).is_ready() {
+                self.resolving.swap_remove(index);
+                continue;
+            }
+            match resolve.poll(cx, &self.ctx) {
+                Poll::Pending => index += 1,
+                Poll::Ready(result) => {
+                    let (resolve, setup) = self.resolving.swap_remove(index);
+                    ready.push((setup, result.map(|()| resolve.into_connection())));
+                }
+            }
+        }
+        self.listeners.retain_mut(|listener| {
+            if ready.len() == SETUP_BUDGET {
+                return true;
+            }
+            if listener.pending.is_none() {
+                match listener.accepts.poll_next_unpin(cx) {
+                    Poll::Pending => return true,
+                    Poll::Ready(None) => return false,
+                    Poll::Ready(setup) => listener.pending = setup,
+                }
+            }
+            let setup = listener.pending.as_mut().expect("queued accept");
+            if setup.reply.poll_canceled(cx).is_ready() {
+                listener.pending = None;
+            } else {
+                let Poll::Ready(result) = listener.source.poll_request(cx, &self.reactor) else {
+                    return true;
+                };
+                ready.push((listener.pending.take().unwrap(), result));
+            }
+            // One request per listener per turn. Register for the next waiter.
+            cx.waker().wake_by_ref();
+            true
+        });
+        if ready.len() == SETUP_BUDGET {
+            cx.waker().wake_by_ref();
+        }
+        for (setup, connection) in ready {
+            if !setup.reply.is_canceled() {
+                let result = connection.and_then(|cm| {
+                    self.create(
+                        self.ctx.alloc_pd()?,
+                        QpInitAttr::default(),
+                        setup.owner,
+                        Some(cm),
+                    )
+                });
+                // Cancellation after creation drops the endpoint and forces retirement.
+                let _ = setup.reply.send(result);
+            }
+        }
+    }
+
+    fn fail_all(&self, reason: CloseReason) {
+        for route in self.routes.values() {
+            route.terminate(reason);
+        }
+    }
+
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.events.poll(cx, &self.ctx, &self.reactor)?;
+        self.events
+            .poll(cx, &self.ctx, &self.reactor)
+            .inspect_err(|_| self.fail_all(CloseReason::DeviceFailure))?;
         if self
             .shared_faults
             .as_ref()
             .is_some_and(|cqs| cqs.iter().any(Watch::failed))
         {
+            self.fail_all(CloseReason::CqFailure);
             return Poll::Ready(Err(Error::ConnectionFault(
                 "shared completion queue failed",
             )));
@@ -297,30 +598,9 @@ impl<R: Reactor> Progress<R> {
         // Register the control waker before checking the shutdown flag. Limit
         // setup work so a burst of connections cannot starve completion polling.
         let mut more = true;
-        for _ in 0..32 {
+        for _ in 0..SETUP_BUDGET {
             match self.rx.poll_next_unpin(cx) {
-                Poll::Ready(Some(Control::Create {
-                    pd,
-                    attr,
-                    owner,
-                    reply,
-                })) => {
-                    if !reply.is_canceled() {
-                        // A cancelled reply drops the endpoint and requests retirement.
-                        let _ = reply.send(self.create(pd, attr, owner));
-                    }
-                }
-                Poll::Ready(Some(Control::Release(endpoint))) => {
-                    // An async fault may already have retired this QP and
-                    // allowed its number to be reused by a new connection.
-                    if let Some(qp) = endpoint.upgrade()
-                        && let Some(route) = self.routes.get_mut(&qp.registry.qp_num())
-                        && Arc::ptr_eq(&route.submitter, &qp)
-                    {
-                        route.released = true;
-                    }
-                }
-                Poll::Ready(Some(Control::Wake)) => {}
+                Poll::Ready(Some(message)) => self.control(message),
                 Poll::Ready(None) => {
                     self.shutdown.fetch_max(GRACEFUL, Ordering::AcqRel);
                     more = false;
@@ -333,51 +613,92 @@ impl<R: Reactor> Progress<R> {
             }
         }
         let shutdown = self.shutdown.load(Ordering::Acquire);
+        if shutdown == RUNNING {
+            self.poll_setup(cx);
+        } else {
+            self.listeners.clear();
+            self.resolving.clear();
+        }
         if let Some(driver) = &mut self.shared {
-            driver.sweep()?;
+            driver
+                .sweep_with(|number, error| {
+                    let route = self.routes.get(&number).ok_or(error)?;
+                    route.terminate(CloseReason::QpFailure);
+                    Ok(())
+                })
+                .inspect_err(|_| self.fail_all(CloseReason::CqFailure))?;
             more = true;
         }
         let mut retired = Vec::new();
         for (&number, route) in &mut self.routes {
-            if route
-                .cq_faults
-                .as_ref()
-                .is_some_and(|cqs| cqs.iter().any(Watch::failed))
+            if let Some(cm) = &mut route.cm
+                && let Some(reason) = cm.poll(cx)
             {
-                // A dedicated CQ is unusable. Dropping its driver quarantines
-                // unresolved work without taking down other FD routes.
-                route.submitter.stop();
-                self.quarantined |= !route.submitter.registry.drained();
-                retired.push(number);
-                continue;
-            }
-            if route.qp_fault.failed() && !route.released {
-                route.submitter.stop();
-                route.released = true;
+                route.terminate(reason);
                 if let Some(fd) = &mut route.fd {
                     fd.recheck();
                 }
             }
-            if let Some(fd) = &mut route.fd
+            let mut cq_failed = route
+                .cq_faults
+                .as_ref()
+                .is_some_and(|cqs| cqs.iter().any(Watch::failed));
+            if route.qp_fault.failed() {
+                route.terminate(CloseReason::QpFailure);
+                if let Some(fd) = &mut route.fd {
+                    fd.recheck();
+                }
+            }
+            if !cq_failed
+                && let Some(fd) = &mut route.fd
                 && let Poll::Ready(result) = fd.poll_progress(cx)
             {
-                result?;
+                if let Err(error) = result {
+                    tracing::error!(number, %error, "dedicated CQ progress failed");
+                    cq_failed = true;
+                }
                 more = true;
             }
-            if shutdown == RUNNING && !route.released {
+            if cq_failed {
+                // A dedicated CQ is unusable. Dropping its driver quarantines
+                // unresolved work without taking down other FD routes.
+                route.terminate(CloseReason::CqFailure);
+                self.quarantined |= !route.submitter.registry.drained();
+                retired.push(number);
                 continue;
             }
-            let graceful = shutdown == GRACEFUL && !route.released;
+            let request = shutdown.max(route.life.request.load(Ordering::Acquire));
+            if request == RUNNING {
+                continue;
+            }
+            let graceful = request == GRACEFUL;
+            if !graceful {
+                route.terminate(CloseReason::LocalAbort);
+            }
             let registry = &route.submitter.registry;
             if !route.flushing {
-                let send_ready = registry.quiesce(Direction::Send, cx, graceful)?;
-                if graceful && !send_ready {
-                    continue;
+                match route.quiesce(cx, graceful) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::error!(number, %error, "quarantining disputed QP");
+                        route.terminate(CloseReason::QpFailure);
+                        self.quarantined = true;
+                        retired.push(number);
+                        continue;
+                    }
                 }
-                let recv_ready = registry.quiesce(Direction::Recv, cx, false)?;
-                if !send_ready || !recv_ready {
-                    continue;
+                if let Some(cm) = &mut route.cm {
+                    match cm.disconnect(graceful) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(number, %error, "CM disconnect failed");
+                            route.terminate(CloseReason::CmFailure);
+                        }
+                    }
                 }
+                route.life.finish(CloseReason::LocalClose);
             }
             if registry.drained() {
                 let driver = match &mut route.fd {
@@ -387,7 +708,13 @@ impl<R: Reactor> Progress<R> {
                 driver.retire(number)?;
                 retired.push(number);
             } else if !route.flushing {
-                route.submitter.qp.to_error()?;
+                if let Err(error) = route.submitter.qp.to_error() {
+                    tracing::error!(number, %error, "quarantining QP after failed ERR transition");
+                    route.terminate(CloseReason::QpFailure);
+                    self.quarantined = true;
+                    retired.push(number);
+                    continue;
+                }
                 route.flushing = true;
                 if let Some(fd) = &mut route.fd {
                     fd.recheck();
@@ -401,7 +728,7 @@ impl<R: Reactor> Progress<R> {
         if shutdown != RUNNING && self.routes.is_empty() {
             if self.quarantined {
                 return Poll::Ready(Err(Error::ConnectionFault(
-                    "unresolved operations quarantined after CQ failure",
+                    "unresolved operations quarantined after QP or CQ failure",
                 )));
             }
             return Poll::Ready(Ok(()));
@@ -476,6 +803,38 @@ mod tests {
             handle.create_qp(pd, QpInitAttr::default()).now_or_never(),
             Some(Err(Error::ConnectionFault(_)))
         ));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn listener_survives_cancelled_accept_and_stops_with_driver() {
+        use std::time::Duration;
+        let ctx = require_rdma_device!();
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (handle, driver) = RdmaDriver::builder()
+                    .reactor(crate::v3::TokioReactor)
+                    .completion_mode(mode)
+                    .build(ctx.clone())
+                    .unwrap();
+                let progress = tokio::spawn(driver.run());
+                let listener = handle.listen("0.0.0.0:0".parse().unwrap()).await.unwrap();
+                assert_ne!(listener.local_addr().port(), 0);
+                let mut cancelled = Box::pin(listener.accept());
+                assert!(cancelled.as_mut().now_or_never().is_none());
+                tokio::task::yield_now().await;
+                drop(cancelled);
+                let mut waiting = Box::pin(listener.accept());
+                assert!(waiting.as_mut().now_or_never().is_none());
+                tokio::task::yield_now().await;
+                handle.shutdown();
+                assert!(waiting.await.is_err());
+                progress.await.unwrap().unwrap();
+                assert!(listener.accept().await.is_err());
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[cfg(feature = "tokio")]

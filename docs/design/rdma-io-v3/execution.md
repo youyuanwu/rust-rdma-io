@@ -29,13 +29,14 @@ dedicated FD pairs for progress. The task self-wakes and returns `Pending`
 when more work is needed. An idle FD task relies on the notifier and control
 wakers. There is no hidden executor, per-QP task or Tokio-specific yield.
 
-Current progress covers completions, device events and raw RC QP retirement.
-CM connection setup and managed receive replenishment are planned extensions.
+Current progress covers completions, device events, CM setup and QP
+retirement. Managed receive replenishment is a planned extension.
 
 | Work | Who runs it |
 |---|---|
 | Submission | Application tasks call verbs directly from `try_submit` or when polling `submit` with available capacity. No submission worker or software handoff queue. |
 | Completions | The driver drains CQs, routes batches, completes operations, wakes waiters and releases capacity. |
+| CM | The driver resolves addresses and routes, accepts requests and processes handshake and disconnect events. |
 | Device events | The same driver consumes and acknowledges asynchronous device events and routes faults to affected QPs. |
 | Maintenance | The same driver reposts returned receive leases, reclaims detached buffers and drains closing QPs. |
 
@@ -78,7 +79,24 @@ With `tokio`, `TokioReactor` reuses
 duplication and registration. Unlike the legacy `CqNotifier` implementation,
 the v3 adapter keeps Tokio's readiness guard through the read, so a newer
 edge cannot be cleared by an earlier stale notification. FD completion
-and device events use this contract; CM integration is still pending.
+and both CM and device events use this contract.
+
+## Connection management
+
+The [CM backend](../../../rdma-io/src/v3/cm.rs) uses a private nonblocking
+channel per listener and per connection. The driver checks the event's
+ID, type and status. It acknowledges each request before migrating its
+child ID to a new channel, before `rdma_accept`. Concurrent handshakes never
+read each other's events. A turn takes at most one request per listener
+with a waiting accept and one event per prepared or established QP.
+
+Use `RdmaCmDeviceList::context_by_name` to keep the CM-owned context
+anchored. The resolved route or incoming ID must match the driver's raw
+context before QP creation. Each QP has its own PD and starts with the
+default RC queue depths. A prepared QP can only post receives; `connect()`
+starts the appropriate active or passive handshake and waits for
+`Established`. Cancelling a handshake drops the application endpoint and
+requests forced retirement, including draining any preposted receives.
 
 ## Device event handling
 

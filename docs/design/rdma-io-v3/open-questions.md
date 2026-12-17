@@ -125,7 +125,7 @@ posting and both backpressure APIs are decided. Verify them in both modes:
   prevents buffer return. Fail one shared CQ and verify independent QPs
   still progress. Test driver exit separately.
 - [ ] Race `try_submit` and waiting submitters with early completion and
-  shutdown. Check that `Full` returns an untouched operation, admission
+  shutdown. Check that `Error::WouldBlock` returns an untouched operation, admission
   wakes on capacity release and each accepted WR is accounted for exactly once.
 - [ ] Race concurrent close callers with cancellation and abort. Verify that
   abort wins while closing, dropping one clone does not affect the others,

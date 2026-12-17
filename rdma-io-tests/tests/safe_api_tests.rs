@@ -182,6 +182,100 @@ fn safe_v3_view_holds_slot_and_preserves_parent_length() {
     assert_eq!(next.capacity(), 8);
 }
 
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_cm_send_recv_echo() {
+    use futures_util::FutureExt;
+    use rdma_io::cm::RdmaCmDeviceList;
+    use rdma_io::v3::{
+        CloseReason, CompletionMode, PostError, RdmaDriver, RecvEvent, TokioReactor, op,
+    };
+    use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
+    use std::time::Duration;
+
+    require_software_rdma!();
+    let devices = RdmaCmDeviceList::new().unwrap();
+    let name = devices
+        .device_names()
+        .into_iter()
+        .find(|name| name.starts_with("siw") || name.starts_with("rxe"))
+        .expect("software CM context");
+    let ctx = devices.context_by_name(&name).unwrap();
+    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let progress = tokio::spawn(driver.run());
+            let listener = handle.listen(bind_addr()).await.unwrap();
+            let addr = connect_addr_for(Some(listener.local_addr()));
+            let client = handle.prepare_connect(addr).await.unwrap();
+            let response = RegisteredBuf::register(client.pd(), vec![0; 64]).unwrap();
+            let response = client.try_submit(op::Recv::new(response)).unwrap();
+            let incoming = async {
+                let server = listener.prepare_accept().await?;
+                let request = RegisteredBuf::register(server.pd(), vec![0; 64])?;
+                let request = server.try_submit(op::Recv::new(request)).unwrap();
+                Ok::<_, rdma_io::Error>((server.connect().await?, request))
+            };
+            let (client, (server, request)) = tokio::try_join!(client.connect(), incoming).unwrap();
+            let payload = RegisteredBuf::register(client.pd(), b"ping".to_vec()).unwrap();
+            let Err(PostError::Rejected(rdma_io::Error::InvalidArg(_), unposted)) =
+                server.try_submit(op::Send::new(payload))
+            else {
+                panic!("a buffer from the wrong PD must be returned");
+            };
+            let (sent, payload) = client.send(unposted.into_inner()).await;
+            sent.unwrap();
+            let (event, data) = request.await;
+            assert_eq!(event.unwrap(), RecvEvent::Message { len: 4, imm: None });
+            assert_eq!(data.as_slice(), b"ping");
+            let (sent, data) = server.submit(op::Send::new(data)).await;
+            sent.unwrap();
+            let (event, reply) = response.await;
+            event.unwrap();
+            assert_eq!(reply.as_slice(), b"ping");
+
+            // Keep a second connection live through the first one's disconnect.
+            let (other, peer) = tokio::try_join!(handle.connect(addr), listener.accept()).unwrap();
+            drop(listener);
+            let (closed, observed) = tokio::join!(client.close(), server.closed());
+            closed.unwrap();
+            assert_eq!(observed, CloseReason::PeerDisconnected);
+            assert_eq!(server.close_reason(), Some(observed));
+            assert_eq!(client.closed().await, CloseReason::LocalClose);
+            let (result, payload) = client.send(payload).await;
+            assert!(result.is_err());
+            assert_eq!(payload.as_slice(), b"ping");
+            let (result, _) = server.recv_into(data).await;
+            assert!(result.is_err());
+            assert_eq!(other.close_reason(), None);
+            let buf = RegisteredBuf::register(peer.pd(), vec![0; 16]).unwrap();
+            let msg = RegisteredBuf::register(other.pd(), b"live".to_vec()).unwrap();
+            let ((received, buf), (sent, _)) =
+                tokio::join!(biased; peer.recv_into(buf), other.send(msg));
+            sent.unwrap();
+            received.unwrap();
+            assert_eq!(buf.as_slice(), b"live");
+            // Cancel one graceful waiter and override the still-pending close
+            // from another handle before the single-thread driver runs again.
+            let clone = other.clone();
+            assert!(clone.close().now_or_never().is_none());
+            let mut closing = Box::pin(other.close());
+            assert!(closing.as_mut().now_or_never().is_none());
+            clone.abort();
+            assert!(closing.await.is_err());
+            assert_eq!(other.closed().await, CloseReason::LocalAbort);
+            assert!(other.close().await.is_err());
+            handle.abort();
+            progress.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} CM echo timed out"));
+    }
+}
+
 #[test_log::test]
 fn safe_qp_create_destroy() {
     require_software_rdma!();

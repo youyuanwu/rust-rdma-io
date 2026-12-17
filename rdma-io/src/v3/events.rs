@@ -10,11 +10,11 @@ use std::task::{Context, Poll};
 use futures::task::AtomicWaker;
 use rdma_io_sys::*;
 
+use super::cm::VerbsQp as QueuePair;
 use super::{FdNotifier, Reactor};
 use crate::comp_channel::set_nonblocking;
 use crate::cq::CompletionQueue;
 use crate::device;
-use crate::qp::QueuePair;
 use crate::{Error, Result};
 
 const EVENT_BUDGET: usize = 32;
@@ -264,7 +264,7 @@ impl<N> Drop for DeviceEvents<N> {
 mod tests {
     use super::*;
     use crate::v3::completion::fd::tests::TestReactor;
-    use crate::v3::{CompletionMode, RdmaDriver};
+    use crate::v3::{CloseReason, CompletionMode, RdmaDriver};
     use futures::FutureExt;
     use std::sync::atomic::AtomicUsize;
     use std::task::{Wake, Waker};
@@ -445,6 +445,10 @@ mod tests {
         hub.deliver(&mut qp_event, |_| {});
         assert!(run.as_mut().now_or_never().is_none());
         assert!(endpoints[0].submitter.upgrade().is_none());
+        assert_eq!(
+            endpoints[0].life.closed().now_or_never(),
+            Some(CloseReason::QpFailure)
+        );
         assert!(endpoints[1].submitter.upgrade().is_some());
 
         let mut cq_event = ibv_async_event {
@@ -456,11 +460,17 @@ mod tests {
             .upgrade()
             .unwrap()
             .qp
-            ._recv_cq
+            .cqs()
+            .1
             .as_raw();
         hub.deliver(&mut cq_event, |_| {});
         assert!(run.as_mut().now_or_never().is_none());
         assert!(endpoints[1].submitter.upgrade().is_none());
+        assert_eq!(
+            endpoints[1].life.closed().now_or_never(),
+            Some(CloseReason::CqFailure)
+        );
+        assert_eq!(endpoints[2].life.closed().now_or_never(), None);
         assert!(endpoints[2].submitter.upgrade().is_some());
         handle.shutdown();
         assert!(matches!(run.now_or_never(), Some(Ok(()))));

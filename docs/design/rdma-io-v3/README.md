@@ -15,8 +15,10 @@ completion channel using the [reactor interface](../../../rdma-io/src/v3/reactor
 The [progress task](../../../rdma-io/src/v3/driver.rs) supports FD and
 busy-poll modes, [device events](execution.md#device-event-handling),
 shutdown and abort. Only the Tokio adapter requires the `tokio` feature.
-Public QP creation, CM events and transports are not yet implemented.
-The first operation milestone is standalone RC SEND and explicit RECV (`recv_into`).
+[CM setup](../../../rdma-io/src/v3/cm.rs) and the public
+[QP API](../../../rdma-io/src/v3/qp.rs) support standalone RC SEND and
+explicit RECV (`recv_into`). Managed receives, one-sided operations and
+transport rewrites are not yet implemented.
 
 ## Library boundary
 
@@ -53,23 +55,50 @@ task per driver.** `build()` returns an application handle and a driver.
 It starts no tasks or threads. The driver must run independently of the
 operation futures so it can reclaim buffers even after a caller cancels.
 
-The driver lifecycle is available today. Given an `Arc<Context>` and a
-Tokio runtime:
+For connections, select the **exact librdmacm context** for the routed
+device. A separate `Device::open()` of the same device will not match.
+Given a kernel device name, peer `SocketAddr` and a Tokio runtime:
 
 ```rust
-use rdma_io::v3::{CompletionMode, RdmaDriver, TokioReactor};
+use rdma_io::cm::RdmaCmDeviceList;
+use rdma_io::v3::{CompletionMode, RdmaDriver, RegisteredBuf, TokioReactor};
 
+let ctx = RdmaCmDeviceList::new()?.context_by_name(device_name)?;
 let (handle, driver) = RdmaDriver::builder()
     .reactor(TokioReactor)
     .completion_mode(CompletionMode::Fd)
     .build(ctx)?;
 let progress = tokio::spawn(driver.run());
+let qp = handle.connect(addr).await?;
+let msg = RegisteredBuf::register(qp.pd(), b"ping".to_vec())?;
+let (sent, msg) = qp.send(msg).await;
+sent?;
+qp.close().await?;
 handle.shutdown();
 progress.await??;
 ```
 
-The following **proposed** example also uses connections and one-sided
-operations that are not yet available:
+Server-side, `handle.listen(addr).await?` returns a listener with
+`local_addr()` and `accept().await?`. Each connection gets a separate
+protection domain. Use `prepare_connect(addr)` or `listener.prepare_accept()`
+when the receive must be posted before the handshake, particularly on iWARP:
+
+```rust
+use rdma_io::v3::op::Recv;
+
+let prepared = listener.prepare_accept().await?;
+let buf = RegisteredBuf::register(prepared.pd(), vec![0; 4096])?;
+let request = prepared.try_submit(Recv::new(buf))?;
+let qp = prepared.connect().await?; // Accept this incoming request.
+let (received, buf) = request.await;
+received?;
+let (sent, _) = qp.send(buf).await;
+sent?;
+```
+
+The snippets show the successful path. Supervise the driver and QP
+independently in applications. The following **proposed** example also
+uses one-sided operations that are not yet available:
 
 ```rust
 let (handle, driver) = RdmaDriver::builder()
@@ -192,7 +221,10 @@ readiness tests use Unix socket pairs. Registration, empty CQ polling,
 FD arming and recording-backend tests use a local RDMA device. The live
 loopback tests use RXE to post SEND and RECV, both with direct sweeps and
 with an externally spawned task in both modes. The latter also verifies that
-shutdown flushes an unmatched receive before the task exits. Device-dependent tests
+shutdown flushes an unmatched receive before the task exits.
+`cargo test -p rdma-io-tests --test safe_api_tests safe_v3_cm_send_recv_echo`
+exercises the public CM handshake, preposted receives, echo, disconnect
+isolation and abort in both modes on SIW or RXE. Device-dependent tests
 log `SKIPPED` and return when the required device is absent; failures on
 a selected device fail the test.
 
