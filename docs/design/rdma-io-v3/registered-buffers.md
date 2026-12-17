@@ -123,6 +123,21 @@ every slot simultaneously: [both can run out of receive capacity](open-questions
 while waiting for SEND completion. There is no implicit copy fallback or
 reserved forwarding capacity.
 
+For symmetric forwarding, the application or transport must ensure a
+matching receive is posted at the peer. The [tiny-pool test](../../../rdma-io-tests/tests/safe_api_tests.rs)
+exchanges one message each way before echoing both simultaneously:
+
+- With **two slots**, each peer forwards one lease in place and leaves
+  the second receive posted for the reply.
+- With **one slot**, each peer copies into its own registered send buffer,
+  releases its only lease and lets the shared driver repost both receives
+  before sending. Merely copying without releasing the lease does not help.
+
+The test explicitly polls one common driver before resuming the senders.
+Dropping a lease wakes its driver; it does **not** guarantee a receive is
+already posted. Independently driven peers need their own readiness or
+credit protocol. A scheduler yield alone is not such a protocol.
+
 ## Receive stream
 
 `qp.receives()` exposes the configured message pool as a

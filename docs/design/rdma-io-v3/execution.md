@@ -103,8 +103,11 @@ application registers a private pool during setup. The same driver posts
 the first batch before starting the handshake. After sweeping the CQs it
 collects the ready prefix of the posted receive tickets and refills the
 queue. A pending pool acquisition wakes the driver when a slot returns,
-even with no outstanding receive WRs. Teardown stops replenishment and
-detaches remaining tickets without releasing the registry's DMA holds.
+even with no outstanding receive WRs. Graceful close keeps replenishing
+while accepted sends drain. Once they drain, or on abort, the driver stops
+reposting and detaches remaining tickets without releasing the registry's
+DMA holds. Each turn finishes receive progress across all routes before
+initiating [local disconnects](teardown.md#controlled-shutdown).
 
 ## Device event handling
 

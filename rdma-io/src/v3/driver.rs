@@ -669,6 +669,7 @@ impl<R: Reactor> Progress<R> {
             more = true;
         }
         let mut retired = Vec::new();
+        let mut closing = Vec::new();
         for (&number, route) in &mut self.routes {
             if let Some(cm) = &mut route.cm
                 && let Some(reason) = cm.poll(cx)
@@ -706,32 +707,13 @@ impl<R: Reactor> Progress<R> {
                 retired.push(number);
                 continue;
             }
-            let mut request = shutdown.max(route.life.request.load(Ordering::Acquire));
-            if let Some(pool) = &mut route.receives
-                && let Err(error) = pool.progress(cx, &route.submitter, request == RUNNING)
-            {
-                if request == ABORT {
-                    tracing::debug!(number, %error, "managed receive ended during teardown");
-                } else {
-                    tracing::error!(number, %error, "managed receive failed");
-                    pool.fail(error);
-                    route.terminate(CloseReason::QpFailure);
-                    request = ABORT;
-                }
-            }
-            if request == RUNNING {
-                continue;
-            }
+            let request = shutdown.max(route.life.request.load(Ordering::Acquire));
             let graceful = request == GRACEFUL;
-            if !graceful {
-                route.terminate(CloseReason::LocalAbort);
-                route.receives = None;
-            }
-            let registry = &route.submitter.registry;
-            if !route.flushing {
+            let quiesced = if request == RUNNING || route.flushing {
+                false
+            } else {
                 match route.quiesce(cx, graceful) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
+                    Ok(ready) => ready,
                     Err(error) => {
                         tracing::error!(number, %error, "quarantining disputed QP");
                         route.terminate(CloseReason::QpFailure);
@@ -740,6 +722,42 @@ impl<R: Reactor> Progress<R> {
                         continue;
                     }
                 }
+            };
+            // The peer may need another receive before it can make progress
+            // on our accepted sends. Keep reposting until the send drain ends.
+            let replenish = request == RUNNING || (graceful && !quiesced);
+            if let Some(pool) = &mut route.receives
+                && let Err(error) = pool.progress(cx, &route.submitter, replenish)
+            {
+                if request == ABORT {
+                    tracing::debug!(number, %error, "managed receive ended during teardown");
+                } else {
+                    tracing::error!(number, %error, "managed receive failed");
+                    pool.fail(error);
+                    route.terminate(CloseReason::QpFailure);
+                    route.receives = None;
+                    more = true;
+                    continue;
+                }
+            }
+            if request == RUNNING {
+                continue;
+            }
+            if !graceful {
+                route.terminate(CloseReason::LocalAbort);
+                route.receives = None;
+            }
+            if quiesced || route.flushing {
+                closing.push((number, route, graceful));
+            }
+        }
+
+        // Finish this turn's reposts before disconnecting any local peer.
+        // SIW can flush the peer RQ during disconnect, then accept a late
+        // userspace repost that will never receive a flush completion.
+        for (number, route, graceful) in closing {
+            let registry = &route.submitter.registry;
+            if !route.flushing {
                 // Detach remaining tickets; the registry still retains posted
                 // buffers until their terminal CQEs arrive.
                 route.receives = None;

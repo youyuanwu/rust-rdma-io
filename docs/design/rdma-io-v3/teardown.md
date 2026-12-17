@@ -80,6 +80,17 @@ of CQ readiness. Peer disconnect and CM device removal stop admission and
 notify observers on the affected connection. The CM-managed QP retains its
 ID and event channel even if the driver must quarantine unresolved work.
 
+**SIW ordering:** a local disconnect can flush the peer's receive queue
+before the driver observes the peer's CM event. In loopback testing,
+posting another receive on the peer in that interval left a WR without
+a terminal completion. [SIW userspace posting](https://github.com/linux-rdma/rdma-core/blob/v50.0/providers/siw/siw.c)
+writes a free receive entry without checking the kernel QP state, while
+[kernel flushing](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/siw/siw_qp.c)
+is tied to state transitions. The driver finishes the turn's managed
+reposts before disconnecting any local QP, independent of route iteration
+order. This does not serialize a remote peer's disconnect or prove that
+an outstanding WR has terminated.
+
 1. **Graceful phase.** Stop new application sends, keep receive and control
    progress running, and drain accepted sends. Allow the external runtime
    to impose a deadline: an RC peer can remain connected without posting

@@ -3,11 +3,15 @@
 use rdma_io::device;
 use rdma_io::mr::AccessFlags;
 use rdma_io::qp::QpInitAttr;
-use rdma_io::v3::{PoolConfig, RdmaBuf, RdmaBufMut, RegisteredBuf, RegisteredBufPool};
+use rdma_io::v3::{
+    CompletionMode, DriverHandle, PoolConfig, QueuePair, RdmaBuf, RdmaBufMut, RdmaDriver,
+    ReceivedBuf, RegisteredBuf, RegisteredBufPool, TokioReactor,
+};
 use rdma_io::wc::WorkCompletion;
 use rdma_io::wr::QpType;
 use rdma_io_tests::require_software_rdma;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Open a software RDMA device (siw or rxe), preferring siw0/rxe0.
 fn require_rdma_device() -> Arc<rdma_io::device::Context> {
@@ -192,14 +196,31 @@ fn software_cm_context() -> Arc<device::Context> {
     devices.context_by_name(&name).unwrap()
 }
 
+async fn listen_v3(handle: &DriverHandle) -> rdma_io::v3::Listener {
+    use rdma_io_tests::test_helpers::bind_addr;
+
+    // SIW can select an ephemeral port still being released by a prior test.
+    let mut attempt = 1;
+    loop {
+        match handle.listen(bind_addr()).await {
+            Ok(listener) => return listener,
+            Err(rdma_io::Error::Verbs(error))
+                if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 5 =>
+            {
+                tracing::warn!(attempt, %error, "retrying CM listener bind");
+                tokio::time::sleep(Duration::from_millis(100 * attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => panic!("CM listener bind failed: {error}"),
+        }
+    }
+}
+
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_cm_send_recv_echo() {
     use futures_util::FutureExt;
-    use rdma_io::v3::{
-        CloseReason, CompletionMode, PostError, RdmaDriver, RecvEvent, TokioReactor, op,
-    };
-    use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
-    use std::time::Duration;
+    use rdma_io::v3::{CloseReason, PostError, RecvEvent, op};
+    use rdma_io_tests::test_helpers::connect_addr_for;
 
     require_software_rdma!();
     let ctx = software_cm_context();
@@ -211,7 +232,7 @@ async fn safe_v3_cm_send_recv_echo() {
                 .build(ctx.clone())
                 .unwrap();
             let progress = tokio::spawn(driver.run());
-            let listener = handle.listen(bind_addr()).await.unwrap();
+            let listener = listen_v3(&handle).await;
             let addr = connect_addr_for(Some(listener.local_addr()));
             let client = handle.prepare_connect(addr).await.unwrap();
             let response = RegisteredBuf::register(client.pd(), vec![0; 64]).unwrap();
@@ -283,12 +304,30 @@ async fn safe_v3_cm_send_recv_echo() {
     }
 }
 
+async fn managed_pair(
+    handle: &DriverHandle,
+    client: usize,
+    server: usize,
+) -> (QueuePair, QueuePair) {
+    use rdma_io_tests::test_helpers::connect_addr_for;
+
+    let listener = listen_v3(handle).await;
+    let addr = connect_addr_for(Some(listener.local_addr()));
+    let config = |buffer_count| PoolConfig {
+        buffer_size: 64,
+        buffer_count,
+    };
+    tokio::try_join!(
+        handle.connect_with_receive_pool(addr, config(client)),
+        listener.accept_with_receive_pool(config(server)),
+    )
+    .unwrap()
+}
+
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_managed_receives_repost_after_echo() {
     use futures_util::{FutureExt, StreamExt};
-    use rdma_io::v3::{CompletionMode, PostError, RdmaDriver, TokioReactor, op};
-    use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
-    use std::time::Duration;
+    use rdma_io::v3::{PostError, op};
 
     require_software_rdma!();
     let ctx = software_cm_context();
@@ -300,23 +339,7 @@ async fn safe_v3_managed_receives_repost_after_echo() {
                 .build(ctx.clone())
                 .unwrap();
             let progress = tokio::spawn(driver.run());
-            let listener = handle.listen(bind_addr()).await.unwrap();
-            let addr = connect_addr_for(Some(listener.local_addr()));
-            let config = PoolConfig {
-                buffer_size: 64,
-                buffer_count: 1,
-            };
-            let (client, server) = tokio::try_join!(
-                handle.connect_with_receive_pool(
-                    addr,
-                    PoolConfig {
-                        buffer_count: 2,
-                        ..config
-                    }
-                ),
-                listener.accept_with_receive_pool(config),
-            )
-            .unwrap();
+            let (client, server) = managed_pair(&handle, 2, 1).await;
 
             let buf = RegisteredBuf::register(client.pd(), b"first".to_vec()).unwrap();
             let Err(PostError::Rejected(rdma_io::Error::InvalidArg(_), recv)) =
@@ -370,6 +393,191 @@ async fn safe_v3_managed_receives_repost_after_echo() {
         })
         .await
         .unwrap_or_else(|_| panic!("{mode:?} managed receive timed out"));
+    }
+}
+
+async fn exchange_messages(
+    client: &QueuePair,
+    server: &QueuePair,
+) -> (RegisteredBuf, RegisteredBuf, ReceivedBuf, ReceivedBuf) {
+    let a = RegisteredBuf::register(client.pd(), vec![1]).unwrap();
+    let b = RegisteredBuf::register(server.pd(), vec![2]).unwrap();
+    let ((sent_a, a), (sent_b, b)) = tokio::join!(client.send(a), server.send(b));
+    sent_a.unwrap();
+    sent_b.unwrap();
+    let (at_client, at_server) = tokio::try_join!(client.recv(), server.recv()).unwrap();
+    assert_eq!(at_client.as_slice(), &[2]);
+    assert_eq!(at_server.as_slice(), &[1]);
+    (a, b, at_client, at_server)
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_symmetric_forwarding_with_tiny_pools() {
+    require_software_rdma!();
+    let ctx = software_cm_context();
+    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let mut progress = std::pin::pin!(driver.run());
+            let exchange = async {
+                for depth in [1, 2] {
+                    let (client, server) = managed_pair(&handle, depth, depth).await;
+                    let (mut a, mut b, at_client, at_server) =
+                        exchange_messages(&client, &server).await;
+                    if depth == 1 {
+                        // Neither peer can forward its only receive in place.
+                        a.as_mut_slice().copy_from_slice(at_client.as_slice());
+                        b.as_mut_slice().copy_from_slice(at_server.as_slice());
+                        drop((at_client, at_server));
+                        // The biased select polls the common driver first on
+                        // resumption, so both reposts precede either iWARP SEND.
+                        tokio::task::yield_now().await;
+                        let (left, right) = tokio::join!(client.send(a), server.send(b));
+                        left.0.unwrap();
+                        right.0.unwrap();
+                    } else {
+                        // Each side still has a posted slot for the other's echo.
+                        let (left, right) =
+                            tokio::join!(client.send(at_client), server.send(at_server));
+                        left.0.unwrap();
+                        right.0.unwrap();
+                    }
+                    let (left, right) = tokio::try_join!(client.recv(), server.recv()).unwrap();
+                    assert_eq!(left.as_slice(), &[1]);
+                    assert_eq!(right.as_slice(), &[2]);
+                    client.close().await.unwrap();
+                    server.closed().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                exit = &mut progress => panic!("premature driver exit: {exit:?}"),
+                () = exchange => {}
+            }
+            handle.shutdown();
+            progress.await.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} symmetric forwarding timed out"));
+    }
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn safe_v3_concurrent_senders_and_detached_tickets() {
+    use futures_util::FutureExt;
+    use rdma_io::v3::{PostError, op};
+
+    require_software_rdma!();
+    let ctx = software_cm_context();
+    const COUNT: usize = 16;
+    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let progress = tokio::spawn(driver.run());
+            let (client, server) = managed_pair(&handle, 1, COUNT).await;
+            let pool = RegisteredBufPool::new(
+                client.pd(),
+                PoolConfig {
+                    buffer_count: COUNT,
+                    buffer_size: 1,
+                },
+            )
+            .unwrap();
+            let start = Arc::new(tokio::sync::Barrier::new(COUNT));
+            let mut tasks = tokio::task::JoinSet::new();
+            for i in 0..COUNT {
+                let mut buf = pool.try_acquire().unwrap();
+                buf.as_mut_slice()[0] = i as u8;
+                buf.set_len(1).unwrap();
+                let (client, server, start) = (client.clone(), server.clone(), start.clone());
+                tasks.spawn(async move {
+                    assert!(server.recv().now_or_never().is_none());
+                    start.wait().await;
+                    let mut op = op::Send::new(buf);
+                    let ticket = loop {
+                        match client.try_submit(op) {
+                            Ok(ticket) => break ticket,
+                            Err(PostError::Rejected(rdma_io::Error::WouldBlock, input)) => {
+                                op = input;
+                                tokio::task::yield_now().await;
+                            }
+                            Err(error) => panic!("unexpected submit failure: {error}"),
+                        }
+                    };
+                    if i % 2 == 0 {
+                        drop(ticket);
+                    } else {
+                        let (result, buf) = ticket.await;
+                        result.unwrap();
+                        assert_eq!(buf.as_slice(), &[i as u8]);
+                    }
+                    server.recv().await.unwrap().as_slice()[0]
+                });
+            }
+            let mut received = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                received.push(result.unwrap());
+            }
+            received.sort_unstable();
+            assert_eq!(received, (0..COUNT as u8).collect::<Vec<_>>());
+            let mut pending = Box::pin(server.recv());
+            assert!(pending.as_mut().now_or_never().is_none());
+            handle.shutdown();
+            assert!(pending.await.is_err());
+            progress.await.unwrap().unwrap();
+            assert_eq!(pool.available(), COUNT);
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} concurrent submissions timed out"));
+    }
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_graceful_drain_reposts_returned_receives() {
+    use futures_util::FutureExt;
+    use rdma_io::v3::{CloseReason, op};
+
+    // RXE retries a SEND without a matching receive. iWARP need not do so.
+    require_software_rdma!();
+    rdma_io_tests::require_no_iwarp!();
+    let ctx = software_cm_context();
+    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let progress = tokio::spawn(driver.run());
+            let (client, server) = managed_pair(&handle, 1, 1).await;
+            let (a, b, at_client, at_server) = exchange_messages(&client, &server).await;
+
+            // Hold the server's only receive so the accepted client SEND cannot
+            // drain. The client must still replenish its own queue while closing.
+            let pending = client.try_submit(op::Send::new(a)).unwrap();
+            assert!(client.close().now_or_never().is_none());
+            drop(at_client);
+            let ((sent, _), reply) = tokio::join!(server.send(b), client.recv());
+            sent.unwrap();
+            assert_eq!(reply.unwrap().as_slice(), &[2]);
+            assert_eq!(client.close_reason(), None);
+            drop(at_server);
+            pending.await.0.unwrap();
+            client.close().await.unwrap();
+            assert_eq!(server.closed().await, CloseReason::PeerDisconnected);
+            handle.shutdown();
+            progress.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} stopped replenishing during graceful drain"));
     }
 }
 

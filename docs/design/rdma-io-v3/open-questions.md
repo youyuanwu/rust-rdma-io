@@ -42,12 +42,12 @@ implementation or hardware test results. Each blocker applies to the layer named
   the head by arrival order can free the first range prematurely. Serialize
   data and padding posts in reservation order on one QP. Test by pausing the
   first writer and attempting to overtake it, including across wraparound.
-- [ ] **Medium: zero-copy forwarding can exhaust both receive pools.** If
-  both peers hold every [receive lease](registered-buffers.md#provided-receive-buffers)
-  in pending sends, neither can repost a receive. Separate send capacity
-  alone cannot break the cycle. Assess a forwarding limit with spare receive
-  capacity or a copy fallback. Test simultaneous forwarding with pool depths
-  of one and two.
+- [x] **Symmetric forwarding with tiny pools.** Keep forwarding policy
+  outside the core. The [managed receive tests](registered-buffers.md#provided-receive-buffers)
+  cover one spare receive for in-place forwarding and a copy-and-release
+  fallback when each peer has only one slot.
+- [ ] Establish peer receive readiness in each transport. Local pool
+  capacity alone does not tell a sender whether its peer has reposted.
 
 ## Remote memory ownership
 
