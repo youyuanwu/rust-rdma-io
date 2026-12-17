@@ -77,11 +77,12 @@ impl MemoryRegion<'_> {
 
 /// An owned memory region.
 ///
-/// The buffer is owned by this struct and deregistered + freed on drop.
+/// Drop deregisters the buffer before freeing it. If deregistration fails,
+/// retain the allocation and its protection domain rather than risk reuse.
 pub struct OwnedMemoryRegion {
     pub(crate) inner: *mut ibv_mr,
     pub(crate) _pd: Arc<ProtectionDomain>,
-    pub(crate) _buf: Box<[u8]>,
+    pub(crate) _buf: Vec<u8>,
 }
 
 // Safety: ibv_mr is thread-safe once registered.
@@ -90,13 +91,11 @@ unsafe impl Sync for OwnedMemoryRegion {}
 
 impl Drop for OwnedMemoryRegion {
     fn drop(&mut self) {
-        // Deregister MR first, then buffer is freed when _buf drops.
         let ret = unsafe { ibv_dereg_mr(self.inner) };
         if ret != 0 {
-            tracing::error!(
-                "ibv_dereg_mr failed: {}",
-                std::io::Error::from_raw_os_error(-ret)
-            );
+            std::mem::forget(std::mem::take(&mut self._buf));
+            std::mem::forget(Arc::clone(&self._pd));
+            tracing::error!(ret, "ibv_dereg_mr failed; retaining owned memory and PD");
         }
     }
 }

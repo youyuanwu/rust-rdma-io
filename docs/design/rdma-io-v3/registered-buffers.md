@@ -25,10 +25,15 @@ domain checks stay internal.
 Like io_uring fixed buffers, a `RegisteredBufPool` amortizes registration
 over many operations. Register a memory region in a protection domain once
 and divide it into non-overlapping slots. Each slot has a stable address and
-shares the registration's local key. Applications can also register an owned
-allocation directly, building on [`reg_mr_owned`](../../../rdma-io/src/pd.rs).
+shares the registration's local key. Applications can also register a
+nonempty `Vec<u8>` with `RegisteredBuf::register(&pd, bytes)`. This moves
+the allocation without copying. The vector's length, not its spare capacity,
+becomes both the payload length and the writable capacity. Both paths use
+[`reg_mr_owned`](../../../rdma-io/src/pd.rs) with local write access only.
 
 ```rust
+use rdma_io::v3::{PoolConfig, RdmaBufMut, RegisteredBufPool};
+
 let pool = RegisteredBufPool::new(&pd, PoolConfig {
     buffer_size: 4096,
     buffer_count: 1024,
@@ -42,19 +47,30 @@ result?;
 drop(buf); // Return the slot to its pool.
 ```
 
-`acquire().await` waits for capacity; `try_acquire()` never blocks. A
-`RegisteredBuf` is an exclusive lease that keeps the registration alive.
+`acquire().await` takes a free slot or waits on a `futures` one-shot channel.
+Returning a lease hands it directly to the oldest waiter. Cancelling that
+waiter returns the lease to the pool even after handoff. `try_acquire()`
+returns `Error::WouldBlock` if the pool is exhausted or the free list is
+locked. `available()` reports a snapshot of free slots.
+
+A `RegisteredBuf` is an exclusive lease that keeps the registration alive.
 The application borrows its bytes to encode directly into registered memory.
-Initially the pool provides initialized storage for `as_mut_slice()`. The
-encoder selects the written prefix with `slice(..n)`, which moves the lease
-into a checked `RegisteredSlice` without copying. `into_inner()` consumes
-the view; it cannot leave an alias behind.
+Pool storage is zeroed once, **not cleared on reuse**. A new lease starts
+with an empty payload. `as_mut_slice()` exposes the full writable capacity;
+use `set_len(n)` to publish the written prefix or `slice(..n)` to move the
+lease into a `RegisteredSlice` without copying. Slice bounds are checked
+against capacity like ordinary Rust indexing. The whole selected range is
+initially the view's payload. `into_inner()` recovers the original lease
+with its previous payload length and any byte edits.
 Submission transfers ownership to the driver, preventing application access
 while the NIC uses the slot. READ and WRITE follow the same rules.
 
+The [slot allocator](../../../rdma-io/src/v3/buf/slots.rs) manages only
+indices and waiters. The [buffer pool](../../../rdma-io/src/v3/buf/pool.rs)
+pairs each exclusive slot with its shared memory registration. Dropping the
+pool handle cannot invalidate leases held by the application or driver.
 The slot index identifies storage, not an operation. Reusing a buffer does
-not reuse a live `wr_id`. Dropping the pool handle cannot invalidate leases
-held by the application or driver.
+not reuse a live `wr_id`.
 
 ## Provided receive buffers
 

@@ -22,6 +22,7 @@ thiserror = "2"
 tracing = "0.1"
 
 # Async / IO
+futures = { version = "0.3", default-features = false, features = ["std"] }
 futures-io = "0.3"
 futures-util = { version = "0.3", features = ["io"] }
 tokio = { version = "1", features = ["net", "time"] }

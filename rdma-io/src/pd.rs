@@ -76,13 +76,12 @@ impl ProtectionDomain {
 
     /// Register an owned memory region.
     ///
-    /// The buffer is moved into the `OwnedMemoryRegion` and freed when it is dropped.
+    /// Moves the allocation into the [`OwnedMemoryRegion`] without resizing it.
     pub fn reg_mr_owned(
         self: &Arc<Self>,
-        buf: Vec<u8>,
+        mut buf: Vec<u8>,
         access: AccessFlags,
     ) -> Result<OwnedMemoryRegion> {
-        let mut buf = buf.into_boxed_slice();
         let mr = from_ptr(unsafe {
             ibv_reg_mr(
                 self.inner,

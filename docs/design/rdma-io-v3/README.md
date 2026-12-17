@@ -1,8 +1,11 @@
 # rdma-io v3: completion-based async operations
 
-**Status: proposed.** Build `rdma_io::v3` under `rdma-io/src/v3/`.
-The Rust examples in these documents illustrate the proposed
-API, not functionality available today.
+**Status: in progress.** [`rdma_io::v3`](../../../rdma-io/src/v3/mod.rs)
+provides [registered buffers](registered-buffers.md#fixed-buffers) without
+requiring any Cargo features. Build without Tokio using
+`cargo build -p rdma-io --no-default-features`.
+The driver, operations and transports below are still proposed. The first
+operation milestone is standalone RC SEND and explicit RECV (`recv_into`).
 
 ## Library boundary
 
