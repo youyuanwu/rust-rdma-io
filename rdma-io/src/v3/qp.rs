@@ -5,10 +5,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::channel::oneshot;
 use futures::future::{FutureExt, Shared};
+use futures::stream::{self, BoxStream, StreamExt};
 
 use super::driver::{Endpoint, RUNNING};
-use super::op::private::Terminal;
-use super::{Operation, PostError, RdmaBuf, RdmaBufMut, RecvEvent, Submitted, op};
+use super::op::private::{Direction, Terminal};
+use super::receive::Managed;
+use super::{
+    Operation, PoolConfig, PostError, RdmaBuf, RdmaBufMut, ReceivedBuf, RecvEvent, Submitted, op,
+};
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
 
@@ -77,7 +81,15 @@ impl PreparedQueuePair {
 
     /// Initiate the connection, or accept it for a listener's incoming QP.
     pub async fn connect(self) -> Result<QueuePair> {
-        self.0.establish().await?;
+        self.0.establish(None).await?;
+        Ok(QueuePair(Arc::new(self.0)))
+    }
+
+    // Called only on a fresh QP, before any explicit receives can be posted.
+    pub(super) async fn connect_managed(mut self, config: PoolConfig) -> Result<QueuePair> {
+        let (pool, inbox) = Managed::new(self.pd(), config)?;
+        self.0.inbox = Some(inbox);
+        self.0.establish(Some(Box::new(pool))).await?;
         Ok(QueuePair(Arc::new(self.0)))
     }
 }
@@ -87,10 +99,22 @@ impl PreparedQueuePair {
 pub struct QueuePair(Arc<Endpoint>);
 
 impl Endpoint {
+    fn check_policy<Op: Operation>(&self) -> Result<()> {
+        if Op::DIRECTION == Direction::Recv && self.inbox.is_some() {
+            return Err(Error::InvalidArg(
+                "explicit RECV on a managed receive queue".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn try_submit<Op: Operation>(
         &self,
         op: Op,
     ) -> std::result::Result<Submitted<Op>, PostError<Op>> {
+        if let Err(error) = self.check_policy::<Op>() {
+            return Err(PostError::Rejected(error, op));
+        }
         let Some(qp) = self.submitter.upgrade() else {
             return Err(PostError::Rejected(
                 Error::ConnectionFault("QP retired"),
@@ -122,6 +146,9 @@ impl QueuePair {
     /// Wait for admission, post directly, then collect the typed completion.
     /// If posting is ambiguous, observe `closed()` instead of reclaiming memory.
     pub async fn submit<Op: Operation>(&self, op: Op) -> Op::Output {
+        if let Err(error) = self.0.check_policy::<Op>() {
+            return op.finish(Terminal(Err(error)));
+        }
         let Some(qp) = self.0.submitter.upgrade() else {
             return op.finish(Terminal(Err(Error::ConnectionFault("QP retired"))));
         };
@@ -146,6 +173,43 @@ impl QueuePair {
     /// Receive into the full writable capacity of the supplied buffer.
     pub async fn recv_into<B: RdmaBufMut + 'static>(&self, buf: B) -> (Result<RecvEvent>, B) {
         self.submit(op::Recv::new(buf)).await
+    }
+
+    async fn next_message(&self) -> Option<Result<ReceivedBuf>> {
+        let Some(inbox) = &self.0.inbox else {
+            return Some(Err(Error::InvalidArg(
+                "QP has no managed receive pool".into(),
+            )));
+        };
+        if let Some(message) = inbox.next().await {
+            return Some(message);
+        }
+        match self.closed().await {
+            CloseReason::LocalClose => None,
+            _ => Some(Err(Error::ConnectionFault(
+                "managed receive queue terminated",
+            ))),
+        }
+    }
+
+    /// Take the next message from a managed receive pool. A cancelled wait
+    /// consumes nothing. Release messages promptly to allow replenishment.
+    pub async fn recv(&self) -> Result<ReceivedBuf> {
+        self.next_message()
+            .await
+            .unwrap_or(Err(Error::ConnectionFault("QP closed")))
+    }
+
+    /// A view of the same queue as [`Self::recv`]. Ends after a clean local
+    /// close or one terminal error. Dropping the stream leaves messages queued.
+    pub fn receives(&self) -> BoxStream<'_, Result<ReceivedBuf>> {
+        stream::unfold(Some(self), |qp| async move {
+            let qp = qp?;
+            let item = qp.next_message().await?;
+            let next = item.is_ok().then_some(qp);
+            Some((item, next))
+        })
+        .boxed()
     }
 
     /// Drain accepted sends and disconnect. Cancelling the wait does not

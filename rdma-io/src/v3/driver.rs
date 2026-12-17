@@ -18,8 +18,9 @@ use super::events::{DeviceEvents, Watch};
 use super::op::private::Direction;
 use super::post::Submitter;
 use super::qp::Lifecycle;
+use super::receive::{Inbox, Managed};
 use super::registry::Limits;
-use super::{CloseReason, PreparedQueuePair, QueuePair, Reactor};
+use super::{CloseReason, PoolConfig, PreparedQueuePair, QueuePair, Reactor};
 use crate::device;
 use crate::pd::ProtectionDomain;
 use crate::qp::QpInitAttr;
@@ -144,6 +145,7 @@ enum Control {
     Resolve(SocketAddr, Setup),
     Establish {
         qp: Weak<Submitter<VerbsQp>>,
+        receives: Option<Box<Managed>>,
         reply: oneshot::Sender<Result<()>>,
     },
     Wake,
@@ -177,6 +179,11 @@ impl Listener {
 
     pub async fn accept(&self) -> Result<QueuePair> {
         self.prepare_accept().await?.connect().await
+    }
+
+    /// Prepost managed message buffers before accepting the connection.
+    pub async fn accept_with_receive_pool(&self, config: PoolConfig) -> Result<QueuePair> {
+        self.prepare_accept().await?.connect_managed(config).await
     }
 }
 
@@ -264,6 +271,18 @@ impl DriverHandle {
         self.prepare_connect(addr).await?.connect().await
     }
 
+    /// Prepost managed message buffers before initiating the handshake.
+    pub async fn connect_with_receive_pool(
+        &self,
+        addr: SocketAddr,
+        config: PoolConfig,
+    ) -> Result<QueuePair> {
+        self.prepare_connect(addr)
+            .await?
+            .connect_managed(config)
+            .await
+    }
+
     #[cfg(test)]
     pub(super) async fn create_qp(
         &self,
@@ -283,15 +302,17 @@ pub(super) struct Endpoint {
     pub(super) submitter: Weak<Submitter<VerbsQp>>,
     pub(super) pd: Arc<ProtectionDomain>,
     pub(super) life: Arc<Lifecycle>,
+    pub(super) inbox: Option<Inbox>,
     owner: mpsc::UnboundedSender<Control>,
 }
 
 impl Endpoint {
-    pub(super) async fn establish(&self) -> Result<()> {
+    pub(super) async fn establish(&self, receives: Option<Box<Managed>>) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.owner
             .unbounded_send(Control::Establish {
                 qp: self.submitter.clone(),
+                receives,
                 reply,
             })
             .map_err(|_| EXITED)?;
@@ -352,6 +373,7 @@ struct Route<N> {
     submitter: Arc<Submitter<VerbsQp>>,
     fd: Option<Box<FdCompletion<N>>>,
     cm: Option<Connection<N>>,
+    receives: Option<Box<Managed>>,
     life: Arc<Lifecycle>,
     flushing: bool,
 }
@@ -435,6 +457,7 @@ impl<R: Reactor> Progress<R> {
             submitter: Arc::downgrade(&submitter),
             pd,
             life: life.clone(),
+            inbox: None,
             owner,
         };
         self.routes.insert(
@@ -445,6 +468,7 @@ impl<R: Reactor> Progress<R> {
                 submitter,
                 fd,
                 cm,
+                receives: None,
                 life,
                 flushing: false,
             },
@@ -452,7 +476,7 @@ impl<R: Reactor> Progress<R> {
         Ok(endpoint)
     }
 
-    fn control(&mut self, message: Control) {
+    fn control(&mut self, cx: &mut Context<'_>, message: Control) {
         let running = self.shutdown.load(Ordering::Acquire) == RUNNING;
         match message {
             #[cfg(test)]
@@ -492,7 +516,11 @@ impl<R: Reactor> Progress<R> {
                     }
                 }
             }
-            Control::Establish { qp, reply } => {
+            Control::Establish {
+                qp,
+                mut receives,
+                reply,
+            } => {
                 let route = qp.upgrade().and_then(|qp| {
                     self.routes
                         .get_mut(&qp.registry.qp_num())
@@ -504,7 +532,18 @@ impl<R: Reactor> Progress<R> {
                     && route.life.request.load(Ordering::Acquire) == RUNNING
                     && let Some(cm) = &mut route.cm
                 {
-                    if !reply.is_canceled() && cm.establish(reply).is_err() {
+                    if reply.is_canceled() {
+                        return;
+                    }
+                    if let Some(pool) = &mut receives
+                        && let Err(error) = pool.refill(cx, &route.submitter)
+                    {
+                        route.terminate(CloseReason::QpFailure);
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                    route.receives = receives;
+                    if cm.establish(reply).is_err() {
                         route.terminate(CloseReason::CmFailure);
                     }
                 } else {
@@ -600,7 +639,7 @@ impl<R: Reactor> Progress<R> {
         let mut more = true;
         for _ in 0..SETUP_BUDGET {
             match self.rx.poll_next_unpin(cx) {
-                Poll::Ready(Some(message)) => self.control(message),
+                Poll::Ready(Some(message)) => self.control(cx, message),
                 Poll::Ready(None) => {
                     self.shutdown.fetch_max(GRACEFUL, Ordering::AcqRel);
                     more = false;
@@ -667,13 +706,26 @@ impl<R: Reactor> Progress<R> {
                 retired.push(number);
                 continue;
             }
-            let request = shutdown.max(route.life.request.load(Ordering::Acquire));
+            let mut request = shutdown.max(route.life.request.load(Ordering::Acquire));
+            if let Some(pool) = &mut route.receives
+                && let Err(error) = pool.progress(cx, &route.submitter, request == RUNNING)
+            {
+                if request == ABORT {
+                    tracing::debug!(number, %error, "managed receive ended during teardown");
+                } else {
+                    tracing::error!(number, %error, "managed receive failed");
+                    pool.fail(error);
+                    route.terminate(CloseReason::QpFailure);
+                    request = ABORT;
+                }
+            }
             if request == RUNNING {
                 continue;
             }
             let graceful = request == GRACEFUL;
             if !graceful {
                 route.terminate(CloseReason::LocalAbort);
+                route.receives = None;
             }
             let registry = &route.submitter.registry;
             if !route.flushing {
@@ -688,6 +740,9 @@ impl<R: Reactor> Progress<R> {
                         continue;
                     }
                 }
+                // Detach remaining tickets; the registry still retains posted
+                // buffers until their terminal CQEs arrive.
+                route.receives = None;
                 if let Some(cm) = &mut route.cm {
                     match cm.disconnect(graceful) {
                         Ok(true) => continue,

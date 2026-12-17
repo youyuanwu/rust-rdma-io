@@ -139,6 +139,32 @@ impl RdmaBuf for RegisteredBuf {
     }
 }
 
+/// A received message. Only the received payload is readable. Dropping this
+/// lease makes the slot available for reposting, including after a SEND.
+pub struct ReceivedBuf {
+    pub(super) buf: RegisteredBuf,
+    pub(super) imm: Option<u32>,
+}
+
+impl ReceivedBuf {
+    /// Raw immediate data, if the sender supplied it.
+    pub fn imm(&self) -> Option<u32> {
+        self.imm
+    }
+}
+
+impl private::Sealed for ReceivedBuf {
+    fn registration(&self) -> private::Registration<'_> {
+        private::Sealed::registration(&self.buf)
+    }
+}
+
+impl RdmaBuf for ReceivedBuf {
+    fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+}
+
 impl RdmaBufMut for RegisteredBuf {
     fn capacity(&self) -> usize {
         self.bytes().len()

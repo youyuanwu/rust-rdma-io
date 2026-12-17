@@ -82,13 +82,28 @@ use explicit receives for their setup token and subsequent doorbells, not
 the message pool. A doorbell lease and the ring bytes it announces have
 independent lifetimes.
 
-With a pool, the driver pre-posts leases up to the receive budget. Each
-successful completion identifies a lease and its received length. The driver
-queues a `ReceivedBuf` exposing only those bytes. The application can parse
-in place or forward the lease to a compatible QP:
+Choose `listener.accept_with_receive_pool(config)` on the server or
+`handle.connect_with_receive_pool(addr, config)` on the client. The choice
+is local; the two endpoints need not use the same policy. `recv_into` and
+explicit `op::Recv` submissions on a managed QP return `Error::InvalidArg`
+with the original buffer. `recv()` on an explicit QP also returns
+`Error::InvalidArg`.
+
+The [driver](../../../rdma-io/src/v3/receive.rs) preposts up to the smaller
+of `buffer_count` and the receive queue depth before the handshake. Each
+successful message occupies one slot until its lease is dropped. A
+`ReceivedBuf` implements `RdmaBuf`, not `RdmaBufMut`: only the received
+payload is readable. `imm()` preserves optional raw immediate bits. A
+remote-write doorbell cannot be delivered as a message.
 
 ```rust
-// Echo without a payload copy.
+use rdma_io::v3::PoolConfig;
+
+let qp = listener.accept_with_receive_pool(PoolConfig {
+    buffer_size: 4096,
+    buffer_count: 16,
+}).await?;
+// Echo without a payload copy. The client must have receive capacity.
 let msg = qp.recv().await?;
 let (result, msg) = qp.send(msg).await;
 result?;
@@ -103,8 +118,10 @@ free -> posted receive -> completed message -> application -> free
 
 Holding messages reduces available receive capacity. Returning a lease
 notifies the driver to replenish the queue; it never reposts a slot still
-held by a user or an in-flight operation. Keep enough independent send
-capacity that pre-posted receives cannot exhaust all writable buffers.
+held by a user or an in-flight operation. Do not have both peers forward
+every slot simultaneously: [both can run out of receive capacity](open-questions.md)
+while waiting for SEND completion. There is no implicit copy fallback or
+reserved forwarding capacity.
 
 ## Receive stream
 
@@ -123,9 +140,10 @@ while let Some(message) = incoming.next().await {
 ```
 
 The driver maintains multiple ordinary receive WRs, one per posted lease.
-Deliver each message once in receive order. Dropping the stream stops
-waiting without discarding queued messages. Report a terminal error once
-before ending the stream; a clean close ends it after queued messages drain.
+Each message is delivered once in receive order. Cancelling a wait does
+not reserve the next message for that waiter, even if the stream stays
+alive. A stream reports a terminal error once before ending; graceful
+local close ends it after queued messages drain.
 
 ## Copy boundaries
 

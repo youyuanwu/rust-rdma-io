@@ -29,8 +29,8 @@ dedicated FD pairs for progress. The task self-wakes and returns `Pending`
 when more work is needed. An idle FD task relies on the notifier and control
 wakers. There is no hidden executor, per-QP task or Tokio-specific yield.
 
-Current progress covers completions, device events, CM setup and QP
-retirement. Managed receive replenishment is a planned extension.
+Current progress covers completions, device events, CM setup, managed
+receive replenishment and QP retirement.
 
 | Work | Who runs it |
 |---|---|
@@ -97,6 +97,14 @@ default RC queue depths. A prepared QP can only post receives; `connect()`
 starts the appropriate active or passive handshake and waits for
 `Established`. Cancelling a handshake drops the application endpoint and
 requests forced retirement, including draining any preposted receives.
+
+For [managed receives](registered-buffers.md#provided-receive-buffers), the
+application registers a private pool during setup. The same driver posts
+the first batch before starting the handshake. After sweeping the CQs it
+collects the ready prefix of the posted receive tickets and refills the
+queue. A pending pool acquisition wakes the driver when a slot returns,
+even with no outstanding receive WRs. Teardown stops replenishment and
+detaches remaining tickets without releasing the registry's DMA holds.
 
 ## Device event handling
 

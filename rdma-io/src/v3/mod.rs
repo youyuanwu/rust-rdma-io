@@ -39,10 +39,13 @@ pub mod op;
 mod post;
 mod qp;
 mod reactor;
+mod receive;
 mod registry;
 mod submitted;
 
-pub use buf::{PoolConfig, RdmaBuf, RdmaBufMut, RegisteredBuf, RegisteredBufPool, RegisteredSlice};
+pub use buf::{
+    PoolConfig, RdmaBuf, RdmaBufMut, ReceivedBuf, RegisteredBuf, RegisteredBufPool, RegisteredSlice,
+};
 pub use driver::{CompletionMode, DriverBuilder, DriverHandle, Listener, RdmaDriver};
 pub use op::{Operation, RecvEvent};
 pub use post::PostError;

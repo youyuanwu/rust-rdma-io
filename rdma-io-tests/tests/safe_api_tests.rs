@@ -182,10 +182,19 @@ fn safe_v3_view_holds_slot_and_preserves_parent_length() {
     assert_eq!(next.capacity(), 8);
 }
 
+fn software_cm_context() -> Arc<device::Context> {
+    let devices = rdma_io::cm::RdmaCmDeviceList::new().unwrap();
+    let name = devices
+        .device_names()
+        .into_iter()
+        .find(|name| name.starts_with("siw") || name.starts_with("rxe"))
+        .expect("software CM context");
+    devices.context_by_name(&name).unwrap()
+}
+
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_cm_send_recv_echo() {
     use futures_util::FutureExt;
-    use rdma_io::cm::RdmaCmDeviceList;
     use rdma_io::v3::{
         CloseReason, CompletionMode, PostError, RdmaDriver, RecvEvent, TokioReactor, op,
     };
@@ -193,13 +202,7 @@ async fn safe_v3_cm_send_recv_echo() {
     use std::time::Duration;
 
     require_software_rdma!();
-    let devices = RdmaCmDeviceList::new().unwrap();
-    let name = devices
-        .device_names()
-        .into_iter()
-        .find(|name| name.starts_with("siw") || name.starts_with("rxe"))
-        .expect("software CM context");
-    let ctx = devices.context_by_name(&name).unwrap();
+    let ctx = software_cm_context();
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
@@ -220,6 +223,10 @@ async fn safe_v3_cm_send_recv_echo() {
                 Ok::<_, rdma_io::Error>((server.connect().await?, request))
             };
             let (client, (server, request)) = tokio::try_join!(client.connect(), incoming).unwrap();
+            assert!(matches!(
+                client.recv().await,
+                Err(rdma_io::Error::InvalidArg(_))
+            ));
             let payload = RegisteredBuf::register(client.pd(), b"ping".to_vec()).unwrap();
             let Err(PostError::Rejected(rdma_io::Error::InvalidArg(_), unposted)) =
                 server.try_submit(op::Send::new(payload))
@@ -273,6 +280,96 @@ async fn safe_v3_cm_send_recv_echo() {
         })
         .await
         .unwrap_or_else(|_| panic!("{mode:?} CM echo timed out"));
+    }
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_managed_receives_repost_after_echo() {
+    use futures_util::{FutureExt, StreamExt};
+    use rdma_io::v3::{CompletionMode, PostError, RdmaDriver, TokioReactor, op};
+    use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
+    use std::time::Duration;
+
+    require_software_rdma!();
+    let ctx = software_cm_context();
+    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let progress = tokio::spawn(driver.run());
+            let listener = handle.listen(bind_addr()).await.unwrap();
+            let addr = connect_addr_for(Some(listener.local_addr()));
+            let config = PoolConfig {
+                buffer_size: 64,
+                buffer_count: 1,
+            };
+            let (client, server) = tokio::try_join!(
+                handle.connect_with_receive_pool(
+                    addr,
+                    PoolConfig {
+                        buffer_count: 2,
+                        ..config
+                    }
+                ),
+                listener.accept_with_receive_pool(config),
+            )
+            .unwrap();
+
+            let buf = RegisteredBuf::register(client.pd(), b"first".to_vec()).unwrap();
+            let Err(PostError::Rejected(rdma_io::Error::InvalidArg(_), recv)) =
+                client.try_submit(op::Recv::new(buf))
+            else {
+                panic!("explicit RECV must not compete with the pool");
+            };
+            let (result, mut buf) = client.recv_into(recv.into_inner()).await;
+            assert!(matches!(result, Err(rdma_io::Error::InvalidArg(_))));
+            assert_eq!(buf.as_slice(), b"first");
+            assert!(server.recv().now_or_never().is_none());
+            let mut cancelled = server.receives();
+            assert!(cancelled.next().now_or_never().is_none());
+
+            // A cancelled next() must not reserve a message for the idle stream.
+            let mut slot = None;
+            for payload in [b"first".as_slice(), b"2"] {
+                buf.as_mut_slice()[..payload.len()].copy_from_slice(payload);
+                buf.set_len(payload.len()).unwrap();
+                let (sent, returned) = client.send(buf).await;
+                sent.unwrap();
+                buf = returned;
+                let msg = server.recv().await.unwrap();
+                assert_eq!(msg.as_slice(), payload);
+                assert_eq!(msg.imm(), None);
+                let ptr = msg.as_slice().as_ptr() as usize;
+                assert_eq!(*slot.get_or_insert(ptr), ptr);
+                let (sent, msg) = server.send(msg).await;
+                sent.unwrap();
+                assert_eq!(msg.as_slice().as_ptr() as usize, ptr);
+                // Return the only receive slot while the FD driver is idle.
+                std::thread::spawn(move || drop(msg)).join().unwrap();
+                tokio::task::yield_now().await;
+            }
+
+            drop(cancelled);
+            let mut stream = client.receives();
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(first.as_slice(), b"first");
+            drop(stream);
+            let second = client.recv().await.unwrap();
+            assert_eq!(second.as_slice(), b"2");
+            server.close().await.unwrap();
+            assert!(server.receives().next().await.is_none());
+            let mut ended = client.receives();
+            assert!(ended.next().await.unwrap().is_err());
+            assert!(ended.next().await.is_none());
+            handle.shutdown();
+            progress.await.unwrap().unwrap();
+            assert_eq!(first.as_slice(), b"first");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} managed receive timed out"));
     }
 }
 

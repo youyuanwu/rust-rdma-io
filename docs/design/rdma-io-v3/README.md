@@ -17,8 +17,9 @@ busy-poll modes, [device events](execution.md#device-event-handling),
 shutdown and abort. Only the Tokio adapter requires the `tokio` feature.
 [CM setup](../../../rdma-io/src/v3/cm.rs) and the public
 [QP API](../../../rdma-io/src/v3/qp.rs) support standalone RC SEND and
-explicit RECV (`recv_into`). Managed receives, one-sided operations and
-transport rewrites are not yet implemented.
+explicit RECV (`recv_into`) or [managed receive pools](registered-buffers.md#provided-receive-buffers)
+with `recv()` and `receives()`. One-sided operations and transport rewrites
+are not yet implemented.
 
 ## Library boundary
 
@@ -95,6 +96,10 @@ received?;
 let (sent, _) = qp.send(buf).await;
 sent?;
 ```
+
+For repeated messages, `listener.accept_with_receive_pool(config)` and
+`handle.connect_with_receive_pool(addr, config)` prepost and replenish
+receives automatically. See the [zero-copy echo](registered-buffers.md#provided-receive-buffers).
 
 The snippets show the successful path. Supervise the driver and QP
 independently in applications. The following **proposed** example also
@@ -222,9 +227,11 @@ FD arming and recording-backend tests use a local RDMA device. The live
 loopback tests use RXE to post SEND and RECV, both with direct sweeps and
 with an externally spawned task in both modes. The latter also verifies that
 shutdown flushes an unmatched receive before the task exits.
-`cargo test -p rdma-io-tests --test safe_api_tests safe_v3_cm_send_recv_echo`
+`cargo test -p rdma-io-tests --test safe_api_tests safe_v3_`
 exercises the public CM handshake, preposted receives, echo, disconnect
-isolation and abort in both modes on SIW or RXE. Device-dependent tests
+isolation and abort in both modes on SIW or RXE. The managed echo test
+also checks cancellation, FIFO delivery and reuse of a single receive slot
+after forwarding. Device-dependent tests
 log `SKIPPED` and return when the required device is absent; failures on
 a selected device fail the test.
 
