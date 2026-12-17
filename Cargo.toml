@@ -51,6 +51,5 @@ cc = "1"
 tonic-prost-build = "0.14"
 
 # Dev / test
-tempfile = "3"
 test-log = { version = "0.2", features = ["trace"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
