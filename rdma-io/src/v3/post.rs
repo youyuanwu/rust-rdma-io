@@ -1,6 +1,7 @@
 //! Direct, single-WR posting. The caller owns the operation until admission;
 //! from then on the registry retains the buffer independently of the ticket.
 
+use std::sync::Weak;
 use std::{fmt, ptr};
 
 use rdma_io_sys::{ibv_recv_wr, ibv_send_wr, rdma_wrap_ibv_post_recv, rdma_wrap_ibv_post_send};
@@ -102,14 +103,35 @@ impl<Q: Target> Submitter<Q> {
 
     /// Wait only for admission. There is no suspension point between
     /// publishing the route, calling verbs and resolving the posting token.
-    pub(super) async fn post<Op: Operation>(&self, op: Op) -> PostResult<Op> {
-        let (op, prepared) = self.prepare(op)?;
-        let posting = self
-            .registry
+    pub(super) async fn post<Op: Operation>(target: &Weak<Self>, op: Op) -> PostResult<Op> {
+        let Some(qp) = target.upgrade() else {
+            return Err(PostError::Rejected(
+                Error::ConnectionFault("QP retired"),
+                op,
+            ));
+        };
+        let (op, prepared) = qp.prepare(op)?;
+        let op = match qp.registry.try_register(op) {
+            Ok(posting) => return qp.issue(posting, prepared),
+            Err((Error::WouldBlock, op)) => op,
+            Err((error, op)) => return Err(PostError::Rejected(error, op)),
+        };
+        // A suspended capacity waiter must not keep a removed device's CM ID
+        // alive. Only the short synchronous posting call needs the QP itself.
+        let registry = qp.registry.clone();
+        drop(qp);
+        let posting = registry
             .register(op)
             .await
             .map_err(|(error, op)| PostError::Rejected(error, op))?;
-        self.issue(posting, prepared)
+        let Some(qp) = target.upgrade() else {
+            let op = posting.unposted().map_err(PostError::Fault)?;
+            return Err(PostError::Rejected(
+                Error::ConnectionFault("QP retired"),
+                op,
+            ));
+        };
+        qp.issue(posting, prepared)
     }
 
     fn issue<Op: Operation>(
@@ -164,7 +186,7 @@ impl<Q: Target> Submitter<Q> {
         // No matching bad_wr: retain the route as potentially posted. Only a
         // terminal CQE can release the buffer, even though no ticket escapes.
         self.stop();
-        drop(posting.posted().map_err(PostError::Fault)?);
+        posting.uncertain().map_err(PostError::Fault)?;
         Err(PostError::Fault(error))
     }
 }
@@ -320,6 +342,55 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn fd_stale_id_does_not_abandon_other_completions() {
+        use crate::qp::QpInitAttr;
+        use crate::v3::{CloseReason, RdmaDriver, TokioReactor};
+
+        let ctx = require_rdma_device!(rxe);
+        let pd = ctx.alloc_pd().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .build(ctx)
+                .unwrap();
+            let progress = tokio::spawn(driver.run());
+            let endpoint = handle
+                .create_qp(pd.clone(), QpInitAttr::default())
+                .await
+                .unwrap();
+            let submitter = endpoint.submitter.upgrade().unwrap();
+            let VerbsQp::Raw(qp) = &submitter.qp else {
+                panic!("expected raw QP")
+            };
+            connect_loopback(qp, &pd);
+            let recv = || {
+                let buf = RegisteredBuf::register(&pd, vec![0; 8]).unwrap();
+                submitter.try_post(op::Recv::new(buf)).unwrap()
+            };
+            let first = recv();
+            let second = recv();
+            // A signaled empty SEND outside the registry produces an unknown
+            // WR ID on this known QP, without exposing any untracked memory.
+            qp.post_send(&mut SendWr::new(u64::MAX, WrOpcode::Send).flags(SendFlags::SIGNALED))
+                .unwrap();
+            assert_eq!(endpoint.life.closed().await, CloseReason::QpFailure);
+            first.await.0.unwrap();
+            assert!(matches!(
+                second.await.0,
+                Err(Error::WorkCompletion {
+                    status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+                    ..
+                })
+            ));
+            handle.shutdown();
+            progress.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
     async fn live_rxe_spawned_driver_rearms_and_flushes_pending_receive() {
         use crate::qp::QpInitAttr;
         use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
@@ -348,7 +419,9 @@ mod tests {
                     let src = RegisteredBuf::register(&pd, payload.to_vec()).unwrap();
                     let dst = RegisteredBuf::register(&pd, vec![0; 16]).unwrap();
                     let recv = submitter.try_post(op::Recv::new(dst)).unwrap();
-                    let send = submitter.post(op::Send::new(src)).await.unwrap();
+                    let send = Submitter::post(&endpoint.submitter, op::Send::new(src))
+                        .await
+                        .unwrap();
                     send.await.0.unwrap();
                     let (result, dst) = recv.await;
                     result.unwrap();
@@ -384,7 +457,8 @@ mod tests {
             },
         )
         .unwrap();
-        let submitter = Submitter::new(Recording::new(pd.clone()), LIMITS, LIMITS);
+        let submitter = Arc::new(Submitter::new(Recording::new(pd.clone()), LIMITS, LIMITS));
+        let target = Arc::downgrade(&submitter);
         let mut send = pool.try_acquire().unwrap().slice(4..20);
         send.set_len(5).unwrap();
         let send_addr = send.as_slice().as_ptr() as u64;
@@ -393,8 +467,7 @@ mod tests {
         let recv_addr = recv.as_mut_slice().as_ptr() as u64;
 
         let sent = submitter.try_post(op::Send::new(send)).unwrap();
-        let received = submitter
-            .post(op::Recv::new(recv))
+        let received = Submitter::post(&target, op::Recv::new(recv))
             .now_or_never()
             .unwrap()
             .unwrap();
@@ -404,7 +477,7 @@ mod tests {
         else {
             panic!("busy send queue did not return the input");
         };
-        let mut waiting = Box::pin(submitter.post(empty));
+        let mut waiting = Box::pin(Submitter::post(&target, empty));
         assert!(waiting.as_mut().now_or_never().is_none());
         let requests = submitter.qp.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
@@ -480,6 +553,8 @@ mod tests {
             Err(PostError::Fault(Error::Verbs(_)))
         ));
         assert_eq!(pool.available(), 0);
+        assert!(submitter.registry.only_uncertain());
+        assert!(!submitter.registry.drained());
         let id = submitter.qp.requests.lock().unwrap()[1].0;
         submitter
             .dispatch(Direction::Send, completion(id, rdma_io_sys::IBV_WC_SEND, 0))

@@ -75,10 +75,14 @@ registers a progress waker while posting is unresolved: a rejection or an
 early completion can resolve on the posting thread without another CQ
 notification. A contradictory rejection wakes the driver to report failure
 and quarantine rather than waiting for a nonexistent second completion.
-[Device events](execution.md#device-event-handling) are handled independently
-of CQ readiness. Peer disconnect and CM device removal stop admission and
-notify observers on the affected connection. The CM-managed QP retains its
-ID and event channel even if the driver must quarantine unresolved work.
+
+An error without a matching `bad_wr` leaves acceptance **unconfirmed**.
+The driver requests ERR and continues routing late completions while
+confirmed work drains. At shutdown, if only unconfirmed posts remain
+after the flush recheck, it returns an error and quarantines the unresolved
+resources. This is not a timeout or permission to recycle any buffer.
+Ordinary CQ loss retains the QP and its CM ID; [device removal](#driver-loss-or-unusable-cq)
+requires separate cleanup.
 
 **SIW ordering:** a local disconnect can flush the peer's receive queue
 before the driver observes the peer's CM event. In loopback testing,
@@ -176,8 +180,12 @@ until process exit. Do not report a successful shutdown or wait forever in
 `Drop`. A deadline bounds waiting, not DMA.
 
 For [device removal](https://man7.org/linux/man-pages/man3/rdma_get_cm_event.3.html),
-acknowledge the CM event and perform the required ID teardown. Do not wait
-for a dead CQ or skip required device cleanup because buffers are retained.
+the driver acknowledges the CM event before handling it. Removal of a
+connection's device or a fatal device event fails drivers on the pinned
+context without waiting for dead CQs. The last active poster releases
+the QP before its ID and channel; suspended capacity waiters retain only
+the operation tables, not the QP. The tables retain unresolved cells and
+their registrations independently of CM teardown.
 [`ibv_close_device`](https://man7.org/linux/man-pages/man3/ibv_open_device.3.html)
 does not release all resources. The optional `RDMAV_ALLOW_DISASSOC_DESTROY`
 mode can translate destroy `EIO` to success and forbids concurrent event

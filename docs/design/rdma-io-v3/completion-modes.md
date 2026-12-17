@@ -34,8 +34,10 @@ directions to drain before releasing either reservation. A completion that
 raced its posting call still occupies a slot; an uncollected ticket does not
 occupy CQ capacity.
 
-A stale ID stops admission for the identified QP. An unknown QP or CQ poll
-failure stops admission for the pair. A failed CQ is not polled again, but
+A stale ID stops admission for the identified QP in both modes. The driver
+continues polling its usable queues for outstanding work, including flushes.
+An unknown QP or CQ poll failure stops admission for the pair.
+A failed CQ is not polled again, but
 the other direction can continue draining. Sweeps return the first fault
 after processing the batch and the other direction. Ordinary failed WRs
 deliver their status to the owning ticket. Driver drop quarantines unresolved

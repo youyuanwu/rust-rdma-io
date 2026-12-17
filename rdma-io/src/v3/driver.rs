@@ -13,7 +13,10 @@ use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
 
 use super::cm::{Connection, Resolving, Source, VerbsQp};
-use super::completion::{CompletionDriver, fd::FdCompletion};
+use super::completion::{
+    CompletionDriver,
+    fd::{FdCompletion, FdProgress},
+};
 use super::events::{DeviceEvents, Watch};
 use super::op::private::Direction;
 use super::post::Submitter;
@@ -85,6 +88,12 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
     /// [`crate::cm::RdmaCmDeviceList::context_by_name`], not a separately
     /// opened verbs context, even for the same device.
     pub fn build(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, RdmaDriver)> {
+        let (handle, mut state) = self.build_progress(ctx)?;
+        let progress = Box::pin(poll_fn(move |cx| state.poll(cx)));
+        Ok((handle, RdmaDriver { progress }))
+    }
+
+    fn build_progress(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, Progress<R>)> {
         let events = DeviceEvents::new(&ctx);
         let shared = match self.mode {
             CompletionMode::Fd => None,
@@ -102,7 +111,7 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
             tx,
             shutdown: shutdown.clone(),
         };
-        let mut state = Progress {
+        let state = Progress {
             shared_faults: shared.as_ref().map(|pair| events.watch_cqs(pair.cqs())),
             events,
             ctx,
@@ -115,8 +124,7 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
             rx,
             shutdown,
         };
-        let progress = Box::pin(poll_fn(move |cx| state.poll(cx)));
-        Ok((handle, RdmaDriver { progress }))
+        Ok((handle, state))
     }
 }
 
@@ -402,6 +410,22 @@ impl<N> Drop for Route<N> {
     }
 }
 
+impl<R: Reactor> Drop for Progress<R> {
+    fn drop(&mut self) {
+        if self.events.lost_device() {
+            self.fail_all(CloseReason::DeviceFailure);
+            if let Some(shared) = &mut self.shared {
+                shared.device_removed();
+            }
+            for route in self.routes.values_mut() {
+                if let Some(fd) = &mut route.fd {
+                    fd.driver.device_removed();
+                }
+            }
+        }
+    }
+}
+
 impl<R: Reactor> Progress<R> {
     fn create(
         &mut self,
@@ -589,7 +613,17 @@ impl<R: Reactor> Progress<R> {
                 let Poll::Ready(result) = listener.source.poll_request(cx, &self.reactor) else {
                     return true;
                 };
-                ready.push((listener.pending.take().unwrap(), result));
+                let setup = listener.pending.take().unwrap();
+                match result {
+                    Ok(None) => {
+                        let _ = setup
+                            .reply
+                            .send(Err(Error::ConnectionFault("listener device removed")));
+                        return false;
+                    }
+                    Ok(Some(cm)) => ready.push((setup, Ok(cm))),
+                    Err(error) => ready.push((setup, Err(error))),
+                }
             }
             // One request per listener per turn. Register for the next waiter.
             cx.waker().wake_by_ref();
@@ -624,16 +658,6 @@ impl<R: Reactor> Progress<R> {
         self.events
             .poll(cx, &self.ctx, &self.reactor)
             .inspect_err(|_| self.fail_all(CloseReason::DeviceFailure))?;
-        if self
-            .shared_faults
-            .as_ref()
-            .is_some_and(|cqs| cqs.iter().any(Watch::failed))
-        {
-            self.fail_all(CloseReason::CqFailure);
-            return Poll::Ready(Err(Error::ConnectionFault(
-                "shared completion queue failed",
-            )));
-        }
         // Register the control waker before checking the shutdown flag. Limit
         // setup work so a burst of connections cannot starve completion polling.
         let mut more = true;
@@ -658,6 +682,39 @@ impl<R: Reactor> Progress<R> {
             self.listeners.clear();
             self.resolving.clear();
         }
+        // Process removal before touching a possibly dead CQ. All routes on
+        // this driver use the same pinned verbs context.
+        for route in self.routes.values_mut() {
+            if let Some(cm) = &mut route.cm
+                && let Some(reason) = cm.poll(cx)
+            {
+                if reason == CloseReason::DeviceFailure {
+                    self.events.device_removed();
+                    return Poll::Ready(Err(Error::ConnectionFault("CM device removed")));
+                }
+                let reason = if reason == CloseReason::LocalClose
+                    && self.shutdown.load(Ordering::Acquire) == ABORT
+                {
+                    CloseReason::LocalAbort
+                } else {
+                    reason
+                };
+                route.terminate(reason);
+                if let Some(fd) = &mut route.fd {
+                    fd.recheck();
+                }
+            }
+        }
+        if self
+            .shared_faults
+            .as_ref()
+            .is_some_and(|cqs| cqs.iter().any(Watch::failed))
+        {
+            self.fail_all(CloseReason::CqFailure);
+            return Poll::Ready(Err(Error::ConnectionFault(
+                "shared completion queue failed",
+            )));
+        }
         if let Some(driver) = &mut self.shared {
             driver
                 .sweep_with(|number, error| {
@@ -671,14 +728,6 @@ impl<R: Reactor> Progress<R> {
         let mut retired = Vec::new();
         let mut closing = Vec::new();
         for (&number, route) in &mut self.routes {
-            if let Some(cm) = &mut route.cm
-                && let Some(reason) = cm.poll(cx)
-            {
-                route.terminate(reason);
-                if let Some(fd) = &mut route.fd {
-                    fd.recheck();
-                }
-            }
             let mut cq_failed = route
                 .cq_faults
                 .as_ref()
@@ -693,9 +742,13 @@ impl<R: Reactor> Progress<R> {
                 && let Some(fd) = &mut route.fd
                 && let Poll::Ready(result) = fd.poll_progress(cx)
             {
-                if let Err(error) = result {
-                    tracing::error!(number, %error, "dedicated CQ progress failed");
-                    cq_failed = true;
+                match result {
+                    Ok(FdProgress::Work) => {}
+                    Ok(FdProgress::QpFault) => route.terminate(CloseReason::QpFailure),
+                    Err(error) => {
+                        tracing::error!(number, %error, "dedicated CQ progress failed");
+                        cq_failed = true;
+                    }
                 }
                 more = true;
             }
@@ -725,7 +778,7 @@ impl<R: Reactor> Progress<R> {
             };
             // The peer may need another receive before it can make progress
             // on our accepted sends. Keep reposting until the send drain ends.
-            let replenish = request == RUNNING || (graceful && !quiesced);
+            let replenish = request == RUNNING || (graceful && !quiesced && !route.flushing);
             if let Some(pool) = &mut route.receives
                 && let Err(error) = pool.progress(cx, &route.submitter, replenish)
             {
@@ -745,7 +798,6 @@ impl<R: Reactor> Progress<R> {
             }
             if !graceful {
                 route.terminate(CloseReason::LocalAbort);
-                route.receives = None;
             }
             if quiesced || route.flushing {
                 closing.push((number, route, graceful));
@@ -755,12 +807,12 @@ impl<R: Reactor> Progress<R> {
         // Finish this turn's reposts before disconnecting any local peer.
         // SIW can flush the peer RQ during disconnect, then accept a late
         // userspace repost that will never receive a flush completion.
+        let mut uncertain = 0;
         for (number, route, graceful) in closing {
             let registry = &route.submitter.registry;
             if !route.flushing {
-                // Detach remaining tickets; the registry still retains posted
-                // buffers until their terminal CQEs arrive.
-                route.receives = None;
+                // Keep managed tickets through retirement. A successful
+                // receive can still be behind another QP's batch on the CQ.
                 if let Some(cm) = &mut route.cm {
                     match cm.disconnect(graceful) {
                         Ok(true) => continue,
@@ -780,6 +832,10 @@ impl<R: Reactor> Progress<R> {
                 };
                 driver.retire(number)?;
                 retired.push(number);
+            } else if route.flushing && shutdown != RUNNING && registry.only_uncertain() {
+                // ERR cannot flush a WR the provider never accepted. Continue
+                // routing late completions while other QPs finish draining.
+                uncertain += 1;
             } else if !route.flushing {
                 if let Err(error) = route.submitter.qp.to_error() {
                     tracing::error!(number, %error, "quarantining QP after failed ERR transition");
@@ -798,10 +854,10 @@ impl<R: Reactor> Progress<R> {
         for number in retired {
             self.routes.remove(&number);
         }
-        if shutdown != RUNNING && self.routes.is_empty() {
-            if self.quarantined {
+        if shutdown != RUNNING && self.routes.len() == uncertain {
+            if self.quarantined || uncertain != 0 {
                 return Poll::Ready(Err(Error::ConnectionFault(
-                    "unresolved operations quarantined after QP or CQ failure",
+                    "unresolved operations quarantined during shutdown",
                 )));
             }
             return Poll::Ready(Ok(()));
@@ -828,6 +884,118 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[test_log::test]
+    fn shutdown_reports_an_unconfirmed_post_without_a_cqe() {
+        use crate::v3::op::tests::Probe;
+        use crate::wc::WorkCompletion;
+
+        let ctx = require_rdma_device!(rxe);
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            let (handle, mut state) = RdmaDriver::builder()
+                .reactor(TestReactor)
+                .completion_mode(mode)
+                .build_progress(ctx.clone())
+                .unwrap();
+            let endpoint = state
+                .create(
+                    ctx.alloc_pd().unwrap(),
+                    QpInitAttr::default(),
+                    handle.tx.clone(),
+                    None,
+                )
+                .unwrap();
+            let qp = endpoint.submitter.upgrade().unwrap();
+            let VerbsQp::Raw(raw) = &qp.qp else {
+                panic!("expected raw QP")
+            };
+            raw.to_init(1, 0, 0).unwrap();
+            let input = Arc::new(());
+            let posting = qp.registry.try_register(Probe(input.clone())).unwrap();
+            let mut wc = WorkCompletion::default();
+            wc.inner.qp_num = qp.registry.qp_num();
+            wc.inner.wr_id = posting.wr_id();
+            posting.uncertain().unwrap();
+            endpoint.abort_with(CloseReason::QpFailure);
+            handle.abort();
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(state.poll(&mut cx).is_pending());
+            assert!(matches!(
+                state.poll(&mut cx),
+                Poll::Ready(Err(Error::ConnectionFault(_)))
+            ));
+            assert!(!qp.registry.drained());
+            assert_eq!(Arc::strong_count(&input), 2);
+            // No DMA was issued for this probe. Resolve the simulated post
+            // before dropping the driver so the test need not leak a real QP.
+            qp.dispatch(Direction::Send, wc).unwrap();
+            assert_eq!(Arc::strong_count(&input), 1);
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn removed_device_releases_cm_id_without_returning_unresolved_inputs() {
+        use crate::cm::RdmaCmDeviceList;
+        use crate::v3::{TokioReactor, op::tests::Probe};
+        use crate::wc::WorkCompletion;
+        use std::net::UdpSocket;
+
+        let device = require_rdma_device!(rxe);
+        let ctx = RdmaCmDeviceList::new()
+            .unwrap()
+            .context_by_name(device.device_name().unwrap())
+            .unwrap();
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("8.8.8.8:80").unwrap();
+        let (handle, mut state) = RdmaDriver::builder()
+            .reactor(TokioReactor)
+            .build_progress(ctx)
+            .unwrap();
+        let prepared = tokio::select! {
+            exit = poll_fn(|cx| state.poll(cx)) => panic!("premature driver exit: {exit:?}"),
+            result = handle.prepare_connect(socket.local_addr().unwrap()) => result.unwrap(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("route setup timed out"),
+        };
+        let target = &prepared.0.submitter;
+        let qp = target.upgrade().unwrap();
+        let VerbsQp::Managed { _owner, .. } = &qp.qp else {
+            panic!("expected CM QP")
+        };
+        let id = Arc::downgrade(_owner);
+        let registry = qp.registry.clone();
+        drop(qp);
+
+        // Simulate a full SQ and a waiter that is not scheduled again until
+        // after removal. The waiter must not pin the CM resources.
+        let input = Arc::new(());
+        let mut completions = Vec::new();
+        for _ in 0..registry.depth(Direction::Send) {
+            let posting = registry.try_register(Probe(input.clone())).unwrap();
+            let mut wc = WorkCompletion::default();
+            wc.inner.qp_num = registry.qp_num();
+            wc.inner.wr_id = posting.wr_id();
+            completions.push(wc);
+            drop(posting.posted().unwrap());
+        }
+        let mut waiting = Box::pin(Submitter::post(target, Probe(Arc::new(()))));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        state.events.device_removed();
+        assert!(poll_fn(|cx| state.poll(cx)).await.is_err());
+        drop(state);
+        assert!(id.upgrade().is_none());
+        assert_eq!(prepared.0.life.closed().await, CloseReason::DeviceFailure);
+        assert_eq!(Arc::strong_count(&input), completions.len() + 1);
+        assert!(matches!(
+            waiting.await,
+            Err(crate::v3::PostError::Rejected(..))
+        ));
+        for wc in completions {
+            registry.dispatch(Direction::Send, wc).unwrap();
+        }
+        assert_eq!(Arc::strong_count(&input), 1);
     }
 
     #[test_log::test]

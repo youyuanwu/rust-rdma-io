@@ -143,9 +143,18 @@ impl<C, Q> CompletionDriver<C, Q> {
             }
         }
     }
+
+    /// CM requires QP and ID destruction on device removal. Release the QP
+    /// owners instead of leaking whole submitters in Drop. The operation tables
+    /// still quarantine every unresolved DMA buffer independently.
+    pub(super) fn device_removed(&mut self) {
+        self.stop();
+        self.routes.clear();
+    }
 }
 
 impl<C: PollCq, Q> CompletionDriver<C, Q> {
+    #[cfg(test)]
     pub(super) fn sweep(&mut self) -> Result<usize> {
         self.sweep_with(|_, error| Err(error))
     }

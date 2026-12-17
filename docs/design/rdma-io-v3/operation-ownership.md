@@ -55,6 +55,7 @@ verbs call. Whichever side arrives second resolves the entry:
 | Post accepted | Matching CQE | The driver retires the route and completes the ticket. |
 | Matching CQE | Post accepted | The poster retires the route and publishes the saved result before returning the ticket. |
 | Confirmed post rejection | No CQE expected | Retire the route and return the original operation. |
+| Unconfirmed acceptance | Matching CQE | Retire the detached route. Without a CQE, quarantine the input at driver shutdown. |
 | Matching CQE | Post rejection | Report a contradictory result as a fault; do not return the operation for retry. |
 
 Publish results and wake tasks **outside** the table lock. An unexpected

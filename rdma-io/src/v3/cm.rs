@@ -16,7 +16,7 @@ use crate::qp::{QpInitAttr, QueuePair};
 use crate::{Error, Result};
 
 // Field order matters: destroy the QP before its ID, and the ID before its
-// channel. Even a quarantined submitter must retain the complete chain.
+// channel. Active posters retain this chain even during device removal.
 pub(super) struct Id {
     id: CmId,
     channel: EventChannel,
@@ -160,14 +160,17 @@ impl<N: FdNotifier> Source<N> {
         &mut self,
         cx: &mut Context<'_>,
         reactor: &impl Reactor<Notifier = N>,
-    ) -> Poll<Result<Connection<N>>> {
+    ) -> Poll<Result<Option<Connection<N>>>> {
         let event = std::task::ready!(self.poll_event(cx))?;
+        if event.kind == Event::DeviceRemoval {
+            return Poll::Ready(Ok(None));
+        }
         event.check(Event::ConnectRequest)?;
         let child = event
             .child
             .ok_or(Error::ConnectionFault("missing child CM ID"))?;
         let source = Self::open(reactor, Some(child))?;
-        Poll::Ready(Ok(Connection::new(source, true)))
+        Poll::Ready(Ok(Some(Connection::new(source, true))))
     }
 }
 

@@ -129,6 +129,18 @@ impl Managed {
                 break;
             };
             self.posted.pop_front();
+            if !replenish
+                && matches!(
+                    result,
+                    Err(Error::WorkCompletion {
+                        status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+                        ..
+                    })
+                )
+            {
+                // A flushed slot is not a message or a stream failure on close.
+                continue;
+            }
             let RecvEvent::Message { imm, .. } = result? else {
                 return Err(Error::ConnectionFault(
                     "managed receive consumed a remote write",

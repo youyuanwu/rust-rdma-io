@@ -582,12 +582,9 @@ impl CmQueuePair {
 
     /// Transition the QP to the ERROR state (`IBV_QPS_ERR`).
     ///
-    /// Legal from any state. Forces every outstanding send/recv work request to
-    /// complete (as success or `IBV_WC_WR_FLUSH_ERR`), so a completion-draining
-    /// teardown barrier is guaranteed to terminate rather than waiting on WRs
-    /// that would otherwise never complete. Idempotent: a best-effort no-op if
-    /// the QP is already in ERROR (e.g. an RDMA-CM disconnect already moved it
-    /// there).
+    /// Request flushing of outstanding work. This is not proof of completion:
+    /// a removed device or an unconfirmed post may never produce a CQE.
+    /// No-op if the QP is already in ERROR.
     pub fn to_error(&self) -> Result<()> {
         if unsafe { (*self.qp).state } == IBV_QPS_ERR {
             return Ok(());

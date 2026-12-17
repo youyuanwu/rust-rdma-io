@@ -11,6 +11,11 @@ use crate::device;
 use crate::v3::{FdNotifier, Reactor};
 use crate::{Error, Result};
 
+pub(crate) enum FdProgress {
+    Work,
+    QpFault,
+}
+
 pub(crate) struct FdCompletion<N> {
     notifier: N,
     pub(crate) driver: CompletionDriver,
@@ -45,7 +50,7 @@ impl<N: FdNotifier> FdCompletion<N> {
 
     /// A ready result accounts for one bounded sweep. Poll again after
     /// processing it; only Pending permits the outer driver to park.
-    pub(crate) fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize>> {
+    pub(crate) fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Result<FdProgress>> {
         if let Err(error) = self.poll_events(cx) {
             self.driver.stop();
             return Poll::Ready(Err(error));
@@ -58,14 +63,21 @@ impl<N: FdNotifier> FdCompletion<N> {
             self.driver.stop();
             return Poll::Ready(Err(error));
         }
-        match self.driver.sweep()? {
+        let mut progress = FdProgress::Work;
+        let count = self.driver.sweep_with(|_, _| {
+            // The only identifiable QP on this pair has stopped admission.
+            // Its queues are still usable for terminal completions.
+            progress = FdProgress::QpFault;
+            Ok(())
+        })?;
+        match count {
             0 => {
                 // poll_events installed the waker before arming. The sweep
                 // caught any work that arrived before the arms took effect.
                 self.waiting = true;
                 Poll::Pending
             }
-            n => Poll::Ready(Ok(n)),
+            _ => Poll::Ready(Ok(progress)),
         }
     }
 

@@ -9,6 +9,7 @@ use futures::stream::{self, BoxStream, StreamExt};
 
 use super::driver::{Endpoint, RUNNING};
 use super::op::private::{Direction, Terminal};
+use super::post::Submitter;
 use super::receive::Managed;
 use super::{
     Operation, PoolConfig, PostError, RdmaBuf, RdmaBufMut, ReceivedBuf, RecvEvent, Submitted, op,
@@ -149,12 +150,7 @@ impl QueuePair {
         if let Err(error) = self.0.check_policy::<Op>() {
             return op.finish(Terminal(Err(error)));
         }
-        let Some(qp) = self.0.submitter.upgrade() else {
-            return op.finish(Terminal(Err(Error::ConnectionFault("QP retired"))));
-        };
-        let result = qp.post(op).await;
-        drop(qp);
-        match result {
+        match Submitter::post(&self.0.submitter, op).await {
             Ok(ticket) => ticket.await,
             Err(PostError::Rejected(error, op)) => op.finish(Terminal(Err(error))),
             Err(PostError::Fault(error)) => {

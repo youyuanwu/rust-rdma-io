@@ -304,6 +304,114 @@ async fn safe_v3_cm_send_recv_echo() {
     }
 }
 
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_busy_close_delivers_receives_beyond_one_batch() {
+    use rdma_io_tests::test_helpers::connect_addr_for;
+
+    require_software_rdma!();
+    let ctx = software_cm_context();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (tx, sender) = RdmaDriver::builder()
+            .reactor(TokioReactor)
+            .build(ctx.clone())
+            .unwrap();
+        let send_task = tokio::spawn(sender.run());
+        let (rx, receiver) = RdmaDriver::builder()
+            .reactor(TokioReactor)
+            .completion_mode(CompletionMode::BusyPoll)
+            .build(ctx)
+            .unwrap();
+        let mut progress = std::pin::pin!(receiver.run());
+        let setup = async {
+            let listener = listen_v3(&rx).await;
+            let addr = connect_addr_for(Some(listener.local_addr()));
+            let mut pairs = Vec::new();
+            for _ in 0..5 {
+                let config = PoolConfig {
+                    buffer_count: 16,
+                    buffer_size: 8,
+                };
+                pairs.push(
+                    tokio::try_join!(tx.connect(addr), listener.accept_with_receive_pool(config),)
+                        .unwrap(),
+                );
+            }
+            pairs
+        };
+        let pairs = tokio::select! {
+            exit = &mut progress => panic!("receiver exited during setup: {exit:?}"),
+            pairs = setup => pairs,
+        };
+        // Pause only the receiving driver. Four QPs fill its first sweep;
+        // the last QP has one successful receive followed by unused slots.
+        for (index, (client, _)) in pairs.iter().enumerate() {
+            let mut buf = RegisteredBuf::register(client.pd(), vec![index as u8]).unwrap();
+            for _ in 0..if index == 4 { 1 } else { 16 } {
+                let (result, returned) = client.send(buf).await;
+                result.unwrap();
+                buf = returned;
+            }
+        }
+        rx.shutdown();
+        progress.await.unwrap();
+        let last = &pairs.last().unwrap().1;
+        assert_eq!(last.recv().await.unwrap().as_slice(), &[4]);
+        use futures_util::StreamExt;
+        assert!(last.receives().next().await.is_none());
+        tx.shutdown();
+        send_task.await.unwrap().unwrap();
+    })
+    .await
+    .expect("shared receive drain timed out");
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_driver_abort_overrides_pending_disconnect() {
+    use futures_util::FutureExt;
+    use rdma_io::v3::CloseReason;
+    use rdma_io_tests::test_helpers::connect_addr_for;
+
+    require_software_rdma!();
+    let ctx = software_cm_context();
+    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (peer, server) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .build(ctx.clone())
+                .unwrap();
+            let server_task = tokio::spawn(server.run());
+            let listener = listen_v3(&peer).await;
+            let addr = connect_addr_for(Some(listener.local_addr()));
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let mut progress = std::pin::pin!(driver.run());
+            let setup =
+                async { tokio::try_join!(handle.connect(addr), listener.accept()).unwrap() };
+            let (client, remote) = tokio::select! {
+                exit = &mut progress => panic!("client driver exited: {exit:?}"),
+                pair = setup => pair,
+            };
+            let mut close = std::pin::pin!(client.close());
+            assert!(close.as_mut().now_or_never().is_none());
+            // Initiate disconnect but do not let the client consume its event.
+            assert!(progress.as_mut().now_or_never().is_none());
+            assert_eq!(remote.closed().await, CloseReason::PeerDisconnected);
+            assert_eq!(client.close_reason(), None);
+            handle.abort();
+            progress.await.unwrap();
+            assert!(close.await.is_err());
+            assert_eq!(client.closed().await, CloseReason::LocalAbort);
+            peer.shutdown();
+            server_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} disconnect timed out"));
+    }
+}
+
 async fn managed_pair(
     handle: &DriverHandle,
     client: usize,

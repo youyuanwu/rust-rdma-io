@@ -104,7 +104,9 @@ The waiting path waits for admission and produces a ticket; the public
 When verbs returns an error and `bad_wr` identifies the sole WR, roll
 back the route and preserve the provider error and operation. A missing
 or mismatched `bad_wr` is not evidence of rejection: stop admission,
-report a driver fault and keep the route until a terminal completion.
+report a QP fault and keep an unconfirmed route for a matching CQE.
+When only unconfirmed posts remain after flushing, driver shutdown
+[reports failure and quarantines them](teardown.md#controlled-shutdown).
 Never retry such a request or treat provider `ENOMEM` as queue saturation.
 
 ## From submission to completion

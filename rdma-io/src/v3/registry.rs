@@ -13,6 +13,7 @@ use super::{Operation, Submitted};
 use crate::wc::WorkCompletion;
 use crate::{Error, Result};
 
+#[derive(Clone)]
 pub(super) struct Registry {
     qp_num: u32,
     send: Queue,
@@ -53,6 +54,7 @@ struct Entry {
 enum Phase {
     Posting,
     Posted,
+    Uncertain,
     Early(WorkCompletion),
     Disputed,
 }
@@ -267,6 +269,25 @@ impl Registry {
         })
     }
 
+    /// After quiescing and requesting flush, a provider may never complete a
+    /// WR whose acceptance it did not confirm. Never count such a WR as drained.
+    pub(super) fn only_uncertain(&self) -> bool {
+        let mut uncertain = false;
+        for queue in [&self.send, &self.recv] {
+            let state = queue.lock().unwrap();
+            if !state.closed {
+                return false;
+            }
+            for entry in state.slots.iter().filter_map(|slot| slot.entry.as_ref()) {
+                if !matches!(entry.phase, Phase::Uncertain) {
+                    return false;
+                }
+                uncertain = true;
+            }
+        }
+        uncertain
+    }
+
     /// Never wait for a queue lock or register a waiter on the immediate path.
     pub(super) fn try_register<Op: Operation>(&self, op: Op) -> Admission<'_, Op> {
         let table = self.table(Op::DIRECTION);
@@ -337,6 +358,7 @@ impl Registry {
                     return Ok(false);
                 }
                 Phase::Posted => posted = true,
+                Phase::Uncertain => {}
             }
         }
         Ok(!drain || !posted)
@@ -358,7 +380,7 @@ impl Registry {
                 Phase::Early(_) | Phase::Disputed => {
                     return Err(Error::ConnectionFault("duplicate early completion"));
                 }
-                Phase::Posted => table.retire(index),
+                Phase::Posted | Phase::Uncertain => table.retire(index),
             }
         };
         let result = cell.complete(wc);
@@ -383,12 +405,21 @@ impl<Op: Operation> Posting<'_, Op> {
     }
 
     pub(super) fn posted(self) -> Result<Submitted<Op>> {
+        self.resolve(Phase::Posted)
+    }
+
+    /// No usable bad_wr. Keep a routable slot, but never expose its ticket.
+    pub(super) fn uncertain(self) -> Result<()> {
+        self.resolve(Phase::Uncertain).map(drop)
+    }
+
+    fn resolve(self, phase: Phase) -> Result<Submitted<Op>> {
         let mut table = self.table.lock().unwrap();
         let wake = table.posting_waker.take();
         let (index, entry) = table.lookup(self.wr_id)?;
         match entry.phase {
             Phase::Posting => {
-                entry.phase = Phase::Posted;
+                entry.phase = phase;
                 drop(table);
             }
             Phase::Early(wc) => {
@@ -399,7 +430,9 @@ impl<Op: Operation> Posting<'_, Op> {
                     notify(self.table);
                 }
             }
-            Phase::Posted | Phase::Disputed => unreachable!("only one posting token per operation"),
+            Phase::Posted | Phase::Uncertain | Phase::Disputed => {
+                unreachable!("only one posting token per operation")
+            }
         }
         if let Some(waker) = wake {
             waker.wake();

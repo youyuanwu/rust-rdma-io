@@ -29,6 +29,7 @@ enum Resource {
 struct Hub {
     reader: AtomicBool,
     fatal: AtomicBool,
+    removed: AtomicBool,
     drivers: Mutex<Vec<Weak<AtomicWaker>>>,
     resources: Mutex<HashMap<Resource, Arc<Signal>>>,
 }
@@ -111,6 +112,7 @@ impl Hub {
         // Waking a driver may synchronously cause destruction of the object.
         ack(event);
         if kind == IBV_EVENT_DEVICE_FATAL {
+            self.removed.store(true, Ordering::Release);
             self.fail();
         } else if let Some(target) = target {
             tracing::error!(kind, "RDMA resource fault");
@@ -141,6 +143,15 @@ pub(super) struct DeviceEvents<N> {
 }
 
 impl<N: FdNotifier> DeviceEvents<N> {
+    pub(super) fn device_removed(&self) {
+        self.hub.removed.store(true, Ordering::Release);
+        self.hub.fail();
+    }
+
+    pub(super) fn lost_device(&self) -> bool {
+        self.hub.removed.load(Ordering::Acquire)
+    }
+
     pub(super) fn new(ctx: &device::Context) -> Self {
         Self::subscribe(Hub::for_context(ctx))
     }
