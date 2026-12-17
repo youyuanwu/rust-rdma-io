@@ -17,6 +17,21 @@ can service multiple QPs. Waiting on an operation alone does not drive the
 CQs. The runtime must keep scheduling the driver even when all application
 waiters have been cancelled.
 
+The [progress task](../../../rdma-io/src/v3/driver.rs) processes up to 32
+lifecycle requests per poll. Its `futures` channel carries internal QP setup,
+last-endpoint release and control wakeups, **never** SEND/RECV operations.
+The driver owns the routes; endpoints keep the control channel open without
+keeping retired QPs alive. Closing the last factory handle cannot invalidate
+active endpoints. Explicit shutdown and abort do not require dropping handles.
+
+Each turn sweeps the shared CQ pair once in busy-poll mode, or checks the
+dedicated FD pairs for progress. The task self-wakes and returns `Pending`
+when more work is needed. An idle FD task relies on the notifier and control
+wakers. There is no hidden executor, per-QP task or Tokio-specific yield.
+
+Current progress covers completions, device events and raw RC QP retirement.
+CM connection setup and managed receive replenishment are planned extensions.
+
 | Work | Who runs it |
 |---|---|
 | Submission | Application tasks call verbs directly from `try_submit` or when polling `submit` with available capacity. No submission worker or software handoff queue. |
@@ -47,42 +62,56 @@ management (CM) or asynchronous device events.
 | CM event channel | Register fd for connect, accept and disconnect | Same as `Fd` |
 | Device context (`ibv_context::async_fd`) | Register fd for asynchronous device, CQ and QP events | Same as `Fd` |
 
-Generalize [`CqNotifier`](../../../rdma-io/src/async_cq.rs) for all three sources.
-Today [`AsyncEventChannel`](../../../rdma-io/src/async_cm.rs) uses Tokio's
-`AsyncFd` directly. In v3, a `Reactor` registers a borrowed nonblocking fd
-and returns an `FdNotifier` that the driver polls with a standard Rust
-`Context`. The channel retains its fd; the adapter owns its registration
-and any duplicate descriptor, never the original.
+The [reactor contract](../../../rdma-io/src/v3/reactor.rs) requires no
+runtime feature. `Reactor::register` takes a nonblocking `BorrowedFd` and
+returns an `FdNotifier`. The channel retains its fd; the adapter owns its
+registration and any duplicate descriptor, never the original.
 
-Readiness is a hint, not an event count. The notifier must let the consumer
-clear stale readiness after `WouldBlock` without losing a concurrent wakeup.
-Drain completion-channel events before parking. A CM consumer may return
-one event at a time, so it must preserve readiness for queued events.
+`FdNotifier::poll_read` takes a task context and a nonblocking event-read
+callback. A successful read leaves readiness intact for other queued events.
+Only `Error::WouldBlock` or a would-block `Error::Verbs` clears the observed
+readiness. The notifier then polls again to register the current waker or
+observe a racing event. Other errors propagate to the driver.
 
-Keep the engine and reactor contract under `async`. Initially provide only
-`TokioReactor` under `tokio`, building on
-[`TokioCqNotifier`](../../../rdma-io/src/tokio_notifier.rs). A future Compio
-adapter should require no changes to QP operations or buffer ownership.
+With `tokio`, `TokioReactor` reuses
+[`TokioCqNotifier`](../../../rdma-io/src/tokio_notifier.rs) for descriptor
+duplication and registration. Unlike the legacy `CqNotifier` implementation,
+the v3 adapter keeps Tokio's readiness guard through the read, so a newer
+edge cannot be cleared by an earlier stale notification. FD completion
+and device events use this contract; CM integration is still pending.
 
 ## Device event handling
 
-**Decision B: integrate device events into `driver.run()`.** No additional
-task is required. Assign one event consumer per device context. If several
-drivers share a context, one driver dispatches events to all affected
-drivers and must remain responsible until the last user closes or ownership
-is handed off.
+**Device events run inside `driver.run()`.** The
+[event coordinator](../../../rdma-io/src/v3/events.rs) groups drivers by
+raw verbs context, even when different Rust wrappers refer to it. The first
+driver polled becomes the reader, sets `async_fd` nonblocking and registers
+it with its reactor. Other drivers register their task wakers before checking
+ownership. When the reader exits, it deregisters its notifier and wakes the
+others to elect a replacement. Do not consume this context's async events
+outside v3 while its drivers run.
 
 In fd mode, device readiness wakes the driver independently of CQ and CM
 notifications. In busy-poll mode, check reactor readiness between bounded
 CQ sweeps, even under continuous load. On readiness, drain the nonblocking
-descriptor with `ibv_get_async_event` until `WouldBlock`. If the work budget
-expires first, retain readiness and resume on the next turn.
+descriptor with `ibv_get_async_event` until `WouldBlock`. After 32 reads,
+retain readiness and self-wake to resume on the next turn.
 
-Route `IBV_EVENT_QP_FATAL` to the affected QP, `IBV_EVENT_CQ_ERR` to every
-QP using that CQ, and `IBV_EVENT_DEVICE_FATAL` to all users of the context.
-Record the affected resources and [acknowledge every retrieved event](https://man7.org/linux/man-pages/man3/ibv_get_async_event.3.html)
-exactly once before destroying them. Apply the [failure policy](resources.md#error-scope);
-acknowledgement alone does not establish that DMA has stopped.
+Capture the affected registration while the event is live. Then
+[acknowledge every retrieved event](https://man7.org/linux/man-pages/man3/ibv_get_async_event.3.html)
+exactly once before waking a task that could destroy the object. Do not
+route by a saved raw address after acknowledgement: it could already refer
+to a new registration.
+
+- QP fatal, request and access errors stop admission and initiate forced
+  retirement for that QP while healthy CQs continue to drain.
+- A dedicated CQ error removes only its FD route. A shared CQ error fails
+  its driver. Neither path relies on missing flushes from an unusable CQ.
+- Device fatal and unrecoverable event-read errors wake and fail all drivers
+  on the context. Informational events are acknowledged without closing QPs.
+
+Acknowledgement is not proof that DMA has stopped. Unresolved resources
+follow the [quarantine policy](teardown.md#driver-loss-or-unusable-cq).
 
 ## Multithreaded execution
 

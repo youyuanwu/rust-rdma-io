@@ -65,13 +65,13 @@ impl Target for QueuePair {
 }
 
 pub(super) struct Submitter<Q> {
-    qp: Q,
-    registry: Registry,
+    pub(super) qp: Q,
+    pub(super) registry: Registry,
 }
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the driver will own the submitter")
+    expect(dead_code, reason = "public QP operations await connection setup")
 )]
 impl<Q: Target> Submitter<Q> {
     pub(super) fn new(qp: Q, send: Limits, recv: Limits) -> Self {
@@ -167,7 +167,9 @@ impl<Q: Target> Submitter<Q> {
         drop(posting.posted().map_err(PostError::Fault)?);
         Err(PostError::Fault(error))
     }
+}
 
+impl<Q> Submitter<Q> {
     pub(super) fn dispatch(&self, direction: Direction, wc: WorkCompletion) -> Result<()> {
         self.registry.dispatch(direction, wc)
     }
@@ -252,30 +254,46 @@ mod tests {
         wc
     }
 
-    #[test_log::test]
-    fn live_rxe_send_recv() {
+    fn loopback_qp(
+        pd: &Arc<ProtectionDomain>,
+        send_cq: &Arc<crate::cq::CompletionQueue>,
+        recv_cq: &Arc<crate::cq::CompletionQueue>,
+    ) -> QueuePair {
         use crate::qp::QpInitAttr;
-        use std::time::{Duration, Instant};
 
-        let ctx = require_rdma_device!(rxe);
-        let pd = ctx.alloc_pd().unwrap();
-        let send_cq = ctx.create_cq(16).unwrap();
-        let recv_cq = ctx.create_cq(16).unwrap();
         let qp = pd
             .create_qp(
-                &send_cq,
-                &recv_cq,
+                send_cq,
+                recv_cq,
                 &QpInitAttr {
                     sq_sig_all: false,
                     ..QpInitAttr::default()
                 },
             )
             .unwrap();
+        connect_loopback(&qp, pd);
+        qp
+    }
+
+    fn connect_loopback(qp: &QueuePair, pd: &ProtectionDomain) {
         qp.to_init(1, 0, 0).unwrap();
-        qp.to_rtr(qp.qp_num(), 0, &ctx.query_gid(1, 0).unwrap(), 1)
+        qp.to_rtr(qp.qp_num(), 0, &pd.context().query_gid(1, 0).unwrap(), 1)
             .unwrap();
         qp.to_rts(0).unwrap();
-        let submitter = Submitter::new(qp, LIMITS, LIMITS);
+    }
+
+    #[test_log::test]
+    fn live_rxe_send_recv() {
+        use crate::v3::completion::CompletionDriver;
+        use std::time::{Duration, Instant};
+
+        let ctx = require_rdma_device!(rxe);
+        let pd = ctx.alloc_pd().unwrap();
+        let send_cq = ctx.create_cq(16).unwrap();
+        let recv_cq = ctx.create_cq(16).unwrap();
+        let qp = loopback_qp(&pd, &send_cq, &recv_cq);
+        let mut driver = CompletionDriver::new(send_cq, recv_cq).unwrap();
+        let submitter = driver.attach(qp, LIMITS, LIMITS).unwrap();
         let mut dst = RegisteredBuf::register(&pd, vec![0; 64]).unwrap();
         dst.set_len(0).unwrap();
         let src = RegisteredBuf::register(&pd, b"-ping-".to_vec()).unwrap();
@@ -283,21 +301,72 @@ mod tests {
         let send = submitter.try_post(op::Send::new(src.slice(1..5))).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut wc = [WorkCompletion::default()];
-        for (cq, direction) in [(send_cq, Direction::Send), (recv_cq, Direction::Recv)] {
-            while cq.poll(&mut wc).unwrap() == 0 {
-                assert!(
-                    Instant::now() < deadline,
-                    "timeout waiting for {direction:?}"
-                );
-                std::thread::yield_now();
-            }
-            submitter.dispatch(direction, wc[0]).unwrap();
+        let mut reaped = 0;
+        while reaped < 2 {
+            reaped += driver.sweep().unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for loopback completions"
+            );
+            std::thread::yield_now();
         }
+        driver.retire(submitter.registry.qp_num()).unwrap();
         send.now_or_never().unwrap().0.unwrap();
         let (result, dst) = recv.now_or_never().unwrap();
         result.unwrap();
         assert_eq!(dst.as_slice(), b"ping");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn live_rxe_spawned_driver_rearms_and_flushes_pending_receive() {
+        use crate::qp::QpInitAttr;
+        use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+        use std::time::Duration;
+
+        let ctx = require_rdma_device!(rxe);
+        let pd = ctx.alloc_pd().unwrap();
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (handle, driver) = RdmaDriver::builder()
+                    .reactor(TokioReactor)
+                    .completion_mode(mode)
+                    .build(ctx.clone())
+                    .unwrap();
+                let progress = tokio::spawn(driver.run());
+                let endpoint = handle
+                    .create_qp(pd.clone(), QpInitAttr::default())
+                    .await
+                    .unwrap();
+                let submitter = endpoint.submitter.upgrade().unwrap();
+                connect_loopback(&submitter.qp, &pd);
+                for payload in [b"ping", b"pong"] {
+                    let src = RegisteredBuf::register(&pd, payload.to_vec()).unwrap();
+                    let dst = RegisteredBuf::register(&pd, vec![0; 16]).unwrap();
+                    let recv = submitter.try_post(op::Recv::new(dst)).unwrap();
+                    let send = submitter.post(op::Send::new(src)).await.unwrap();
+                    send.await.0.unwrap();
+                    let (result, dst) = recv.await;
+                    result.unwrap();
+                    assert_eq!(dst.as_slice(), payload);
+                }
+                let dst = RegisteredBuf::register(&pd, vec![0; 16]).unwrap();
+                let recv = submitter.try_post(op::Recv::new(dst)).unwrap();
+                drop(submitter);
+                handle.shutdown();
+                progress.await.unwrap().unwrap();
+                assert!(endpoint.submitter.upgrade().is_none());
+                assert!(matches!(
+                    recv.now_or_never().unwrap().0,
+                    Err(Error::WorkCompletion {
+                        status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+                        ..
+                    })
+                ));
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?} progress timed out"));
+        }
     }
 
     #[test_log::test]

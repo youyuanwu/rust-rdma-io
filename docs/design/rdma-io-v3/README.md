@@ -8,9 +8,14 @@ requiring any Cargo features. Build without Tokio using
 `cargo build -p rdma-io --no-default-features`.
 The internal [direct posting path](../../../rdma-io/src/v3/post.rs) supports
 SEND and explicit RECV with [waiting and immediate admission](resources.md#backpressure).
-The [operation registry](../../../rdma-io/src/v3/registry.rs) routes completions.
-Public QP creation, automatic CQ progress, the driver and transports are not
-yet implemented.
+The internal [completion driver](../../../rdma-io/src/v3/completion.rs)
+polls a CQ pair in bounded sweeps and routes batches to per-QP registries.
+The [FD backend](../../../rdma-io/src/v3/completion/fd.rs) can park on a
+completion channel using the [reactor interface](../../../rdma-io/src/v3/reactor.rs).
+The [progress task](../../../rdma-io/src/v3/driver.rs) supports FD and
+busy-poll modes, [device events](execution.md#device-event-handling),
+shutdown and abort. Only the Tokio adapter requires the `tokio` feature.
+Public QP creation, CM events and transports are not yet implemented.
 The first operation milestone is standalone RC SEND and explicit RECV (`recv_into`).
 
 ## Library boundary
@@ -47,6 +52,24 @@ busy-poll changes how the driver discovers completions, not how tasks submit.
 task per driver.** `build()` returns an application handle and a driver.
 It starts no tasks or threads. The driver must run independently of the
 operation futures so it can reclaim buffers even after a caller cancels.
+
+The driver lifecycle is available today. Given an `Arc<Context>` and a
+Tokio runtime:
+
+```rust
+use rdma_io::v3::{CompletionMode, RdmaDriver, TokioReactor};
+
+let (handle, driver) = RdmaDriver::builder()
+    .reactor(TokioReactor)
+    .completion_mode(CompletionMode::Fd)
+    .build(ctx)?;
+let progress = tokio::spawn(driver.run());
+handle.shutdown();
+progress.await??;
+```
+
+The following **proposed** example also uses connections and one-sided
+operations that are not yet available:
 
 ```rust
 let (handle, driver) = RdmaDriver::builder()
@@ -164,9 +187,12 @@ Verbs                post work           dispatch completions
 ## Validation
 
 `cargo test -p rdma-io --lib v3::` runs all v3 unit tests by default.
-The cell tests inject completions without posting work. Registration and
-recording-backend tests use a local RDMA device. The live loopback test
-uses RXE to post SEND and RECV and poll both CQs. Device-dependent tests
+The cell and routing tests inject completions without posting work. Tokio
+readiness tests use Unix socket pairs. Registration, empty CQ polling,
+FD arming and recording-backend tests use a local RDMA device. The live
+loopback tests use RXE to post SEND and RECV, both with direct sweeps and
+with an externally spawned task in both modes. The latter also verifies that
+shutdown flushes an unmatched receive before the task exits. Device-dependent tests
 log `SKIPPED` and return when the required device is absent; failures on
 a selected device fail the test.
 
@@ -179,6 +205,7 @@ arm/park race, queued CM events in both modes, and busy-poll routing,
 fairness and teardown across QPs sharing a CQ. Validate the transport library
 separately against its [protocol acceptance criteria](transport-migration.md#acceptance-criteria).
 
-In both modes, inject [fatal device events](execution.md#device-event-handling)
-without a CQ or CM wakeup. Verify that only affected waiters are notified
-and each event is acknowledged exactly once before teardown.
+The [device event tests](../../../rdma-io/src/v3/events.rs) inject faults
+without a CQ or CM wakeup. They check acknowledgement before wakeup, scope,
+event budgets and transfer of reader ownership between drivers. Synthetic
+events do not replace provider-level device removal and CQ failure tests.

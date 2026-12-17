@@ -66,6 +66,17 @@ does not establish valid payload bytes.
 
 ## Controlled shutdown
 
+For the current raw RC QPs the [driver](../../../rdma-io/src/v3/driver.rs)
+drains sends on graceful shutdown, then requests ERR for remaining work
+and rechecks both CQs. Abort bypasses the send drain, not the wait for
+in-progress verbs calls. The [registry](../../../rdma-io/src/v3/registry.rs)
+registers a progress waker while posting is unresolved: a rejection or an
+early completion can resolve on the posting thread without another CQ
+notification. A contradictory rejection wakes the driver to report failure
+and quarantine rather than waiting for a nonexistent second completion.
+[Device events](execution.md#device-event-handling) are handled independently
+of CQ readiness. CM disconnect and device-removal handling are still pending.
+
 1. **Graceful phase.** Stop new application sends, keep receive and control
    progress running, and drain accepted sends. Allow the external runtime
    to impose a deadline: an RC peer can remain connected without posting

@@ -1,5 +1,5 @@
-//! Completion-based RDMA. The direct posting path is internal until the
-//! driver owns queue-pair creation, completion progress and teardown.
+//! Completion-based RDMA. Applications explicitly spawn [`RdmaDriver::run`].
+//! Connection setup and direct posting remain internal until CM integration.
 
 #[cfg(test)]
 macro_rules! require_rdma_device {
@@ -31,11 +31,19 @@ macro_rules! require_rdma_device {
 }
 
 mod buf;
+mod completion;
+mod driver;
+mod events;
 pub mod op;
 mod post;
+mod reactor;
 mod registry;
 mod submitted;
 
 pub use buf::{PoolConfig, RdmaBuf, RdmaBufMut, RegisteredBuf, RegisteredBufPool, RegisteredSlice};
+pub use driver::{CompletionMode, DriverBuilder, DriverHandle, RdmaDriver};
 pub use op::{Operation, RecvEvent};
+#[cfg(feature = "tokio")]
+pub use reactor::TokioReactor;
+pub use reactor::{FdNotifier, Reactor};
 pub use submitted::Submitted;

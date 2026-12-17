@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::task::{Context, Waker};
 
 use futures::channel::oneshot;
 use futures::future::FusedFuture;
@@ -34,6 +35,7 @@ struct Table {
     operation_limit: usize,
     retained: usize,
     waiters: VecDeque<oneshot::Sender<()>>,
+    posting_waker: Option<Waker>,
     closed: bool,
 }
 
@@ -52,6 +54,7 @@ enum Phase {
     Posting,
     Posted,
     Early(WorkCompletion),
+    Disputed,
 }
 
 impl Table {
@@ -72,6 +75,7 @@ impl Table {
             operation_limit: limits.operations,
             retained: 0,
             waiters: VecDeque::new(),
+            posting_waker: None,
             closed: false,
         }
     }
@@ -246,6 +250,23 @@ impl Registry {
         }
     }
 
+    pub(super) fn qp_num(&self) -> u32 {
+        self.qp_num
+    }
+
+    pub(super) fn depth(&self, direction: Direction) -> usize {
+        self.table(direction).lock().unwrap().slots.len()
+    }
+
+    /// After admission stops, a posting token (even with an early CQE) still
+    /// holds a route. Completed but uncollected tickets do not.
+    pub(super) fn drained(&self) -> bool {
+        [&self.send, &self.recv].into_iter().all(|queue| {
+            let state = queue.lock().unwrap();
+            state.closed && state.slots.iter().all(|slot| slot.entry.is_none())
+        })
+    }
+
     /// Never wait for a queue lock or register a waiter on the immediate path.
     pub(super) fn try_register<Op: Operation>(&self, op: Op) -> Admission<'_, Op> {
         let table = self.table(Op::DIRECTION);
@@ -284,8 +305,41 @@ impl Registry {
     /// Existing posting tokens and accepted requests still need to resolve.
     pub(super) fn stop_admission(&self, direction: Direction) {
         let queue = self.table(direction);
-        queue.lock().unwrap().closed = true;
+        let mut state = queue.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        drop(state);
         notify(queue);
+    }
+
+    /// Stop new posts and wait for calls already inside verbs. A rollback or
+    /// an early CQE resolved by the poster will not generate another CQ event.
+    pub(super) fn quiesce(
+        &self,
+        direction: Direction,
+        cx: &mut Context<'_>,
+        drain: bool,
+    ) -> Result<bool> {
+        self.stop_admission(direction);
+        let mut state = self.table(direction).lock().unwrap();
+        let mut posted = false;
+        for entry in state.slots.iter().filter_map(|slot| slot.entry.as_ref()) {
+            match entry.phase {
+                Phase::Disputed => {
+                    return Err(Error::ConnectionFault(
+                        "completion for a rejected work request",
+                    ));
+                }
+                Phase::Posting | Phase::Early(_) => {
+                    state.posting_waker = Some(cx.waker().clone());
+                    return Ok(false);
+                }
+                Phase::Posted => posted = true,
+            }
+        }
+        Ok(!drain || !posted)
     }
 
     /// Direction comes from the CQ, not the opcode (invalid on a failed WC).
@@ -301,7 +355,7 @@ impl Registry {
                     entry.phase = Phase::Early(wc);
                     return Ok(());
                 }
-                Phase::Early(_) => {
+                Phase::Early(_) | Phase::Disputed => {
                     return Err(Error::ConnectionFault("duplicate early completion"));
                 }
                 Phase::Posted => table.retire(index),
@@ -330,9 +384,13 @@ impl<Op: Operation> Posting<'_, Op> {
 
     pub(super) fn posted(self) -> Result<Submitted<Op>> {
         let mut table = self.table.lock().unwrap();
+        let wake = table.posting_waker.take();
         let (index, entry) = table.lookup(self.wr_id)?;
         match entry.phase {
-            Phase::Posting => entry.phase = Phase::Posted,
+            Phase::Posting => {
+                entry.phase = Phase::Posted;
+                drop(table);
+            }
             Phase::Early(wc) => {
                 let (cell, has_waiters) = table.retire(index);
                 drop(table);
@@ -341,7 +399,10 @@ impl<Op: Operation> Posting<'_, Op> {
                     notify(self.table);
                 }
             }
-            Phase::Posted => unreachable!("only one posting token per operation"),
+            Phase::Posted | Phase::Disputed => unreachable!("only one posting token per operation"),
+        }
+        if let Some(waker) = wake {
+            waker.wake();
         }
         Ok(self.ticket.accepted(Receipt {
             table: Arc::downgrade(self.table),
@@ -354,13 +415,25 @@ impl<Op: Operation> Posting<'_, Op> {
         let mut table = self.table.lock().unwrap();
         let (index, entry) = table.lookup(self.wr_id)?;
         if !matches!(entry.phase, Phase::Posting) {
+            // No poster remains to resolve this entry. Wake shutdown so it
+            // reports the contradiction and quarantines instead of waiting.
+            entry.phase = Phase::Disputed;
+            let wake = table.posting_waker.take();
+            drop(table);
+            if let Some(waker) = wake {
+                waker.wake();
+            }
             return Err(Error::ConnectionFault(
                 "completion for a rejected work request",
             ));
         }
         let (cell, has_waiters) = table.retire(index);
+        let wake = table.posting_waker.take();
         drop(table);
         drop(cell);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
         if has_waiters {
             notify(self.table);
         }
@@ -479,6 +552,68 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn shutdown_waits_for_post_resolution_even_without_a_future_cq_event() {
+        for early in [true, false] {
+            let registry = registry(1, 1);
+            let posting = registry.try_register(Probe(Arc::new(()))).unwrap();
+            let signal = Arc::new(Signal::default());
+            let waker = Waker::from(signal.clone());
+            let mut cx = Context::from_waker(&waker);
+            if early {
+                registry
+                    .dispatch(Direction::Send, completion(posting.wr_id(), 8))
+                    .unwrap();
+            }
+            assert!(!registry.quiesce(Direction::Send, &mut cx, false).unwrap());
+            if early {
+                let ticket = posting.posted().unwrap();
+                assert_eq!(ticket.now_or_never().unwrap().0.unwrap(), 8);
+            } else {
+                posting.unposted().unwrap();
+            }
+            assert!(signal.0.load(Ordering::Acquire));
+            assert!(registry.quiesce(Direction::Send, &mut cx, true).unwrap());
+        }
+    }
+
+    #[test]
+    fn contradictory_rejection_wakes_shutdown_with_a_fault() {
+        let registry = registry(1, 1);
+        let posting = registry.try_register(Probe(Arc::new(()))).unwrap();
+        registry
+            .dispatch(Direction::Send, completion(posting.wr_id(), 4))
+            .unwrap();
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(!registry.quiesce(Direction::Send, &mut cx, false).unwrap());
+        assert!(matches!(posting.unposted(), Err(Error::ConnectionFault(_))));
+        assert!(signal.0.load(Ordering::Acquire));
+        assert!(matches!(
+            registry.quiesce(Direction::Send, &mut cx, false),
+            Err(Error::ConnectionFault(_))
+        ));
+        // No DMA was issued for the probe. Release it rather than leaking a
+        // deliberately disputed test entry in the registry's quarantine.
+        registry.send.lock().unwrap().slots[0].entry.take();
+    }
+
+    #[test]
+    fn abort_can_flush_a_send_that_blocks_graceful_drain() {
+        let registry = registry(1, 1);
+        let posting = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let wc = completion(posting.wr_id(), 0);
+        drop(posting.posted().unwrap());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(!registry.quiesce(Direction::Send, &mut cx, true).unwrap());
+        assert!(registry.quiesce(Direction::Send, &mut cx, false).unwrap());
+        assert!(registry.quiesce(Direction::Recv, &mut cx, false).unwrap());
+        assert!(!registry.drained());
+        registry.dispatch(Direction::Send, wc).unwrap();
+        assert!(registry.drained());
     }
 
     #[test]

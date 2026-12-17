@@ -22,18 +22,38 @@ result types, buffer ownership, cancellation or backpressure.
 
 ## One consumer per CQ
 
-Each direction has one dispatcher consuming its completion source; individual
-operation futures never poll it. The dispatcher handles all entries in each
-batch through the same [operation table](operations.md). The existing
-[`CompletionSource`](../../../rdma-io/src/completion_source.rs) illustrates
-this separation, but v3 need not retain that type.
+The internal [completion driver](../../../rdma-io/src/v3/completion.rs)
+owns a send/receive CQ pair and its QP routes. One sweep polls receive and
+then send, up to 64 entries each. It routes every entry by QP number and
+source direction to the [operation table](operations.md), even if a previous
+entry in the batch failed. Individual operation futures never poll a CQ.
 
-**Fd: arm and park.** Arm notifications, then drain the CQ. Park via the
-[reactor adapter](execution.md#fd-readiness-and-runtime-adapters) only if
-the drain found no completions. On fd readiness, drain
-channel events to `WouldBlock`, account for acknowledgements, and repeat.
-The fd signals that the CQ may have work; it does not carry the completion.
-Checking after arming closes the race between the last empty poll and sleep.
+Attaching a QP reserves its full send and receive queue depths against the
+provider's CQ capacities. Retirement stops admission, then waits for both
+directions to drain before releasing either reservation. A completion that
+raced its posting call still occupies a slot; an uncollected ticket does not
+occupy CQ capacity.
+
+A stale ID stops admission for the identified QP. An unknown QP or CQ poll
+failure stops admission for the pair. A failed CQ is not polled again, but
+the other direction can continue draining. Sweeps return the first fault
+after processing the batch and the other direction. Ordinary failed WRs
+deliver their status to the owning ticket. Driver drop quarantines unresolved
+QPs and their registrations rather than treating an empty poll as a drain.
+
+**Fd: arm and park.** The [FD backend](../../../rdma-io/src/v3/completion/fd.rs)
+uses one private nonblocking completion channel for both CQs. Each CQ keeps
+the channel alive even if the driver drops before the QP. The
+[reactor adapter](execution.md#fd-readiness-and-runtime-adapters) registers
+the task waker while polling for channel events. Acknowledge each retrieved
+event exactly once. Drain to `WouldBlock` or self-wake if the event budget
+is exhausted.
+
+Arm both CQs, then sweep them before parking. This catches work that arrived
+before arming. A nonempty sweep reports progress and the caller polls again.
+After an empty sweep, poll only the notifier until an event arrives. An event
+can refer to an already reaped completion, so rearm and recheck both queues
+even when a notification produces no work.
 
 **Busy-poll: shared CQ per driver.** Borrow the single-consumer pattern from
 [`CoreDriver`](../../../rdma-io/src/core_driver.rs). One driver polls both
