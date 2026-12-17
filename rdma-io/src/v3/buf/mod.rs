@@ -14,7 +14,23 @@ use pool::PooledBuf;
 pub use pool::{PoolConfig, RegisteredBufPool};
 
 mod private {
-    pub trait Sealed {}
+    use super::OwnedMemoryRegion;
+
+    pub struct Registration<'a>(pub(super) &'a OwnedMemoryRegion);
+
+    pub trait Sealed {
+        fn registration(&self) -> Registration<'_>;
+    }
+}
+
+pub(super) fn local_key(buf: &impl RdmaBuf, pd: &ProtectionDomain) -> Result<u32> {
+    let mr = buf.registration().0;
+    if mr._pd.as_raw() != pd.as_raw() {
+        return Err(Error::InvalidArg(
+            "buffer and QP belong to different protection domains".into(),
+        ));
+    }
+    Ok(mr.lkey())
 }
 
 /// A registered buffer with a readable payload. Only v3 can implement this trait.
@@ -108,7 +124,14 @@ impl RegisteredBuf {
     }
 }
 
-impl private::Sealed for RegisteredBuf {}
+impl private::Sealed for RegisteredBuf {
+    fn registration(&self) -> private::Registration<'_> {
+        private::Registration(match &self.storage {
+            Storage::Owned(mr) => mr,
+            Storage::Pooled(slot) => slot.region(),
+        })
+    }
+}
 
 impl RdmaBuf for RegisteredBuf {
     fn as_slice(&self) -> &[u8] {
@@ -150,7 +173,11 @@ impl RegisteredSlice {
     }
 }
 
-impl private::Sealed for RegisteredSlice {}
+impl private::Sealed for RegisteredSlice {
+    fn registration(&self) -> private::Registration<'_> {
+        self.buf.registration()
+    }
+}
 
 impl RdmaBuf for RegisteredSlice {
     fn as_slice(&self) -> &[u8] {

@@ -1,0 +1,615 @@
+//! Per-QP routing for accepted and concurrently posting work requests.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, TryLockError, Weak};
+
+use futures::channel::oneshot;
+use futures::future::FusedFuture;
+
+use super::op::private::Direction;
+use super::submitted::{Complete, OpCell};
+use super::{Operation, Submitted};
+use crate::wc::WorkCompletion;
+use crate::{Error, Result};
+
+pub(super) struct Registry {
+    qp_num: u32,
+    send: Queue,
+    recv: Queue,
+}
+
+type Queue = Arc<Mutex<Table>>;
+type Admission<'a, Op> = std::result::Result<Posting<'a, Op>, (Error, Op)>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    pub(super) depth: u32,
+    pub(super) operations: usize,
+}
+
+struct Table {
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+    stride: u64,
+    operation_limit: usize,
+    retained: usize,
+    waiters: VecDeque<oneshot::Sender<()>>,
+    closed: bool,
+}
+
+struct Slot {
+    wr_id: u64,
+    entry: Option<Entry>,
+}
+
+struct Entry {
+    cell: Arc<dyn Complete>,
+    phase: Phase,
+    detached: bool,
+}
+
+enum Phase {
+    Posting,
+    Posted,
+    Early(WorkCompletion),
+}
+
+impl Table {
+    fn new(direction: Direction, limits: Limits) -> Self {
+        let capacity = limits.depth;
+        // Low bit: CQ direction. Next bits: slot. All remaining bits: generation.
+        let stride = u64::from(capacity).next_power_of_two() << 1;
+        let slots = (0..capacity)
+            .map(|i| Slot {
+                wr_id: stride | (u64::from(i) << 1) | direction as u64,
+                entry: None,
+            })
+            .collect();
+        Self {
+            slots,
+            free: (0..capacity as usize).rev().collect(),
+            stride,
+            operation_limit: limits.operations,
+            retained: 0,
+            waiters: VecDeque::new(),
+            closed: false,
+        }
+    }
+
+    fn check_capacity(&self) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionFault("queue admission closed"));
+        }
+        if self.slots.is_empty() || self.operation_limit == 0 {
+            return Err(Error::InvalidArg("queue has no operation capacity".into()));
+        }
+        if self.retained == self.operation_limit {
+            return Err(Error::UncollectedResults);
+        }
+        let active = self.slots.len() - self.free.len();
+        if self.free.is_empty() || active + self.retained >= self.operation_limit {
+            return Err(Error::WouldBlock);
+        }
+        Ok(())
+    }
+
+    fn install<'a, Op: Operation>(&mut self, table: &'a Queue, op: Op) -> Posting<'a, Op> {
+        let index = self.free.pop().expect("capacity checked under table lock");
+        let (cell, ticket) = OpCell::new(op);
+        let slot = &mut self.slots[index];
+        slot.entry = Some(Entry {
+            cell,
+            phase: Phase::Posting,
+            detached: false,
+        });
+        Posting {
+            table,
+            wr_id: slot.wr_id,
+            ticket,
+        }
+    }
+
+    fn lookup(&mut self, wr_id: u64) -> Result<(usize, &mut Entry)> {
+        let index = ((wr_id & (self.stride - 1)) >> 1) as usize;
+        let entry = self
+            .slots
+            .get_mut(index)
+            .filter(|slot| slot.wr_id == wr_id)
+            .and_then(|slot| slot.entry.as_mut())
+            .ok_or(Error::ConnectionFault("unknown or stale work request ID"))?;
+        Ok((index, entry))
+    }
+
+    fn retire(&mut self, index: usize) -> (Arc<dyn Complete>, bool) {
+        let slot = &mut self.slots[index];
+        let entry = slot.entry.take().expect("retiring an empty registry slot");
+        // Posting without a CQE is a rollback, not an uncollected result.
+        if !entry.detached && !matches!(entry.phase, Phase::Posting) {
+            self.retained += 1;
+        }
+        if let Some(next) = slot.wr_id.checked_add(self.stride) {
+            slot.wr_id = next;
+            self.free.push(index);
+        } else {
+            self.closed = true;
+            tracing::error!(
+                index,
+                "work request generation exhausted; closing admission"
+            );
+        }
+        (entry.cell, !self.waiters.is_empty())
+    }
+}
+
+// Wake outside the table lock. Only the application future owns the operation;
+// a notification is an invitation to retry, not a partial reservation.
+fn notify(queue: &Queue) {
+    loop {
+        let (sender, wake_all) = {
+            let mut state = queue.lock().unwrap();
+            let capacity = state.check_capacity();
+            if matches!(capacity, Err(Error::WouldBlock)) {
+                return;
+            }
+            let Some(sender) = state.waiters.pop_front() else {
+                return;
+            };
+            (sender, capacity.is_err())
+        };
+        if sender.send(()).is_ok() && !wake_all {
+            return;
+        }
+    }
+}
+
+struct Waiter<'a> {
+    queue: &'a Queue,
+    receiver: oneshot::Receiver<()>,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        if self.receiver.is_terminated() {
+            return;
+        }
+        let mut state = self.queue.lock().unwrap();
+        let pos = state
+            .waiters
+            .iter()
+            .position(|s| s.is_connected_to(&self.receiver));
+        let sender = pos.and_then(|i| state.waiters.remove(i));
+        drop(state);
+        if sender.is_none() {
+            // Selected but cancelled before retrying.
+            notify(self.queue);
+        }
+    }
+}
+
+/// A ticket does not keep its QP alive. Its generation distinguishes a live
+/// route from a completed result even after the slot has been reused.
+pub(super) struct Receipt {
+    table: Weak<Mutex<Table>>,
+    wr_id: u64,
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        let Some(table) = self.table.upgrade() else {
+            return;
+        };
+        let mut state = table.lock().unwrap();
+        if let Ok((_, entry)) = state.lookup(self.wr_id) {
+            entry.detached = true;
+            return;
+        }
+        state.retained = state.retained.checked_sub(1).expect("unaccounted ticket");
+        if !state.waiters.is_empty() {
+            drop(state);
+            notify(&table);
+        }
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        // Losing the registry is not evidence that the device stopped accessing memory.
+        let mut unresolved = 0;
+        for slot in &mut self.slots {
+            if let Some(entry) = slot.entry.take() {
+                std::mem::forget(entry.cell);
+                unresolved += 1;
+            }
+        }
+        if unresolved != 0 {
+            tracing::error!(
+                unresolved,
+                "retaining unresolved operations on registry loss"
+            );
+        }
+    }
+}
+
+impl Registry {
+    pub(super) fn new(qp_num: u32, send: Limits, recv: Limits) -> Self {
+        Self {
+            qp_num,
+            send: Arc::new(Mutex::new(Table::new(Direction::Send, send))),
+            recv: Arc::new(Mutex::new(Table::new(Direction::Recv, recv))),
+        }
+    }
+
+    fn table(&self, direction: Direction) -> &Queue {
+        match direction {
+            Direction::Send => &self.send,
+            Direction::Recv => &self.recv,
+        }
+    }
+
+    /// Never wait for a queue lock or register a waiter on the immediate path.
+    pub(super) fn try_register<Op: Operation>(&self, op: Op) -> Admission<'_, Op> {
+        let table = self.table(Op::DIRECTION);
+        let mut state = match table.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Err((Error::WouldBlock, op)),
+            Err(TryLockError::Poisoned(err)) => panic!("registry poisoned: {err}"),
+        };
+        match state.check_capacity() {
+            Ok(()) => Ok(state.install(table, op)),
+            Err(error) => Err((error, op)),
+        }
+    }
+
+    pub(super) async fn register<Op: Operation>(&self, op: Op) -> Admission<'_, Op> {
+        let queue = self.table(Op::DIRECTION);
+        loop {
+            let mut waiter = {
+                let mut state = queue.lock().unwrap();
+                match state.check_capacity() {
+                    Ok(()) => return Ok(state.install(queue, op)),
+                    Err(Error::WouldBlock) => {
+                        let (sender, receiver) = oneshot::channel();
+                        state.waiters.push_back(sender);
+                        Waiter { queue, receiver }
+                    }
+                    Err(error) => return Err((error, op)),
+                }
+            };
+            (&mut waiter.receiver)
+                .await
+                .expect("queue retains waiting senders");
+        }
+    }
+
+    /// Existing posting tokens and accepted requests still need to resolve.
+    pub(super) fn stop_admission(&self, direction: Direction) {
+        let queue = self.table(direction);
+        queue.lock().unwrap().closed = true;
+        notify(queue);
+    }
+
+    /// Direction comes from the CQ, not the opcode (invalid on a failed WC).
+    pub(super) fn dispatch(&self, direction: Direction, wc: WorkCompletion) -> Result<()> {
+        if wc.qp_num() != self.qp_num {
+            return Err(Error::ConnectionFault("completion for a different QP"));
+        }
+        let (cell, has_waiters) = {
+            let mut table = self.table(direction).lock().unwrap();
+            let (index, entry) = table.lookup(wc.wr_id())?;
+            match entry.phase {
+                Phase::Posting => {
+                    entry.phase = Phase::Early(wc);
+                    return Ok(());
+                }
+                Phase::Early(_) => {
+                    return Err(Error::ConnectionFault("duplicate early completion"));
+                }
+                Phase::Posted => table.retire(index),
+            }
+        };
+        let result = cell.complete(wc);
+        if has_waiters {
+            notify(self.table(direction));
+        }
+        result
+    }
+}
+
+/// The ticket cannot escape to the caller until verbs confirms acceptance.
+#[must_use = "resolve the posting call before releasing its route"]
+pub(super) struct Posting<'a, Op: Operation> {
+    table: &'a Queue,
+    wr_id: u64,
+    ticket: Submitted<Op>,
+}
+
+impl<Op: Operation> Posting<'_, Op> {
+    pub(super) fn wr_id(&self) -> u64 {
+        self.wr_id
+    }
+
+    pub(super) fn posted(self) -> Result<Submitted<Op>> {
+        let mut table = self.table.lock().unwrap();
+        let (index, entry) = table.lookup(self.wr_id)?;
+        match entry.phase {
+            Phase::Posting => entry.phase = Phase::Posted,
+            Phase::Early(wc) => {
+                let (cell, has_waiters) = table.retire(index);
+                drop(table);
+                cell.complete(wc)?;
+                if has_waiters {
+                    notify(self.table);
+                }
+            }
+            Phase::Posted => unreachable!("only one posting token per operation"),
+        }
+        Ok(self.ticket.accepted(Receipt {
+            table: Arc::downgrade(self.table),
+            wr_id: self.wr_id,
+        }))
+    }
+
+    /// Roll back only a confirmed rejection. A contradictory CQE is a driver fault.
+    pub(super) fn unposted(self) -> Result<Op> {
+        let mut table = self.table.lock().unwrap();
+        let (index, entry) = table.lookup(self.wr_id)?;
+        if !matches!(entry.phase, Phase::Posting) {
+            return Err(Error::ConnectionFault(
+                "completion for a rejected work request",
+            ));
+        }
+        let (cell, has_waiters) = table.retire(index);
+        drop(table);
+        drop(cell);
+        if has_waiters {
+            notify(self.table);
+        }
+        Ok(self.ticket.into_unposted())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v3::op::tests::Probe;
+    use futures::FutureExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    fn registry(depth: u32, operations: usize) -> Registry {
+        let limits = Limits { depth, operations };
+        Registry::new(17, limits, limits)
+    }
+
+    fn completion(wr_id: u64, bytes: u32) -> WorkCompletion {
+        let mut wc = WorkCompletion::default();
+        wc.inner.qp_num = 17;
+        wc.inner.wr_id = wr_id;
+        wc.inner.byte_len = bytes;
+        wc
+    }
+
+    #[test]
+    fn early_completion_cannot_free_a_posting_slot_or_be_overwritten() {
+        let registry = registry(1, 2);
+        let posting = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let id = posting.wr_id();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                registry
+                    .dispatch(Direction::Send, completion(id, 12))
+                    .unwrap()
+            });
+        });
+        assert!(
+            registry
+                .dispatch(Direction::Send, completion(id, 99))
+                .is_err()
+        );
+        let next = Arc::new(());
+        let Err((Error::WouldBlock, unposted)) = registry.try_register(Probe(next.clone())) else {
+            panic!("slot reused before posting resolved");
+        };
+        assert!(Arc::ptr_eq(&unposted.0, &next));
+
+        let ticket = posting.posted().unwrap();
+        let second = registry.try_register(unposted).unwrap();
+        assert_ne!(second.wr_id(), id);
+        assert!(
+            registry
+                .dispatch(Direction::Send, completion(id, 99))
+                .is_err()
+        );
+        assert_eq!(ticket.now_or_never().unwrap().0.unwrap(), 12);
+        assert!(Arc::ptr_eq(&second.unposted().unwrap().0, &next));
+    }
+
+    #[test]
+    fn rejects_misrouted_completions_and_dispatches_out_of_order() {
+        let registry = registry(2, 2);
+        let a = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let b = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let wc_a = completion(a.wr_id(), 8);
+        let wc_b = completion(b.wr_id(), 16);
+        let mut a = a.posted().unwrap();
+        let b = b.posted().unwrap();
+
+        let mut wrong_qp = wc_a;
+        wrong_qp.inner.qp_num += 1;
+        assert!(registry.dispatch(Direction::Send, wrong_qp).is_err());
+        assert!(registry.dispatch(Direction::Recv, wc_a).is_err());
+        assert!(
+            registry
+                .dispatch(Direction::Send, completion(u64::MAX, 0))
+                .is_err()
+        );
+        registry.dispatch(Direction::Send, wc_b).unwrap();
+        assert_eq!(b.now_or_never().unwrap().0.unwrap(), 16);
+        assert!((&mut a).now_or_never().is_none());
+        registry.dispatch(Direction::Send, wc_a).unwrap();
+        assert_eq!(a.now_or_never().unwrap().0.unwrap(), 8);
+    }
+
+    #[test]
+    fn rollback_invalidates_id_and_detached_work_stays_registered() {
+        let registry = registry(1, 1);
+        let input = Arc::new(());
+        let weak = Arc::downgrade(&input);
+        let first = registry.try_register(Probe(input)).unwrap();
+        let stale = completion(first.wr_id(), 0);
+        let op = first.unposted().unwrap();
+        let retry = registry.try_register(op).unwrap();
+        let wc = completion(retry.wr_id(), 32);
+        drop(retry.posted().unwrap());
+        assert!(registry.dispatch(Direction::Send, stale).is_err());
+        assert!(weak.upgrade().is_some());
+        assert!(matches!(
+            registry.try_register(Probe(Arc::new(()))),
+            Err((Error::WouldBlock, _))
+        ));
+        registry.dispatch(Direction::Send, wc).unwrap();
+        assert!(weak.upgrade().is_none());
+        assert!(registry.dispatch(Direction::Send, wc).is_err());
+    }
+
+    #[derive(Default)]
+    struct Signal(AtomicBool);
+
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn cancellation_after_capacity_wakeup_passes_progress_to_next_waiter() {
+        let registry = registry(1, 1);
+        let held = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let input = Arc::new(());
+        let mut first = Box::pin(registry.register(Probe(input.clone())));
+        let mut second = Box::pin(registry.register(Probe(Arc::new(()))));
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        held.unposted().unwrap();
+        assert!(!signal.0.load(Ordering::Acquire));
+        drop(first);
+        assert_eq!(Arc::strong_count(&input), 1);
+        assert!(signal.0.load(Ordering::Acquire));
+        second.now_or_never().unwrap().unwrap().unposted().unwrap();
+    }
+
+    #[test]
+    fn completed_tickets_report_exhaustion_until_collected_or_dropped() {
+        let registry = registry(2, 1);
+        let posting = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let wc = completion(posting.wr_id(), 12);
+        let ticket = posting.posted().unwrap();
+        let input = Arc::new(());
+        let mut waiting = Box::pin(registry.register(Probe(input.clone())));
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(matches!(
+            registry.try_register(Probe(Arc::new(()))),
+            Err((Error::WouldBlock, _))
+        ));
+        registry.dispatch(Direction::Send, wc).unwrap();
+        assert!(signal.0.load(Ordering::Acquire));
+        let Some(Err((Error::UncollectedResults, op))) = waiting.now_or_never() else {
+            panic!("a waiter must not depend on collection of its own tickets");
+        };
+        assert!(Arc::ptr_eq(&input, &op.0));
+        let Err((Error::UncollectedResults, op)) = registry.try_register(op) else {
+            panic!("immediate admission must report the same result limit");
+        };
+        assert_eq!(ticket.now_or_never().unwrap().0.unwrap(), 12);
+        let next = registry.register(op).now_or_never().unwrap().unwrap();
+        let wc = completion(next.wr_id(), 13);
+        let ticket = next.posted().unwrap();
+        registry.dispatch(Direction::Send, wc).unwrap();
+        drop(ticket);
+        registry
+            .try_register(Probe(input))
+            .unwrap()
+            .unposted()
+            .unwrap();
+    }
+
+    #[test]
+    fn dropping_old_ticket_releases_budget_without_detaching_reused_slot() {
+        let registry = registry(2, 2);
+        let first = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let wc = completion(first.wr_id(), 1);
+        let old = first.posted().unwrap();
+        registry.dispatch(Direction::Send, wc).unwrap();
+        let next = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let wc = completion(next.wr_id(), 2);
+        let current = next.posted().unwrap();
+        let mut waiting = Box::pin(registry.register(Probe(Arc::new(()))));
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        std::thread::spawn(move || drop(old)).join().unwrap();
+        assert!(signal.0.load(Ordering::Acquire));
+        let third = waiting.now_or_never().unwrap().unwrap();
+        registry.dispatch(Direction::Send, wc).unwrap();
+        assert!(matches!(
+            registry.try_register(Probe(Arc::new(()))),
+            Err((Error::WouldBlock, _))
+        ));
+        assert_eq!(current.now_or_never().unwrap().0.unwrap(), 2);
+        third.unposted().unwrap();
+    }
+
+    #[test]
+    fn stopping_admission_wakes_all_and_preserves_accepted_work() {
+        let registry = registry(1, 2);
+        let posting = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let wc = completion(posting.wr_id(), 9);
+        let ticket = posting.posted().unwrap();
+        let mut waiters = Vec::new();
+        for _ in 0..2 {
+            let mut pending = Box::pin(registry.register(Probe(Arc::new(()))));
+            let signal = Arc::new(Signal::default());
+            let waker = Waker::from(signal.clone());
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            waiters.push((pending, signal));
+        }
+        registry.stop_admission(Direction::Send);
+        for (pending, signal) in waiters {
+            assert!(signal.0.load(Ordering::Acquire));
+            assert!(matches!(
+                pending.now_or_never(),
+                Some(Err((Error::ConnectionFault(_), _)))
+            ));
+        }
+        registry.dispatch(Direction::Send, wc).unwrap();
+        assert_eq!(ticket.now_or_never().unwrap().0.unwrap(), 9);
+        assert!(matches!(
+            registry.try_register(Probe(Arc::new(()))),
+            Err((Error::ConnectionFault(_), _))
+        ));
+    }
+}

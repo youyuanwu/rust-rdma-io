@@ -1,11 +1,17 @@
 # rdma-io v3: completion-based async operations
 
 **Status: in progress.** [`rdma_io::v3`](../../../rdma-io/src/v3/mod.rs)
-provides [registered buffers](registered-buffers.md#fixed-buffers) without
+provides [registered buffers](registered-buffers.md#fixed-buffers),
+[SEND/RECV descriptors](../../../rdma-io/src/v3/op.rs) and
+[typed completion tickets](../../../rdma-io/src/v3/submitted.rs) without
 requiring any Cargo features. Build without Tokio using
 `cargo build -p rdma-io --no-default-features`.
-The driver, operations and transports below are still proposed. The first
-operation milestone is standalone RC SEND and explicit RECV (`recv_into`).
+The internal [direct posting path](../../../rdma-io/src/v3/post.rs) supports
+SEND and explicit RECV with [waiting and immediate admission](resources.md#backpressure).
+The [operation registry](../../../rdma-io/src/v3/registry.rs) routes completions.
+Public QP creation, automatic CQ progress, the driver and transports are not
+yet implemented.
+The first operation milestone is standalone RC SEND and explicit RECV (`recv_into`).
 
 ## Library boundary
 
@@ -156,6 +162,13 @@ Verbs                post work           dispatch completions
    not be used by a transport to belong in the core.
 
 ## Validation
+
+`cargo test -p rdma-io --lib v3::` runs all v3 unit tests by default.
+The cell tests inject completions without posting work. Registration and
+recording-backend tests use a local RDMA device. The live loopback test
+uses RXE to post SEND and RECV and poll both CQs. Device-dependent tests
+log `SKIPPED` and return when the required device is absent; failures on
+a selected device fail the test.
 
 Run the same direct operation and buffer tests in both modes: concurrent requests
 on one QP, mixed completion batches, queue and pool exhaustion, posting and

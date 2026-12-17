@@ -37,6 +37,10 @@ pub enum Error {
     #[error("operation would block")]
     WouldBlock,
 
+    /// All operation slots in this direction are held by completed tickets.
+    #[error("operation budget exhausted; collect or drop completed tickets before retrying")]
+    UncollectedResults,
+
     /// A busy-poll connection hit a terminal, per-connection fault (inbox
     /// overflow, shared-CQ poll failure, …) and must be torn down.
     #[error("connection fault: {0}")]

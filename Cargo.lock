@@ -1469,6 +1469,7 @@ dependencies = [
  "futures-util",
  "libc",
  "rdma-io-sys",
+ "test-log",
  "thiserror",
  "tokio",
  "tracing",

@@ -8,6 +8,15 @@ The typed ticket has the exclusive right to collect the result. The driver
 registry holds a separate strong reference so dropping the ticket cannot
 free a buffer that the NIC may still access.
 
+**Synchronization: a per-operation `std::sync::Mutex`.** The
+[cell and ticket](../../../rdma-io/src/v3/submitted.rs) store either a
+pending optional waker, a ready result or the collected state, following
+[Compio's result and waker storage](https://docs.rs/compio-driver/0.12.5/src/compio_driver/key.rs.html#305-336).
+Checking readiness and registering the latest waker under one lock prevents
+a concurrent completion from slipping between them. Release the lock before
+waking a task, dropping a replaced waker or interpreting a typed result.
+Never hold it across verbs calls or `.await`.
+
 ## Cell lifecycle
 
 Before admission, the application future owns the operation and buffer.
@@ -27,6 +36,31 @@ operation cell or transfer the payload to the driver.
 The routing slot can be reused while a completed ticket still holds its
 cell. The [operation budget](resources.md) continues to count that cell
 until collection or abandonment, bounding uncollected results.
+
+## Routing and the posting race
+
+The [registry](../../../rdma-io/src/v3/registry.rs) has separate bounded
+send and receive tables per QP. Each `wr_id` encodes the CQ direction in
+the low bit, a slot index in the next bits and a generation in the rest.
+Use the smallest index width that fits the queue. Never wrap a generation:
+permanently retire a slot if its ID space is exhausted. Dispatch checks the
+QP number, source CQ direction and full ID before changing an entry.
+
+Registration installs a type-erased reference to the cell and gives the
+poster a private token containing the typed ticket. No table lock spans the
+verbs call. Whichever side arrives second resolves the entry:
+
+| First event | Second event | Outcome |
+|---|---|---|
+| Post accepted | Matching CQE | The driver retires the route and completes the ticket. |
+| Matching CQE | Post accepted | The poster retires the route and publishes the saved result before returning the ticket. |
+| Confirmed post rejection | No CQE expected | Retire the route and return the original operation. |
+| Matching CQE | Post rejection | Report a contradictory result as a fault; do not return the operation for retry. |
+
+Publish results and wake tasks **outside** the table lock. An unexpected
+registry drop retains unresolved cell references rather than recycling
+their buffers. This last resort does not replace the driver's responsibility
+to preserve the QP and other dependencies during [teardown](teardown.md).
 
 ## What Compio does
 

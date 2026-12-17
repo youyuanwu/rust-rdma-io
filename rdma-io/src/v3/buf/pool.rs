@@ -23,12 +23,12 @@ impl PoolConfig {
 }
 
 struct RegisteredStorage {
-    _mr: OwnedMemoryRegion,
+    mr: OwnedMemoryRegion,
     base: *mut u8,
     size: usize,
 }
 
-// SAFETY: base points into the fixed Vec owned by _mr. Access is restricted
+// SAFETY: base points into the fixed Vec owned by mr. Access is restricted
 // to disjoint ranges held by exclusive leases from the same slot pool.
 unsafe impl Send for RegisteredStorage {}
 unsafe impl Sync for RegisteredStorage {}
@@ -54,7 +54,7 @@ impl RegisteredBufPool {
         Ok(Self {
             slots: SlotPool::new(config.buffer_count),
             storage: Arc::new(RegisteredStorage {
-                _mr: mr,
+                mr,
                 base,
                 size: config.buffer_size,
             }),
@@ -94,6 +94,10 @@ pub(super) struct PooledBuf {
 }
 
 impl PooledBuf {
+    pub(super) fn region(&self) -> &OwnedMemoryRegion {
+        &self.storage.mr
+    }
+
     fn ptr(&self) -> *mut u8 {
         self.storage
             .base

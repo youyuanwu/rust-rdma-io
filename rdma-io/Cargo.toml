@@ -23,3 +23,6 @@ futures.workspace = true
 futures-io = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+test-log.workspace = true

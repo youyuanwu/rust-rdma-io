@@ -1,0 +1,421 @@
+//! Direct, single-WR posting. The caller owns the operation until admission;
+//! from then on the registry retains the buffer independently of the ticket.
+
+use std::{fmt, ptr};
+
+use rdma_io_sys::{ibv_recv_wr, ibv_send_wr, rdma_wrap_ibv_post_recv, rdma_wrap_ibv_post_send};
+
+use super::op::private::{Direction, Prepared};
+use super::registry::{Limits, Posting, Registry};
+use super::{Operation, Submitted};
+use crate::pd::ProtectionDomain;
+use crate::qp::QueuePair;
+use crate::wc::WorkCompletion;
+use crate::wr::{RecvWr, SendFlags, SendWr, WrOpcode};
+use crate::{Error, Result};
+
+pub(super) enum PostError<Op> {
+    /// Admission failed or the provider identified this WR as unposted.
+    Rejected(Error, Op),
+    /// The driver must supervise a fault; the input cannot be returned for retry.
+    Fault(Error),
+}
+
+impl<Op> fmt::Debug for PostError<Op> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(err, _) => f.debug_tuple("Rejected").field(err).finish(),
+            Self::Fault(err) => f.debug_tuple("Fault").field(err).finish(),
+        }
+    }
+}
+
+type PostResult<Op> = std::result::Result<Submitted<Op>, PostError<Op>>;
+
+pub(super) trait Target: Send + Sync {
+    fn qp_num(&self) -> u32;
+    fn pd(&self) -> &ProtectionDomain;
+
+    /// # Safety
+    /// The WR and its SGE must be valid for the call. The registry must
+    /// retain readable registered memory until the send is terminal.
+    unsafe fn post_send(&self, wr: &mut ibv_send_wr, bad: &mut *mut ibv_send_wr) -> i32;
+
+    /// # Safety
+    /// As for SEND, but the registration must be exclusively writable.
+    unsafe fn post_recv(&self, wr: &mut ibv_recv_wr, bad: &mut *mut ibv_recv_wr) -> i32;
+}
+
+impl Target for QueuePair {
+    fn qp_num(&self) -> u32 {
+        self.qp_num()
+    }
+
+    fn pd(&self) -> &ProtectionDomain {
+        &self._pd
+    }
+
+    unsafe fn post_send(&self, wr: &mut ibv_send_wr, bad: &mut *mut ibv_send_wr) -> i32 {
+        unsafe { rdma_wrap_ibv_post_send(self.as_raw(), wr, bad) }
+    }
+
+    unsafe fn post_recv(&self, wr: &mut ibv_recv_wr, bad: &mut *mut ibv_recv_wr) -> i32 {
+        unsafe { rdma_wrap_ibv_post_recv(self.as_raw(), wr, bad) }
+    }
+}
+
+pub(super) struct Submitter<Q> {
+    qp: Q,
+    registry: Registry,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the driver will own the submitter")
+)]
+impl<Q: Target> Submitter<Q> {
+    pub(super) fn new(qp: Q, send: Limits, recv: Limits) -> Self {
+        Self {
+            registry: Registry::new(qp.qp_num(), send, recv),
+            qp,
+        }
+    }
+
+    fn prepare<Op: Operation>(
+        &self,
+        mut op: Op,
+    ) -> std::result::Result<(Op, Prepared), PostError<Op>> {
+        match op.prepare(self.qp.pd()) {
+            Ok(prepared) => Ok((op, prepared)),
+            Err(error) => Err(PostError::Rejected(error, op)),
+        }
+    }
+
+    pub(super) fn try_post<Op: Operation>(&self, op: Op) -> PostResult<Op> {
+        let (op, prepared) = self.prepare(op)?;
+        let posting = self
+            .registry
+            .try_register(op)
+            .map_err(|(error, op)| PostError::Rejected(error, op))?;
+        self.issue(posting, prepared)
+    }
+
+    /// Wait only for admission. There is no suspension point between
+    /// publishing the route, calling verbs and resolving the posting token.
+    pub(super) async fn post<Op: Operation>(&self, op: Op) -> PostResult<Op> {
+        let (op, prepared) = self.prepare(op)?;
+        let posting = self
+            .registry
+            .register(op)
+            .await
+            .map_err(|(error, op)| PostError::Rejected(error, op))?;
+        self.issue(posting, prepared)
+    }
+
+    fn issue<Op: Operation>(
+        &self,
+        posting: Posting<'_, Op>,
+        mut prepared: Prepared,
+    ) -> PostResult<Op> {
+        let id = posting.wr_id();
+        let sg_list = prepared
+            .0
+            .as_mut()
+            .map_or(ptr::null_mut(), |sge| &mut sge.inner);
+        let num_sge = i32::from(!sg_list.is_null());
+        let (ret, rejected) = match Op::DIRECTION {
+            Direction::Send => {
+                let mut wr = SendWr::new(id, WrOpcode::Send)
+                    .flags(SendFlags::SIGNALED)
+                    .build_raw();
+                wr.sg_list = sg_list;
+                wr.num_sge = num_sge;
+                let mut bad = ptr::null_mut();
+                // SAFETY: the stack SGE lives through the call. The route
+                // retains the registered payload independently of the ticket.
+                let ret = unsafe { self.qp.post_send(&mut wr, &mut bad) };
+                (ret, ptr::eq(bad, &wr))
+            }
+            Direction::Recv => {
+                let mut wr = RecvWr::new(id).build_raw();
+                wr.sg_list = sg_list;
+                wr.num_sge = num_sge;
+                let mut bad = ptr::null_mut();
+                // SAFETY: as for SEND, with an exclusive destination lease.
+                let ret = unsafe { self.qp.post_recv(&mut wr, &mut bad) };
+                (ret, ptr::eq(bad, &wr))
+            }
+        };
+        if ret == 0 {
+            return posting.posted().map_err(PostError::Fault);
+        }
+
+        // ibv_post_* returns an errno value, not an admission signal.
+        let error = Error::Verbs(std::io::Error::from_raw_os_error(ret.saturating_abs()));
+        if rejected {
+            match posting.unposted() {
+                Ok(op) => return Err(PostError::Rejected(error, op)),
+                Err(fault) => {
+                    self.stop();
+                    return Err(PostError::Fault(fault));
+                }
+            }
+        }
+        // No matching bad_wr: retain the route as potentially posted. Only a
+        // terminal CQE can release the buffer, even though no ticket escapes.
+        self.stop();
+        drop(posting.posted().map_err(PostError::Fault)?);
+        Err(PostError::Fault(error))
+    }
+
+    pub(super) fn dispatch(&self, direction: Direction, wc: WorkCompletion) -> Result<()> {
+        self.registry.dispatch(direction, wc)
+    }
+
+    pub(super) fn stop(&self) {
+        self.registry.stop_admission(Direction::Send);
+        self.registry.stop_admission(Direction::Recv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v3::{PoolConfig, RdmaBuf, RdmaBufMut, RegisteredBuf, RegisteredBufPool, op};
+    use futures::FutureExt;
+    use rdma_io_sys::ibv_sge;
+    use std::sync::{Arc, Mutex};
+
+    const LIMITS: Limits = Limits {
+        depth: 1,
+        operations: 2,
+    };
+
+    struct Recording {
+        pd: Arc<ProtectionDomain>,
+        requests: Mutex<Vec<(u64, Option<ibv_sge>)>>,
+        reject: Option<bool>,
+    }
+
+    impl Recording {
+        fn new(pd: Arc<ProtectionDomain>) -> Self {
+            Self {
+                pd,
+                requests: Mutex::default(),
+                reject: None,
+            }
+        }
+
+        fn record(&self, id: u64, list: *mut ibv_sge, count: i32) {
+            assert_eq!(count, i32::from(!list.is_null()));
+            // SAFETY: copy the submitter's stack SGE during the synchronous post only.
+            let sge = unsafe { list.as_ref().copied() };
+            self.requests.lock().unwrap().push((id, sge));
+        }
+    }
+
+    impl Target for Recording {
+        fn pd(&self) -> &ProtectionDomain {
+            &self.pd
+        }
+        fn qp_num(&self) -> u32 {
+            17
+        }
+
+        unsafe fn post_send(&self, wr: &mut ibv_send_wr, bad: &mut *mut ibv_send_wr) -> i32 {
+            assert!(wr.next.is_null());
+            assert_eq!(wr.opcode, rdma_io_sys::IBV_WR_SEND);
+            assert_eq!(wr.send_flags, rdma_io_sys::IBV_SEND_SIGNALED);
+            self.record(wr.wr_id, wr.sg_list, wr.num_sge);
+            if let Some(confirmed) = self.reject {
+                if confirmed {
+                    *bad = wr;
+                }
+                return libc::ENOMEM;
+            }
+            0
+        }
+
+        unsafe fn post_recv(&self, wr: &mut ibv_recv_wr, _: &mut *mut ibv_recv_wr) -> i32 {
+            assert!(wr.next.is_null());
+            self.record(wr.wr_id, wr.sg_list, wr.num_sge);
+            0
+        }
+    }
+
+    fn completion(id: u64, opcode: u32, len: u32) -> WorkCompletion {
+        let mut wc = WorkCompletion::default();
+        wc.inner.qp_num = 17;
+        wc.inner.wr_id = id;
+        wc.inner.opcode = opcode;
+        wc.inner.byte_len = len;
+        wc
+    }
+
+    #[test_log::test]
+    fn live_rxe_send_recv() {
+        use crate::qp::QpInitAttr;
+        use std::time::{Duration, Instant};
+
+        let ctx = require_rdma_device!(rxe);
+        let pd = ctx.alloc_pd().unwrap();
+        let send_cq = ctx.create_cq(16).unwrap();
+        let recv_cq = ctx.create_cq(16).unwrap();
+        let qp = pd
+            .create_qp(
+                &send_cq,
+                &recv_cq,
+                &QpInitAttr {
+                    sq_sig_all: false,
+                    ..QpInitAttr::default()
+                },
+            )
+            .unwrap();
+        qp.to_init(1, 0, 0).unwrap();
+        qp.to_rtr(qp.qp_num(), 0, &ctx.query_gid(1, 0).unwrap(), 1)
+            .unwrap();
+        qp.to_rts(0).unwrap();
+        let submitter = Submitter::new(qp, LIMITS, LIMITS);
+        let mut dst = RegisteredBuf::register(&pd, vec![0; 64]).unwrap();
+        dst.set_len(0).unwrap();
+        let src = RegisteredBuf::register(&pd, b"-ping-".to_vec()).unwrap();
+        let recv = submitter.try_post(op::Recv::new(dst)).unwrap();
+        let send = submitter.try_post(op::Send::new(src.slice(1..5))).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut wc = [WorkCompletion::default()];
+        for (cq, direction) in [(send_cq, Direction::Send), (recv_cq, Direction::Recv)] {
+            while cq.poll(&mut wc).unwrap() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout waiting for {direction:?}"
+                );
+                std::thread::yield_now();
+            }
+            submitter.dispatch(direction, wc[0]).unwrap();
+        }
+        send.now_or_never().unwrap().0.unwrap();
+        let (result, dst) = recv.now_or_never().unwrap();
+        result.unwrap();
+        assert_eq!(dst.as_slice(), b"ping");
+    }
+
+    #[test_log::test]
+    fn posting_uses_exact_registered_views_and_waits_before_calling_verbs() {
+        let pd = require_rdma_device!().alloc_pd().unwrap();
+        let pool = RegisteredBufPool::new(
+            &pd,
+            PoolConfig {
+                buffer_size: 64,
+                buffer_count: 2,
+            },
+        )
+        .unwrap();
+        let submitter = Submitter::new(Recording::new(pd.clone()), LIMITS, LIMITS);
+        let mut send = pool.try_acquire().unwrap().slice(4..20);
+        send.set_len(5).unwrap();
+        let send_addr = send.as_slice().as_ptr() as u64;
+        let mut recv = pool.try_acquire().unwrap().slice(9..41);
+        recv.set_len(0).unwrap();
+        let recv_addr = recv.as_mut_slice().as_ptr() as u64;
+
+        let sent = submitter.try_post(op::Send::new(send)).unwrap();
+        let received = submitter
+            .post(op::Recv::new(recv))
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let empty = RegisteredBuf::register(&pd, vec![0; 8]).unwrap().slice(..0);
+        let Err(PostError::Rejected(Error::WouldBlock, empty)) =
+            submitter.try_post(op::Send::new(empty))
+        else {
+            panic!("busy send queue did not return the input");
+        };
+        let mut waiting = Box::pin(submitter.post(empty));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let requests = submitter.qp.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let (send_id, send_sge) = requests[0];
+        let (recv_id, recv_sge) = requests[1];
+        drop(requests);
+        let send_sge = send_sge.unwrap();
+        let recv_sge = recv_sge.unwrap();
+        assert_eq!((send_sge.addr, send_sge.length), (send_addr, 5));
+        assert_eq!((recv_sge.addr, recv_sge.length), (recv_addr, 32));
+        assert_eq!(send_sge.lkey, recv_sge.lkey);
+        submitter
+            .dispatch(
+                Direction::Send,
+                completion(send_id, rdma_io_sys::IBV_WC_SEND, 0),
+            )
+            .unwrap();
+        let empty = waiting.now_or_never().unwrap().unwrap();
+        let (id, sge) = submitter.qp.requests.lock().unwrap()[2];
+        assert!(sge.is_none());
+        submitter
+            .dispatch(Direction::Send, completion(id, rdma_io_sys::IBV_WC_SEND, 0))
+            .unwrap();
+        submitter
+            .dispatch(
+                Direction::Recv,
+                completion(recv_id, rdma_io_sys::IBV_WC_RECV, 7),
+            )
+            .unwrap();
+        sent.now_or_never().unwrap().0.unwrap();
+        empty.now_or_never().unwrap().0.unwrap();
+        let (result, recv) = received.now_or_never().unwrap();
+        result.unwrap();
+        assert_eq!(recv.len(), 7);
+        drop(recv);
+        assert_eq!(pool.available(), 2);
+    }
+
+    #[test_log::test]
+    fn posting_rejects_wrong_pd_and_only_rolls_back_confirmed_failures() {
+        let ctx = require_rdma_device!();
+        let pd = ctx.alloc_pd().unwrap();
+        let mut submitter = Submitter::new(Recording::new(pd.clone()), LIMITS, LIMITS);
+        let wrong = RegisteredBuf::register(&ctx.alloc_pd().unwrap(), vec![1]).unwrap();
+        assert!(matches!(
+            submitter.try_post(op::Send::new(wrong)),
+            Err(PostError::Rejected(Error::InvalidArg(_), _))
+        ));
+        assert!(submitter.qp.requests.lock().unwrap().is_empty());
+
+        let pool = RegisteredBufPool::new(
+            &pd,
+            PoolConfig {
+                buffer_size: 8,
+                buffer_count: 1,
+            },
+        )
+        .unwrap();
+        let buf = pool.try_acquire().unwrap().slice(..4);
+        let addr = buf.as_slice().as_ptr();
+        submitter.qp.reject = Some(true);
+        let Err(PostError::Rejected(Error::Verbs(error), op)) =
+            submitter.try_post(op::Send::new(buf))
+        else {
+            panic!("expected confirmed rejection");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+        let buf = op.into_inner();
+        assert_eq!(addr, buf.as_slice().as_ptr());
+        submitter.qp.reject = Some(false);
+        assert!(matches!(
+            submitter.try_post(op::Send::new(buf)),
+            Err(PostError::Fault(Error::Verbs(_)))
+        ));
+        assert_eq!(pool.available(), 0);
+        let id = submitter.qp.requests.lock().unwrap()[1].0;
+        submitter
+            .dispatch(Direction::Send, completion(id, rdma_io_sys::IBV_WC_SEND, 0))
+            .unwrap();
+        assert_eq!(pool.available(), 1);
+        let recv = op::Recv::new(pool.try_acquire().unwrap());
+        assert!(matches!(
+            submitter.try_post(recv),
+            Err(PostError::Rejected(Error::ConnectionFault(_), _))
+        ));
+    }
+}

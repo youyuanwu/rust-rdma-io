@@ -74,11 +74,11 @@ descriptor. A descriptor is not proof that the peer still grants access.
   inboxes for worst-case flushes. With tiny queues, a stalled collector and
   a saturated QP, demonstrate that unrelated QPs still progress. Revisit
   dynamic sharing only if fixed reservations limit real workloads.
-- [ ] Test [backpressure](resources.md#backpressure) with multiple waiters
-  and one free slot. Cancel the selected waiter and verify another progresses.
-  Check that uncollected results cannot silently stall a caller that needs
-  to collect its own tickets before more work can be admitted. Assess whether
-  to report this limit separately from temporary hardware saturation.
+- [x] [Backpressure](resources.md#backpressure): cancelling a selected
+  waiter passes progress to another waiter. When completed tickets occupy
+  the entire operation budget, report `Error::UncollectedResults` with the
+  input instead of silently waiting. Covered by registry tests with injected
+  completions; live driver validation remains below.
 
 ## Transport progress
 

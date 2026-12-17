@@ -54,6 +54,8 @@ for the lifetime requirements on local exports.
 ## Typed submission
 
 Borrow the typed key idea from [Compio's driver](https://docs.rs/compio-driver/latest/compio_driver/).
+The [operation descriptors](../../../rdma-io/src/v3/op.rs) are `op::Send<B>`
+and `op::Recv<B>`. Both support `into_inner()` to recover an unposted buffer.
 Each operation owns its inputs and defines its output through a sealed
 `Operation` trait. Only the library can construct the underlying work
 requests and interpret their completions. The caller never supplies a raw
@@ -70,6 +72,10 @@ on its first poll. An immediate posting failure returns the operation without
 leaving a ticket or reservation behind. Never report `Full` for work that
 may already have reached the NIC.
 
+If only [uncollected results](resources.md#backpressure) prevent progress,
+both paths report `Error::UncollectedResults` rather than waiting for the
+caller to collect its own tickets. No work is posted on this error.
+
 ```rust
 // Post the token receive before connecting, then await it after setup.
 let pending = prepared_qp.try_submit(Recv::new(token_buf))?;
@@ -83,6 +89,22 @@ queue. That is not a guarantee of peer consumption or ordering across QPs.
 Stronger [ordering guarantees](open-questions.md#ordering-and-progress) need
 separate assessment.
 
+## Direct SEND and RECV posting
+
+The [internal submitter](../../../rdma-io/src/v3/post.rs) validates the
+buffer's protection domain and 32-bit SGE length before admission. SEND
+uses the selected payload; RECV uses the full writable view. Each call
+posts one WR with a stack-local SGE, or no SGE for an empty range. No
+`.await` separates registry installation, the verbs call and confirmation.
+The waiting path waits for admission and produces a ticket; the higher-level
+`submit` API will also await that ticket.
+
+When verbs returns an error and `bad_wr` identifies the sole WR, roll
+back the route and preserve the provider error and operation. A missing
+or mismatched `bad_wr` is not evidence of rejection: stop admission,
+report a driver fault and keep the route until a terminal completion.
+Never retry such a request or treat provider `ENOMEM` as queue saturation.
+
 ## From submission to completion
 
 1. **Admit.** Validate the protection domain, access flags, lengths and
@@ -91,8 +113,9 @@ separate assessment.
 2. **Post.** Coordinate competing posters and close on each QP. Before
    calling verbs, publish a bounded routing entry with a generation-tagged
    `wr_id` and retain the [operation resources](operation-ownership.md).
-   A completion may race the posting call itself. Do not overwrite an early
-   result, recycle the entry or destroy the QP while posting is unresolved.
+   A completion may [race the posting call](operation-ownership.md#routing-and-the-posting-race).
+   Do not overwrite an early result, recycle the entry or destroy the QP
+   while posting is unresolved.
    Signal every send-side WR initially. Roll back only confirmed unposted work.
 3. **Dispatch.** The [completion backend](completion-modes.md) delivers a
    batch to the owning QP. Process every entry, matching direction and
@@ -100,9 +123,10 @@ separate assessment.
    count. Reject stale or unknown IDs as driver faults, never as completions
    of a newer request.
 4. **Collect.** Release hardware queue capacity on completion. Store the
-   result before waking the waiter. A future registers its waker and rechecks
-   the result so an early completion cannot be missed. Keep the buffer and
-   result until collected or abandoned, then release the operation budget.
+   result before waking the waiter. A future checks readiness and registers
+   its waker under the same lock so an early completion cannot be missed.
+   Keep the buffer and result until collected or abandoned, then release
+   the operation budget.
 
 ## Cancellation and shutdown
 

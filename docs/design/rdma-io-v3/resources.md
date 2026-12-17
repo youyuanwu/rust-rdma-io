@@ -29,6 +29,19 @@ another's wakers. Wake eligible waiters when capacity returns. Cancellation
 removes the waiter; if it was already selected, notify another eligible
 waiter so capacity cannot sit idle.
 
+**Completed tickets are not temporary hardware saturation.** If completed,
+uncollected tickets account for the entire operation budget in one direction,
+both paths report `Error::UncollectedResults` and return the input. Wake
+existing waiters to recheck this condition. The caller must collect or drop
+a completed ticket before retrying; waiting for another CQE cannot help.
+
+The [registry](../../../rdma-io/src/v3/registry.rs) checks both budgets and
+installs a route or registers a `futures` one-shot waiter under the same
+per-direction lock. A notification reserves nothing. Immediate admission
+returns `Error::WouldBlock` on lock contention or temporary saturation.
+Stopping admission wakes all waiters in that direction without discarding
+outstanding work.
+
 Unlike a staged io_uring submission, a posted RDMA request cannot be made
 to free queue space by flushing submissions. The driver reaps completions.
 Do not spin, retry provider errors as `Full` or introduce an overflow queue.
@@ -45,6 +58,11 @@ Do not spin, retry provider errors as `Full` or introduce an overflow queue.
 
 For example, an uncollected READ result still holds a buffer and counts
 against the operation budget, but no longer occupies a hardware READ slot.
+An accepted ticket holds a weak reference to its table and its full `wr_id`.
+Collecting or dropping it releases a retained result, or marks an active
+request detached so its operation budget is released at completion. Reusing
+the route cannot charge the old ticket to the new generation.
+
 Keep send and receive budgets separate, including operation cells, so
 pre-posted receives cannot exhaust send capacity. Reserve each QP's share
 of a shared CQ at QP creation. A transport separately budgets peer credits, remote space
