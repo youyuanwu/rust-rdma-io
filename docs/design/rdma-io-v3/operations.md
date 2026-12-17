@@ -1,0 +1,139 @@
+# Operation API and lifecycle
+
+[v3 overview](README.md) | [Registered buffers](registered-buffers.md)
+
+## Public contract
+
+Operations take `&self`, so callers can keep multiple futures in flight on
+one QP. `B` is an owned registered buffer, lease or bounded view, not an
+arbitrary borrowed slice.
+
+**Decision: Option A, [Compio-style buffer results](https://docs.rs/compio-buf/latest/compio_buf/struct.BufResult.html).**
+A buffer-taking operation resolves to `(Result<T>, B)`, including on a
+confirmed posting failure or a failed work completion. There is no outer
+driver error or optional buffer. If DMA may continue after a fault, the
+operation can remain pending indefinitely. [QP closure](execution.md#connection-termination)
+and [driver supervision](execution.md#driver-supervision) report termination
+independently and let the application stop waiting.
+
+| Operation | Awaited output | Meaning of success |
+|---|---|---|
+| `qp.send(buf)` | `(Result<()>, B)` | The local send completed. |
+| `qp.recv_into(buf)` | `(Result<RecvEvent>, B)` | A message arrived or a remote write consumed the posted receive. |
+| `qp.recv()` | `Result<ReceivedBuf>` | Take the next message from the provided receive pool. |
+| `qp.read(buf, remote, offset)` | `(Result<()>, B)` | The local view contains the requested remote bytes. |
+| `qp.write(buf, remote, offset)` | `(Result<()>, B)` | The local write completed, not necessarily peer application consumption. |
+| `qp.send_with_imm(buf, imm)` | `(Result<()>, B)` | SEND with a 32-bit immediate, including a control-only send. |
+| `qp.write_with_imm(buf, remote, offset, imm)` | `(Result<()>, B)` | WRITE with a remote receive notification, including zero-byte padding. |
+| `qp.bind_mw(region, range, access)` (provisional) | `Result<BoundWindow>` | A Type-2 window now grants the requested access to the range. |
+
+The immediate-data operations allow an empty payload without a dummy
+registration. Both consume a peer receive WR; plain RDMA WRITE does not.
+Distinguish events by successful completion opcode and flags, not by
+length or a nonzero immediate:
+
+```rust
+enum RecvEvent {
+    Message { len: usize, imm: Option<u32> }, // SEND or SEND_WITH_IMM
+    RemoteWrite { len: usize, imm: u32 },     // RDMA_WRITE_WITH_IMM
+}
+```
+
+Only `Message` describes bytes in the returned receive buffer. `RemoteWrite`
+reports the transfer into a separately exposed region. A zero immediate is
+valid. The core passes through the raw 32-bit immediate value. Its encoding
+and meaning, including [ring padding](transport-migration.md#wire-contract),
+belong to the protocol.
+
+For one-sided operations the local view determines the transfer length.
+The remote descriptor identifies a region; the peer must keep that region
+valid for the agreed access period. Local buffer ownership does not manage
+the peer's registration. See [remote memory ownership](open-questions.md#remote-memory-ownership)
+for the lifetime requirements on local exports.
+
+## Typed submission
+
+Borrow the typed key idea from [Compio's driver](https://docs.rs/compio-driver/latest/compio_driver/).
+Each operation owns its inputs and defines its output through a sealed
+`Operation` trait. Only the library can construct the underlying work
+requests and interpret their completions. The caller never supplies a raw
+`wr_id`. Both APIs use the same admission rules. The caller posts directly
+via `ibv_post_send` or `ibv_post_recv`, not through a driver submission queue:
+
+| Entry point | When does it post? | What does the caller get? |
+|---|---|---|
+| `qp.submit(op).await` or `qp.read(...).await` | When polled and capacity is available | The operation's typed output, including any buffer |
+| `qp.try_submit(op)` | Before returning success; never waits | A `Submitted<Op>` future, or the unposted operation with `Full` or a specific error |
+
+`Submitted<Op>` gives one caller the right to collect a result. It can be ready
+on its first poll. An immediate posting failure returns the operation without
+leaving a ticket or reservation behind. Never report `Full` for work that
+may already have reached the NIC.
+
+```rust
+// Post the token receive before connecting, then await it after setup.
+let pending = prepared_qp.try_submit(Recv::new(token_buf))?;
+let qp = prepared_qp.connect().await?;
+let (event, token_buf) = pending.await;
+```
+
+Creating futures or combining them with `join!` does not promise posting
+order. Use sequential successful submissions to establish post order on one
+queue. That is not a guarantee of peer consumption or ordering across QPs.
+Stronger [ordering guarantees](open-questions.md#ordering-and-progress) need
+separate assessment.
+
+## From submission to completion
+
+1. **Admit.** Validate the protection domain, access flags, lengths and
+   local/remote bounds. Check the [resource budgets](resources.md) before
+   posting. Wait for capacity or return `Full` according to the entry point.
+2. **Post.** Coordinate competing posters and close on each QP. Before
+   calling verbs, publish a bounded routing entry with a generation-tagged
+   `wr_id` and retain the [operation resources](operation-ownership.md).
+   A completion may race the posting call itself. Do not overwrite an early
+   result, recycle the entry or destroy the QP while posting is unresolved.
+   Signal every send-side WR initially. Roll back only confirmed unposted work.
+3. **Dispatch.** The [completion backend](completion-modes.md) delivers a
+   batch to the owning QP. Process every entry, matching direction and
+   `wr_id`. Check completion status before interpreting the payload or byte
+   count. Reject stale or unknown IDs as driver faults, never as completions
+   of a newer request.
+4. **Collect.** Release hardware queue capacity on completion. Store the
+   result before waking the waiter. A future registers its waker and rechecks
+   the result so an early completion cannot be missed. Keep the buffer and
+   result until collected or abandoned, then release the operation budget.
+
+## Cancellation and shutdown
+
+| When the future is dropped | What happens |
+|---|---|
+| Before posting | Release the buffer and any reservation; no WR was submitted. |
+| After posting | Detach the waiter. The driver retains the buffer and keeps draining completions. |
+| After completion | Reclaim the uncollected result and buffer. |
+
+To stop waiting without detaching, pass a mutable borrow of a pinned ticket
+to the runtime timeout. On expiry the caller can still await the same WR:
+
+```rust
+let mut pending = std::pin::pin!(qp.try_submit(Write::new(buf, remote, 0))?);
+match tokio::time::timeout(limit, pending.as_mut()).await {
+    Ok(output) => output,
+    Err(_) => pending.await, // Wait again; do not submit a second WRITE.
+}
+```
+
+A timeout does not undo a WRITE. A detached `recv_into` can still consume a
+message. By contrast, cancelling a pending `recv()` only removes a waiter
+from the [provided-buffer queue](registered-buffers.md); it does not discard
+a message or withdraw posted buffers.
+
+Graceful close stops new application sends and drains accepted sends before
+disconnecting. Keep receive and control progress active during this drain.
+On forced teardown, stop admission and reposting, wake blocked submitters
+and request QP error to flush pending work. Account for every accepted WR,
+including failed and flushed completions, before retiring its routing entry.
+Shared CQs must outlive all attached QPs. If a CQ fails, fail all affected
+operations, but do not return, recycle or free their buffers until hardware
+access has demonstrably stopped. See [shutdown and DMA reclamation](teardown.md)
+for the distinction between a flush request and a completed drain.

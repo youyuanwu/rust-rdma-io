@@ -1,0 +1,168 @@
+# rdma-io v3: completion-based async operations
+
+**Status: proposed.** Build `rdma_io::v3` under `rdma-io/src/v3/`.
+The Rust examples in these documents illustrate the proposed
+API, not functionality available today.
+
+## Library boundary
+
+**`rdma_io::v3` is a general-purpose async RDMA library.** Applications can
+use it directly or through a transport library built on its public API.
+The first three protocols exercise the API; they do not define its limits.
+
+```text
+Application using a transport          Application using RDMA directly
+             |                                        |
+Transport library (Send/Recv, credit ring, read ring)  |
+             |                                        |
+             +----------- public v3 API --------------+
+                                 |
+                 RDMA driver, buffers and verbs
+```
+
+The core manages connections, registered memory, operation submission and
+completion. The transport library owns framing, wire formats, peer flow
+control and protocol progress. It gets no private access to the driver or
+hardware queues. If a protocol needs a missing primitive, express it as a
+general RDMA operation and test it independently of that protocol.
+
+## Using the core directly
+
+**Multithreaded, direct submission.** Application tasks can share a queue
+pair (QP) across threads. The submitting task posts directly to the QP.
+`submit` waits asynchronously for capacity; `try_submit` returns the
+unposted operation immediately if capacity is unavailable. Choosing fd or
+busy-poll changes how the driver discovers completions, not how tasks submit.
+
+**The application supplies the runtime and explicitly spawns one progress
+task per driver.** `build()` returns an application handle and a driver.
+It starts no tasks or threads. The driver must run independently of the
+operation futures so it can reclaim buffers even after a caller cancels.
+
+```rust
+let (handle, driver) = RdmaDriver::builder()
+    .reactor(TokioReactor)
+    .completion_mode(CompletionMode::Fd)
+    .build(ctx)?;
+let mut progress = tokio::spawn(driver.run());
+let grace = std::time::Duration::from_secs(5);
+
+let work = async {
+    let qp = handle.connect(addr).await?;
+    // Two concurrent reads into separate 4 KiB registered buffers.
+    let reads = async {
+        tokio::join!(
+            qp.read(a, remote, 0),
+            qp.read(b, remote, 4096),
+        )
+    };
+    let ((first, a), (second, b)) = tokio::select! {
+        result = reads => result,
+        reason = qp.closed() => return Err(reason.into()),
+    };
+    first?;
+    second?;
+
+    // Close before dropping the last application QP handle.
+    match tokio::time::timeout(grace, qp.close()).await {
+        Ok(closed) => closed?,
+        Err(elapsed) => {
+            qp.abort();
+            return Err(elapsed.into());
+        }
+    }
+    Ok((a, b))
+};
+
+let result = tokio::select! {
+    result = work => result,
+    exit = &mut progress => {
+        exit??; // Propagate a task or driver failure.
+        return Err("RDMA driver exited before shutdown".into());
+    }
+};
+
+// Drain and join even when connection setup or an operation failed.
+handle.shutdown();
+match tokio::time::timeout(grace, &mut progress).await {
+    Ok(exit) => exit??,
+    Err(_) => {
+        handle.abort();
+        progress.await??;
+    }
+}
+result
+```
+
+Buffer operations return `(Result<T>, B)`. If the driver cannot safely
+return `B`, the operation may stay pending. The inner `select!` observes
+[QP closure](execution.md#connection-termination) even if other QPs keep
+running. The outer one [supervises the driver](execution.md#driver-supervision).
+The application chooses the [graceful shutdown deadline](teardown.md#shutdown-api).
+It bounds the graceful wait, not the time required for safe reclamation.
+For busy-poll, the driver can run on a dedicated core.
+
+Today, [`AsyncQp`](../../../rdma-io/src/async_qp.rs) exposes individual verbs,
+but its [`poll_wr_id`](../../../rdma-io/src/async_cq.rs) helper discards
+non-matching completions. In v3, only the driver drains completion queues
+(CQs). Each future waits for its own result, not for the next CQ entry.
+
+```text
+Application          QP futures + registered buffer leases
+                                   |
+Operation engine     admission, WR IDs, buffers, results, wakers
+                       |                         ^
+                       v                         |
+Verbs                post work           dispatch completions
+                       |                         ^
+                       v                         |
+                      NIC --> CQ --> fd or busy-poll backend
+```
+
+## Design guide
+
+| Document | Design question |
+|---|---|
+| [Operations](operations.md) | How do concurrent requests complete, fail or outlive their futures? |
+| [Typed submission](operations.md#typed-submission) | How can a caller post now and await the result later? |
+| [Operation ownership](operation-ownership.md) | How do the ticket and driver share an `Arc`-backed operation cell? |
+| [Shutdown and DMA reclamation](teardown.md#shutdown-api) | How do close, abort and last-handle drop affect in-flight work? |
+| [Protocol rewrites](transport-migration.md) | Which wire formats must the three protocols preserve? |
+| [Registered buffers](registered-buffers.md) | How can applications encode, receive and forward data without staging copies? |
+| [Resource limits and failures](resources.md) | Which limits apply, when is capacity returned, and who sees an error? |
+| [Completion modes](completion-modes.md) | What changes between fd, busy-poll and a future hybrid mode? |
+| [Execution](execution.md) | How does the application spawn, supervise and shut down the driver? |
+| [Connection termination](execution.md#connection-termination) | How can callers observe a QP failure while the driver keeps running? |
+| [FD readiness](execution.md#fd-readiness-and-runtime-adapters) | Which descriptors need a reactor, and what is runtime-specific? |
+| [Correctness review](open-questions.md#correctness-review) | Which failure cases need design changes or validation before release? |
+
+## Incremental scope
+
+1. **Standalone RDMA library.** Start with reliable-connected (RC) QPs,
+   registered pools, SEND/RECV and RDMA READ/WRITE in both completion modes.
+   A direct caller must be able to connect, exchange data and shut down
+   without constructing a transport. Resolve safety and progress for each
+   operation before exposing it, not every [open question](open-questions.md)
+   before starting the core.
+2. **Transport library.** Build Send/Recv on the public core, then add the
+   primitives needed for the rings: immediate data, typed receive events,
+   staged setup and scoped remote access. Rewrite both rings subject to the
+   [wire contract](transport-migration.md#wire-contract), not v1 API compatibility.
+3. **Further RDMA capabilities.** Evaluate atomics, explicit invalidation,
+   other QP types and performance extensions on their own merits. They need
+   not be used by a transport to belong in the core.
+
+## Validation
+
+Run the same direct operation and buffer tests in both modes: concurrent requests
+on one QP, mixed completion batches, queue and pool exhaustion, posting and
+completion errors, dropped futures, echo without early reposting, and shutdown
+with pending receives. Verify that shutdown wakes an idle driver and that
+detached operations drain with no active waiters. Separately test the fd
+arm/park race, queued CM events in both modes, and busy-poll routing,
+fairness and teardown across QPs sharing a CQ. Validate the transport library
+separately against its [protocol acceptance criteria](transport-migration.md#acceptance-criteria).
+
+In both modes, inject [fatal device events](execution.md#device-event-handling)
+without a CQ or CM wakeup. Verify that only affected waiters are notified
+and each event is acknowledged exactly once before teardown.

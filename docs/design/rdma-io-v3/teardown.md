@@ -1,0 +1,177 @@
+# Shutdown and DMA reclamation
+
+[v3 overview](README.md) | [Operation ownership](operation-ownership.md) | [Execution](execution.md)
+
+**Research scope:** local RC work requests (WRs), signaled sends, ordinary
+receive queues and separately exported memory. Evidence below is from the
+Linux verbs manuals, rdma-core and Linux v6.18 source, not hardware tests.
+
+**Decision: follow [Compio's io_uring teardown order](https://docs.rs/compio-driver/0.12.5/src/compio_driver/sys/driver/iour/mod.rs.html#492-522)**
+in both fd and busy-poll modes:
+collect known completions, stop backend access, then release outstanding
+references. If access cannot be ruled out, report failure and retain the
+affected resources. Neither closing a notification fd nor destroying a QP
+is a portable substitute for closing Compio's ring.
+
+## Shutdown API
+
+**Decision: asynchronous graceful close, synchronous abort requests.**
+All requests use shared references so any application handle can initiate
+shutdown. Only the driver reclaims resources.
+
+| API | Contract |
+|---|---|
+| `QueuePair::close(&self) -> impl Future<Output = Result<()>>` | On first poll, stop new application sends. Await the drain of accepted sends and disconnect. |
+| `QueuePair::abort(&self)` | Request forced teardown of this QP and return without waiting for reclamation. |
+| `DriverHandle::shutdown(&self)` | Stop new connections and request graceful close of all managed QPs, even if handles remain. |
+| `DriverHandle::abort(&self)` | Request forced teardown of all managed QPs. Keep the progress task running. |
+| `RdmaDriver::run(self) -> impl Future<Output = Result<()>>` | Drive progress through resource retirement. Report failure if safe reclamation cannot be established. |
+
+Requests are idempotent. Concurrent `close()` callers share the same
+result. Dropping a close future after shutdown starts cancels only that
+waiter. An abort overrides a pending graceful close and wakes close callers
+with an error. Later requests cannot reopen a QP or replace a stored
+terminal outcome. [`closed()` and `close_reason()`](execution.md#connection-termination)
+observe termination without requesting it or waiting for DMA reclamation.
+
+### Last handle dropped
+
+- **QP:** dropping the last application-owned QP handle requests forced
+  teardown unless already terminal. Call `close().await` first when graceful
+  delivery matters. `Drop` does not wait for the hardware.
+- **Driver:** dropping the last driver handle alone does not invalidate
+  live QPs or listeners. Once no application handles need progress, the
+  driver finishes pending cleanup and exits. Internal registry references,
+  operation tickets and teardown guards retain resources for safety but do
+  not keep a connection open.
+
+## What proves local completion?
+
+| Observation | What v3 can conclude |
+|---|---|
+| `ibv_modify_qp(..., IBV_QPS_ERR)` succeeds | The QP entered error. Continue reaping; the call is not a completion. |
+| Matching success, error or `IBV_WC_WR_FLUSH_ERR` completion | That WR is terminal. Release its local DMA hold once the posting call has resolved. A flush is not successful delivery or proof of no peer-side effects. |
+| Empty poll, disconnect event, elapsed timeout or exhausted poll budget | None proves a pending WR finished. |
+| CQ overrun (`IBV_EVENT_CQ_ERR`) | The CQ is unusable. Do not wait for a complete set of flush entries from it. |
+| QP destruction returns | Do not invent completions for missing WRs or infer that other users of a registration have stopped. |
+
+The [SEND](https://man7.org/linux/man-pages/man3/ibv_post_send.3.html)
+and [RECV](https://man7.org/linux/man-pages/man3/ibv_post_recv.3.html)
+contracts tie buffer reuse to completion retrieval. Inline SEND/WRITE
+sources are an exception after posting returns, not an exception to WR
+accounting. For a [failed completion](https://man7.org/linux/man-pages/man3/ibv_poll_cq.3.html),
+only `wr_id`, `qp_num`, `status` and `vendor_err` are valid. Recover the
+operation kind from the registry, not `wc.opcode`. A failed READ or RECV
+does not establish valid payload bytes.
+
+## Controlled shutdown
+
+1. **Graceful phase.** Stop new application sends, keep receive and control
+   progress running, and drain accepted sends. Allow the external runtime
+   to impose a deadline: an RC peer can remain connected without posting
+   receives. On expiry, call `qp.abort()` or `handle.abort()` to skip the
+   remaining graceful wait. Never substitute cancellation of the driver task.
+2. **Stop posting.** Close the admission gate for all WRs, including
+   reposts. Wake blocked submitters and resolve racing verbs calls. Count
+   only accepted WRs, including detached ones. Never hold a lock needed
+   by the reaper while waiting for progress.
+3. **Flush and drain.** Disconnect or explicitly request QP error as
+   appropriate. Check return values. Keep the route and both CQs alive
+   until every accepted WR has a matching terminal completion. Continue
+   serving other QPs on shared CQs. A failed transition, lost completion
+   path or stalled drain needs the failure path below, not a forced free.
+4. **Release dependencies.** Account for [exports](#remote-access) separately.
+   Acknowledge retrieved [device events](https://man7.org/linux/man-pages/man3/ibv_get_async_event.3.html)
+   and [CQ events](https://man7.org/linux/man-pages/man3/ibv_get_cq_event.3.html)
+   before destroying their objects; destruction can wait for these acks.
+   Destroy the QP before its [CQ](https://man7.org/linux/man-pages/man3/ibv_create_cq.3.html)
+   or [CM ID](https://man7.org/linux/man-pages/man3/rdma_destroy_id.3.html).
+   Acknowledge CM events and release [ID-associated registrations](https://man7.org/linux/man-pages/man3/rdma_dereg_mr.3.html)
+   before destroying the ID. Do not destroy shared resources still in use.
+
+[Linux's kernel drain helper](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/core/verbs.c#L3026-L3049)
+also requires excluding concurrent posters. Its marker WRs and kernel CQ
+requirements are not a userspace API. v3 can track its signaled WRs directly.
+The [disconnect manual](https://man7.org/linux/man-pages/man3/rdma_disconnect.3.html)
+describes a flush, but [rdma-core's shutdown path](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/librdmacm/cma.c#L2026-L2059)
+requests `ERR` for IB transport and `SQD` (send queue drain) for iWARP.
+Do not treat CM disconnect as a synchronous drain on either.
+
+## Why destruction alone is insufficient evidence
+
+[`ibv_destroy_qp`](https://man7.org/linux/man-pages/man3/ibv_create_qp.3.html)
+returns a status, but the manual does not specify a recovery barrier for
+missing completions. The [CM wrapper](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/librdmacm/cma.c#L1712-L1717)
+returns `void`, discards that status and clears the QP pointer.
+
+| Provider | Observed implementation, not a portable guarantee |
+|---|---|
+| SIW | [RTS to error](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/sw/siw/siw_qp.c#L709-L727) flushes both queues. [Destroy](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/sw/siw/siw_verbs.c#L601-L640) waits for `qp_free`. |
+| RXE | [Error schedules drain work](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/sw/rxe/rxe_qp.c#L553-L564). [Cleanup can time out](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/sw/rxe/rxe_pool.c#L199-L214); [QP destroy](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/sw/rxe/rxe_verbs.c#L661-L681) logs that error but returns zero. |
+| MANA | [Userspace CQ polling](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/providers/mana/cq.c#L715-L760) can generate [software flush completions](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/providers/mana/cq.c#L502-L545). [Kernel RC destroy](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/hw/mana/qp.c#L859-L875) ignores the device destroy command's return code. |
+
+Do not carry forward the assumption in [`CmQueuePair`](../../../rdma-io/src/cm.rs#L569)
+that returning from CM destruction alone is sufficient, or the
+[busy driver's poll-budget fallback](../../../rdma-io/src/core_driver.rs#L301).
+Quarantining a QP number protects completion routing, not buffer memory.
+
+## Remote access
+
+Draining local WRs says nothing about inbound one-sided access through an
+exported key. Keep the export and backing storage alive independently of
+the bind ticket. Restrict the initial design to dedicated, connection-scoped
+exports; never expose unrelated pool slots.
+
+- A [Type-2 memory window](https://man7.org/linux/man-pages/man3/ibv_alloc_mw.3.html)
+  can be invalidated or deallocated. If using a local invalidate WR, post
+  and complete it while the QP is usable, not after forcing error.
+- A direct MR key has no separate window to invalidate. Account for every
+  access path and establish peer quiescence before reuse. A cooperative
+  protocol can stop new accesses and drain peer work, but a disconnected
+  peer cannot be assumed to have completed that handshake.
+- [Deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html)
+  fails with a bound window. Check window and MR release results; on failure
+  keep the registration and allocation together. Logging an error and then
+  freeing the allocation as in [the current owned MR destructor](../../../rdma-io/src/mr.rs#L91)
+  is not a v3 recovery strategy. Do not use deregistration as cancellation.
+
+Revoking future access and proving earlier accesses finished are different
+obligations. Until both are established, do not provide safe local borrows
+of peer-writable bytes or return the region to a pool.
+
+## Driver loss or unusable CQ
+
+**Decision: quarantine unresolved resources.** Keep a teardown guard independent of application
+tickets. On driver drop, close admission, mark the affected state failed
+and wake waiters without assuming another task will run. Synchronize with
+active posters. Preserve unresolved cells, registrations and their required
+resource owners even after the last public handle drops. If no verified
+barrier exists, report the fault and quarantine those resources, potentially
+until process exit. Do not report a successful shutdown or wait forever in
+`Drop`. A deadline bounds waiting, not DMA.
+
+For [device removal](https://man7.org/linux/man-pages/man3/rdma_get_cm_event.3.html),
+acknowledge the CM event and perform the required ID teardown. Do not wait
+for a dead CQ or skip required device cleanup because buffers are retained.
+[`ibv_close_device`](https://man7.org/linux/man-pages/man3/ibv_open_device.3.html)
+does not release all resources. The optional `RDMAV_ALLOW_DISASSOC_DESTROY`
+mode can translate destroy `EIO` to success and forbids concurrent event
+retrieval and destruction; do not assume it is enabled.
+
+Keep `(Result<T>, B)` as the operation output. Follow Compio's distinction
+between [waiting for completion](https://docs.rs/compio-runtime/0.12.6/compio_runtime/struct.WithCancel.html)
+and [failing fast](https://docs.rs/compio-runtime/0.12.6/compio_runtime/struct.WithCancelFailFast.html):
+the operation cannot resolve until `B` is safe to return, but the
+[supervisor](execution.md#driver-supervision) can report failure and stop
+waiting immediately. Dropping the waiter does not release quarantined memory.
+Provider-specific recovery still requires evidence that DMA stopped.
+
+## Verification before enabling safe reclamation
+
+Test both completion modes. Race close with direct posting and ticket drop;
+exercise a peer with no receives, pending RECV, failed bind and driver abort.
+Inject CQ failure, device removal and failed deregistration in a test backend.
+Check that every accepted WR is matched once or explicitly quarantined, that
+unaffected QPs progress, and that no failed path returns a live DMA buffer.
+Run the supported cases on SIW, RXE and MANA; record provider versions.
+Passing timing tests alone cannot establish an undocumented DMA barrier.

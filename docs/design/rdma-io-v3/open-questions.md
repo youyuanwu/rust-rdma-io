@@ -1,0 +1,152 @@
+# Open design questions
+
+[v3 overview](README.md) | [Resource limits](resources.md)
+
+These are proposals, not a checklist to finish before implementation.
+Decide each question when its first dependent feature needs it.
+
+| When | Minimum decision | Can wait |
+|---|---|---|
+| First core operations | Synchronization of posting, completion and close | Group cancellation, dynamic capacity sharing and alternative executors |
+| First remote export | Define who can access the exported range, how long it stays registered and how access ends safely | General-purpose revocation and re-export while connected |
+| Ring protocols | Preserve wire ordering and make progress when application reads or writes stall | Optimizing the number of protocol tasks |
+| After measurements | Identify the bottleneck in a concrete workload | Speculative buffer, scheduling and hardware optimizations |
+
+## Correctness review
+
+The review found no mismatch between the documented [wire formats](transport-migration.md#wire-contract)
+and the existing encoders. Checkboxes track design decisions, not
+implementation or hardware test results. Each blocker applies to the layer named.
+
+### RDMA core
+
+- [x] **Blocking: graceful shutdown can hang.** With the current
+  [infinite receiver-not-ready retry setting](../../../rdma-io/src/cm.rs#L105),
+  an accepted SEND may never complete if the peer stops posting receives.
+  The application sets a graceful deadline and requests [forced teardown](teardown.md#controlled-shutdown)
+  from the running driver on expiry. The deadline bounds graceful waiting,
+  not the lifetime of DMA buffers.
+- [x] **High: device faults may not wake the driver.** Chose
+  [Option B: integrate device events into the existing driver](execution.md#device-event-handling)
+  in both completion modes, with one consumer per device context.
+- [x] **Driver failure can go unnoticed.** The [startup example](README.md#using-the-core-directly)
+  now [supervises the driver](execution.md#driver-supervision) alongside
+  application work. The driver can report failure without waiting for an
+  operation to return a buffer that may still be in use.
+
+### Transport library
+
+- [ ] **Blocking: concurrent ring writers can release unread bytes.**
+  [Disjoint reservations](transport-migration.md#build-directly-on-v3) do not
+  guarantee posting order. If the second reservation arrives first, advancing
+  the head by arrival order can free the first range prematurely. Serialize
+  data and padding posts in reservation order on one QP. Test by pausing the
+  first writer and attempting to overtake it, including across wraparound.
+- [ ] **Medium: zero-copy forwarding can exhaust both receive pools.** If
+  both peers hold every [receive lease](registered-buffers.md#provided-receive-buffers)
+  in pending sends, neither can repost a receive. Separate send capacity
+  alone cannot break the cycle. Assess a forwarding limit with spare receive
+  capacity or a copy fallback. Test simultaneous forwarding with pool depths
+  of one and two.
+
+## Remote memory ownership
+
+**Proposal:** distinguish a local `RegisteredBuf`, an `ExportedRegion`
+retaining its registration, a scoped `BoundWindow` and a peer's `RemoteRegion`
+descriptor. A descriptor is not proof that the peer still grants access.
+
+- [ ] Define which local borrows, if any, are safe while a peer can read or
+  write. In particular, determine what prevents a peer from overwriting a
+  borrowed ring slice. Do not assume an arrival notification excludes future
+  writes. Identify where copying or an explicit unsafe contract is necessary.
+- [ ] Establish when [remote access](teardown.md#remote-access) has ended
+  for each supported export path. Prove both key revocation and completion
+  of earlier peer accesses, including cancelled binds and disconnect.
+  Test stale descriptors before allowing reuse.
+
+## Ordering and progress
+
+- [ ] Document the RC guarantees needed for WRITE followed by notification
+  and READ followed by dependent work. Identify
+  where to await completion or use fencing. Test concurrent submitters rather
+  than inferring order from future creation.
+- [ ] Start with fixed per-QP CQ reservations. Size operation slots and
+  inboxes for worst-case flushes. With tiny queues, a stalled collector and
+  a saturated QP, demonstrate that unrelated QPs still progress. Revisit
+  dynamic sharing only if fixed reservations limit real workloads.
+- [ ] Test [backpressure](resources.md#backpressure) with multiple waiters
+  and one free slot. Cancel the selected waiter and verify another progresses.
+  Check that uncollected results cannot silently stall a caller that needs
+  to collect its own tickets before more work can be admitted. Assess whether
+  to report this limit separately from temporary hardware saturation.
+
+## Transport progress
+
+- [ ] Decide how the transport drives credits, doorbell reposts and head
+  reads while application I/O is blocked. Compare an explicitly spawned
+  protocol task with cooperative progress from the transport's own futures.
+  Test simultaneous bidirectional writes and wrap padding followed by data.
+  Neither approach should require the core to interpret protocol messages.
+- [ ] Define how peers choose compatible receive budgets without adding
+  fields to the [wire format](transport-migration.md#wire-contract). Test
+  asymmetric queue depths and message sizes on SIW, RXE and MANA where supported.
+
+## Terminal failure and cancellation
+
+- [x] Follow [Compio's ownership and teardown order](teardown.md). Retain
+  in-flight references until backend access stops. Report terminal failure
+  and quarantine unresolved resources if DMA safety cannot be established.
+- [x] Keep [Compio-style buffer results](operations.md#public-contract).
+  Report terminal failure separately rather than changing every operation's
+  return type.
+- [x] Use [Quinn-style connection termination](execution.md#connection-termination):
+  `qp.closed().await` and `qp.close_reason()` report scoped failure even
+  when the driver continues serving other QPs.
+- [x] Adopt the [shutdown API](teardown.md#shutdown-api): shared, idempotent
+  requests, application-controlled deadlines and forced escalation. Last
+  QP handle drop requests abort; last driver handle drop preserves live QPs
+  and listeners.
+- [ ] Validate [driver loss](teardown.md#driver-loss-or-unusable-cq) and
+  shutdown with a connected peer that posts no receives. Require provider
+  evidence before replacing quarantine with reclamation.
+- [ ] Decide whether group cancellation tokens add value beyond borrowed
+  timeouts and detached tickets. Race cancellation against admission,
+  completion and shutdown; check for exactly one buffer return and no replay.
+
+## Multithreaded validation
+
+The [shared execution model](execution.md#multithreaded-execution), direct
+posting and both backpressure APIs are decided. Verify them in both modes:
+
+- [ ] Compile-check handle, driver, ticket and lease bounds. Submit on one
+  thread, complete on another and drop or collect the ticket on a third.
+- [ ] Race closure with waiter registration and cancellation. Check that
+  concurrent and late observers see the same reason, including when DMA
+  prevents buffer return. Fail one shared CQ and verify independent QPs
+  still progress. Test driver exit separately.
+- [ ] Race `try_submit` and waiting submitters with early completion and
+  shutdown. Check that `Full` returns an untouched operation, admission
+  wakes on capacity release and each accepted WR is accounted for exactly once.
+- [ ] Race concurrent close callers with cancellation and abort. Verify that
+  abort wins while closing, dropping one clone does not affect the others,
+  and the driver exits after the last dependent handle drops and cleanup finishes.
+
+## Buffer extensions
+
+- [ ] Assess `split_at` for independent, disjoint leases. Define when the
+  parent can be recovered and test completion, cancellation and drop of the
+  two halves in opposite orders.
+- [ ] Compare native scatter/gather with encoding into one lease. Specify
+  ownership of every segment on error and behavior above the QP's SGE limit.
+  Consider a custom allocator only if registration cost or locality warrants it.
+
+## Performance experiments
+
+- [ ] Establish fd and busy-poll baselines for throughput, tail latency,
+  idle CPU and allocations per operation. Measure the cost of counters too.
+- [ ] Evaluate batching, inline operations and selective signaling separately.
+  For batching, account for a partially posted prefix. For unsignaled work,
+  prove buffer reclamation on both success and flush before enabling it.
+- [ ] Use the baseline to prioritize hybrid polling, CQ moderation, shared
+  receive queues and NUMA or huge-page pools. None is required for the
+  initial protocol rewrites.
