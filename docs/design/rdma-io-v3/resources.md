@@ -4,8 +4,12 @@
 
 ## Capabilities and admission
 
-Distinguish device capabilities from what a particular QP can use.
-`qp.capabilities()` reports effective send/receive queue depths, scatter/gather
+After CM establishment, v3 queries `max_rd_atomic` and caps outbound READs
+at the requested initiator depth (currently one). Zero depth or a failed
+query disables READ without disabling SEND, RECV or WRITE. A failed query
+also logs a warning. No device query runs on the submission path.
+
+A future `qp.capabilities()` should report effective send/receive queue depths, scatter/gather
 limits, inline capacity, outstanding READ limits and optional features such
 as Type-2 windows and atomics. Use actual QP limits and negotiated connection
 parameters, not just device maxima. Reject unsupported requirements during
@@ -35,9 +39,11 @@ both paths report `Error::UncollectedResults` and return the input. Wake
 existing waiters to recheck this condition. The caller must collect or drop
 a completed ticket before retrying; waiting for another CQE cannot help.
 
-The [registry](../../../rdma-io/src/v3/registry.rs) checks both budgets and
+The [registry](../../../rdma-io/src/v3/registry.rs) checks all budgets and
 installs a route or registers a `futures` one-shot waiter under the same
-per-direction lock. A notification reserves nothing. Immediate admission
+per-direction lock. READ takes a credit along with its send slot. A waiter
+blocked on that credit does not prevent a SEND or WRITE from using a free
+slot. A notification reserves nothing. Immediate admission
 returns `Error::WouldBlock` on lock contention or temporary saturation.
 Stopping admission wakes all waiters in that direction without discarding
 outstanding work.

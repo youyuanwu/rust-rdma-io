@@ -12,7 +12,8 @@ use super::op::private::{Direction, Terminal};
 use super::post::Submitter;
 use super::receive::Managed;
 use super::{
-    Operation, PoolConfig, PostError, RdmaBuf, RdmaBufMut, ReceivedBuf, RecvEvent, Submitted, op,
+    ExportedRegion, Operation, PoolConfig, PostError, RdmaBuf, RdmaBufMut, ReceivedBuf, RecvEvent,
+    RemoteAccess, RemoteRegion, Submitted, op,
 };
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -136,6 +137,23 @@ impl QueuePair {
         &self.0.pd
     }
 
+    /// Register the initialized bytes of a dedicated allocation for peer access.
+    ///
+    /// The key grants access through this connection's **PD**, not just this QP.
+    /// Do not share the PD with unrelated QPs. Closing the connection does not
+    /// reclaim the export. See [`ExportedRegion::reclaim_after_quiescence`].
+    pub fn export(&self, bytes: Vec<u8>, access: RemoteAccess) -> Result<ExportedRegion> {
+        let qp = self
+            .0
+            .submitter
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired"))?;
+        if qp.registry.send_closed() {
+            return Err(Error::ConnectionFault("queue admission closed"));
+        }
+        ExportedRegion::register(self.pd(), bytes, access)
+    }
+
     /// Post immediately, returning the input on a confirmed rejection.
     pub fn try_submit<Op: Operation>(
         &self,
@@ -164,6 +182,28 @@ impl QueuePair {
     /// Send the readable payload, returning the original buffer.
     pub async fn send<B: RdmaBuf + 'static>(&self, buf: B) -> (Result<()>, B) {
         self.submit(op::Send::new(buf)).await
+    }
+
+    /// Read `buf.capacity()` bytes at a byte offset within the remote region.
+    /// Success sets the payload length to capacity. Empty destinations are rejected.
+    pub async fn read<B: RdmaBufMut + 'static>(
+        &self,
+        buf: B,
+        remote: RemoteRegion,
+        offset: usize,
+    ) -> (Result<()>, B) {
+        self.submit(op::Read::new(buf, remote, offset)).await
+    }
+
+    /// Write `buf.len()` bytes at a byte offset within the remote region.
+    /// Local completion does not imply that the peer application consumed the data.
+    pub async fn write<B: RdmaBuf + 'static>(
+        &self,
+        buf: B,
+        remote: RemoteRegion,
+        offset: usize,
+    ) -> (Result<()>, B) {
+        self.submit(op::Write::new(buf, remote, offset)).await
     }
 
     /// Receive into the full writable capacity of the supplied buffer.

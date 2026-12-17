@@ -12,7 +12,7 @@ use super::registry::{Limits, Posting, Registry};
 use super::{Operation, Submitted};
 use crate::pd::ProtectionDomain;
 use crate::wc::WorkCompletion;
-use crate::wr::{RecvWr, SendFlags, SendWr, WrOpcode};
+use crate::wr::{RecvWr, SendFlags, SendWr};
 use crate::{Error, Result};
 
 /// Immediate submission failure. Only `Rejected` is safe to retry.
@@ -43,7 +43,7 @@ pub(super) trait Target: Send + Sync {
 
     /// # Safety
     /// The WR and its SGE must be valid for the call. The registry must
-    /// retain readable registered memory until the send is terminal.
+    /// retain registered memory until completion, exclusively writable for READ.
     unsafe fn post_send(&self, wr: &mut ibv_send_wr, bad: &mut *mut ibv_send_wr) -> i32;
 
     /// # Safety
@@ -141,15 +141,17 @@ impl<Q: Target> Submitter<Q> {
     ) -> PostResult<Op> {
         let id = posting.wr_id();
         let sg_list = prepared
-            .0
+            .sge
             .as_mut()
             .map_or(ptr::null_mut(), |sge| &mut sge.inner);
         let num_sge = i32::from(!sg_list.is_null());
-        let (ret, rejected) = match Op::DIRECTION {
-            Direction::Send => {
-                let mut wr = SendWr::new(id, WrOpcode::Send)
-                    .flags(SendFlags::SIGNALED)
-                    .build_raw();
+        let (ret, rejected) = match Op::SEND_OPCODE {
+            Some(opcode) => {
+                let mut request = SendWr::new(id, opcode).flags(SendFlags::SIGNALED);
+                if let Some((addr, rkey)) = prepared.remote {
+                    request = request.rdma(addr, rkey);
+                }
+                let mut wr = request.build_raw();
                 wr.sg_list = sg_list;
                 wr.num_sge = num_sge;
                 let mut bad = ptr::null_mut();
@@ -158,7 +160,7 @@ impl<Q: Target> Submitter<Q> {
                 let ret = unsafe { self.qp.post_send(&mut wr, &mut bad) };
                 (ret, ptr::eq(bad, &wr))
             }
-            Direction::Recv => {
+            None => {
                 let mut wr = RecvWr::new(id).build_raw();
                 wr.sg_list = sg_list;
                 wr.num_sge = num_sge;
@@ -345,6 +347,7 @@ mod tests {
     async fn fd_stale_id_does_not_abandon_other_completions() {
         use crate::qp::QpInitAttr;
         use crate::v3::{CloseReason, RdmaDriver, TokioReactor};
+        use crate::wr::WrOpcode;
 
         let ctx = require_rdma_device!(rxe);
         let pd = ctx.alloc_pd().unwrap();

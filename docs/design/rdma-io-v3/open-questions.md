@@ -51,18 +51,16 @@ implementation or hardware test results. Each blocker applies to the layer named
 
 ## Remote memory ownership
 
-**Proposal:** distinguish a local `RegisteredBuf`, an `ExportedRegion`
-retaining its registration, a scoped `BoundWindow` and a peer's `RemoteRegion`
-descriptor. A descriptor is not proof that the peer still grants access.
-
-- [ ] Define which local borrows, if any, are safe while a peer can read or
-  write. In particular, determine what prevents a peer from overwriting a
-  borrowed ring slice. Do not assume an arrival notification excludes future
-  writes. Identify where copying or an explicit unsafe contract is necessary.
-- [ ] Establish when [remote access](teardown.md#remote-access) has ended
-  for each supported export path. Prove both key revocation and completion
-  of earlier peer accesses, including cancelled binds and disconnect.
-  Test stale descriptors before allowing reuse.
+- [x] **Direct MR exports.** A dedicated `ExportedRegion` owns the allocation
+  and registration. No local borrows while exported. `RemoteRegion` describes
+  a range and permissions, not a live grant. Only an
+  [unsafe quiescence guarantee followed by successful deregistration](teardown.md#remote-access)
+  permits reclaiming the bytes.
+- [ ] Before enabling safe reuse, establish a verifiable peer drain and
+  revocation protocol. Test stale descriptors and interrupted handshakes.
+  A future `BoundWindow` must also account for cancelled binds and invalidations.
+- [ ] Define how a ring consumer can read a subrange without a concurrent
+  peer overwrite. An arrival notification alone cannot authorize a borrow.
 
 ## Ordering and progress
 

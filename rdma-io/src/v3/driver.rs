@@ -324,7 +324,16 @@ impl Endpoint {
                 reply,
             })
             .map_err(|_| EXITED)?;
-        rx.await.map_err(|_| EXITED)?
+        rx.await.map_err(|_| EXITED)??;
+        let qp = self
+            .submitter
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired during establishment"))?;
+        match qp.qp.read_limit() {
+            Ok(limit) => qp.registry.set_read_limit(limit),
+            Err(error) => tracing::warn!(%error, "cannot determine QP READ depth; disabling READ"),
+        }
+        Ok(())
     }
 
     fn request(&self, level: u8) {

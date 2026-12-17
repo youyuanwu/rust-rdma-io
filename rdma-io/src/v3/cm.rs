@@ -49,6 +49,26 @@ impl VerbsQp {
         }
     }
 
+    pub(super) fn read_limit(&self) -> Result<u8> {
+        use rdma_io_sys::{IBV_QP_MAX_QP_RD_ATOMIC, ibv_qp_attr, ibv_qp_init_attr, ibv_query_qp};
+
+        let mut attr = ibv_qp_attr::default();
+        let mut init = ibv_qp_init_attr::default();
+        // SAFETY: the established QP and both output structs live through the call.
+        let ret = unsafe {
+            ibv_query_qp(
+                self.as_raw(),
+                &mut attr,
+                IBV_QP_MAX_QP_RD_ATOMIC as i32,
+                &mut init,
+            )
+        };
+        if ret != 0 {
+            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
+        }
+        Ok(attr.max_rd_atomic.min(ConnParam::default().initiator_depth))
+    }
+
     pub(super) fn cqs(&self) -> (&Arc<CompletionQueue>, &Arc<CompletionQueue>) {
         match self {
             Self::Raw(qp) => (&qp._send_cq, &qp._recv_cq),

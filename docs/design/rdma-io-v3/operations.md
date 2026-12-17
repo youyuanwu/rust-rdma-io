@@ -45,17 +45,25 @@ valid. The core passes through the raw 32-bit immediate value. Its encoding
 and meaning, including [ring padding](transport-migration.md#wire-contract),
 belong to the protocol.
 
-For one-sided operations the local view determines the transfer length.
-The remote descriptor identifies a region; the peer must keep that region
-valid for the agreed access period. Local buffer ownership does not manage
-the peer's registration. See [remote memory ownership](open-questions.md#remote-memory-ownership)
-for the lifetime requirements on local exports.
+`read` and `write` take a `RemoteRegion` and a byte offset. READ fills
+the entire writable view and sets the payload length to capacity only on
+a matching successful completion with the requested byte count. Use a slice
+to request fewer bytes. Empty READ destinations are rejected: SIW uses the
+first destination SGE even when none was supplied. WRITE uses only the
+readable payload. Neither operation consumes a peer receive.
+
+Both paths check advertised permissions and bounds before admission.
+The peer must keep the [export](teardown.md#remote-access) valid for the
+agreed access period. Descriptor checks cannot detect stale keys. Await a
+successful READ before using its result or submitting dependent work.
+An error does not guarantee that destination bytes are unchanged.
 
 ## Typed submission
 
 Borrow the typed key idea from [Compio's driver](https://docs.rs/compio-driver/latest/compio_driver/).
-The [operation descriptors](../../../rdma-io/src/v3/op.rs) are `op::Send<B>`
-and `op::Recv<B>`. Both support `into_inner()` to recover an unposted buffer.
+The [operation descriptors](../../../rdma-io/src/v3/op.rs) are `op::Send<B>`,
+`op::Recv<B>`, `op::Read<B>` and `op::Write<B>`. All support `into_inner()`
+to recover an unposted buffer.
 Each operation owns its inputs and defines its output through a sealed
 `Operation` trait. Only the library can construct the underlying work
 requests and interpret their completions. The caller never supplies a raw
@@ -91,11 +99,12 @@ queue. That is not a guarantee of peer consumption or ordering across QPs.
 Stronger [ordering guarantees](open-questions.md#ordering-and-progress) need
 separate assessment.
 
-## Direct SEND and RECV posting
+## Direct posting
 
 The [internal submitter](../../../rdma-io/src/v3/post.rs) validates the
 buffer's protection domain and 32-bit SGE length before admission. SEND
-uses the selected payload; RECV uses the full writable view. Each call
+and WRITE use the selected payload; RECV and READ use the full writable view.
+All operations except RECV use the send queue and request a completion. Each call
 posts one WR with a stack-local SGE, or no SGE for an empty range. No
 `.await` separates registry installation, the verbs call and confirmation.
 The waiting path waits for admission and produces a ticket; the public

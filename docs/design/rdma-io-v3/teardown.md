@@ -146,27 +146,43 @@ Quarantining a QP number protects completion routing, not buffer memory.
 
 ## Remote access
 
-Draining local WRs says nothing about inbound one-sided access through an
-exported key. Keep the export and backing storage alive independently of
-the bind ticket. Restrict the initial design to dedicated, connection-scoped
-exports; never expose unrelated pool slots.
+`qp.export(bytes, access)` moves a nonempty `Vec<u8>` into a
+[dedicated MR](../../../rdma-io/src/v3/remote.rs). Only initialized bytes
+are registered, never spare capacity or a pool containing other leases.
+`RemoteAccess::{Read, Write, ReadWrite}` selects the peer's rights; writes
+also require local write permission. A direct key is **PD-scoped**. Each
+v3 connection gets its own PD; creating additional QPs in that PD extends
+the set of access paths the application must account for.
 
-- A [Type-2 memory window](https://man7.org/linux/man-pages/man3/ibv_alloc_mw.3.html)
-  can be invalidated or deallocated. If using a local invalidate WR, post
-  and complete it while the QP is usable, not after forcing error.
-- A direct MR key has no separate window to invalidate. Account for every
-  access path and establish peer quiescence before reuse. A cooperative
-  protocol can stop new accesses and drain peer work, but a disconnected
-  peer cannot be assumed to have completed that handshake.
-- [Deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html)
-  fails with a bound window. Check window and MR release results; on failure
-  keep the registration and allocation together. Logging an error and then
-  freeing the allocation as in [the current owned MR destructor](../../../rdma-io/src/mr.rs#L91)
-  is not a v3 recovery strategy. Do not use deregistration as cancellation.
+`ExportedRegion` owns the MR, allocation and PD independently of the driver.
+It exposes neither local slices nor an `RdmaBuf`. `descriptor()` returns a
+copyable `RemoteRegion`. The protocol conveys the address, key, extent and
+agreed permissions to the intended peer. `RemoteRegion::new` rejects empty
+or wrapping ranges. `checked_addr` checks advertised rights and bounds,
+not the key's validity, authenticity or lifetime.
 
-Revoking future access and proving earlier accesses finished are different
-obligations. Until both are established, do not provide safe local borrows
-of peer-writable bytes or return the region to a pool.
+**Reclamation requires two separate steps:**
+
+1. The application must stop new accesses through every path and establish
+   that all previous accesses have finished. For example, a trusted peer
+   can stop submissions, drain outstanding operations, retire all descriptor
+   copies and acknowledge quiescence. Draining local WRs, disconnect, timeout
+   and QP destruction are not substitutes for that evidence.
+2. Only then may the application call unsafe `reclaim_after_quiescence()`.
+   It consumes the export and returns the original vector only after
+   [MR deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html)
+   succeeds. On error it reports failure and retains the allocation and PD.
+
+If quiescence is unknown, including after cancellation or driver loss,
+dropping the export logs a fault and retains the entire registration until
+process exit. **Drop does not revoke the key.** There is no safe automatic
+reuse or protection against a peer retaining stale descriptors.
+
+Future [Type-2 memory windows](https://man7.org/linux/man-pages/man3/ibv_alloc_mw.3.html)
+must retain the registration independently of the bind ticket. Post and
+complete any local invalidate while the QP is usable, not after forcing
+error. Check window release before deregistering the MR: a bound window
+prevents deregistration.
 
 ## Driver loss or unusable CQ
 

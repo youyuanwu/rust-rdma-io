@@ -35,7 +35,9 @@ struct Table {
     stride: u64,
     operation_limit: usize,
     retained: usize,
-    waiters: VecDeque<oneshot::Sender<()>>,
+    read_limit: u8,
+    reads: u8,
+    waiters: VecDeque<Waiting>,
     posting_waker: Option<Waker>,
     closed: bool,
 }
@@ -49,6 +51,12 @@ struct Entry {
     cell: Arc<dyn Complete>,
     phase: Phase,
     detached: bool,
+    read: bool,
+}
+
+struct Waiting {
+    read: bool,
+    sender: oneshot::Sender<()>,
 }
 
 enum Phase {
@@ -76,24 +84,32 @@ impl Table {
             stride,
             operation_limit: limits.operations,
             retained: 0,
+            read_limit: 0,
+            reads: 0,
             waiters: VecDeque::new(),
             posting_waker: None,
             closed: false,
         }
     }
 
-    fn check_capacity(&self) -> Result<()> {
+    fn check_capacity(&self, read: bool) -> Result<()> {
         if self.closed {
             return Err(Error::ConnectionFault("queue admission closed"));
         }
         if self.slots.is_empty() || self.operation_limit == 0 {
             return Err(Error::InvalidArg("queue has no operation capacity".into()));
         }
+        if read && self.read_limit == 0 {
+            return Err(Error::InvalidArg("QP has no outbound READ capacity".into()));
+        }
         if self.retained == self.operation_limit {
             return Err(Error::UncollectedResults);
         }
         let active = self.slots.len() - self.free.len();
-        if self.free.is_empty() || active + self.retained >= self.operation_limit {
+        if self.free.is_empty()
+            || active + self.retained >= self.operation_limit
+            || (read && self.reads == self.read_limit)
+        {
             return Err(Error::WouldBlock);
         }
         Ok(())
@@ -102,11 +118,13 @@ impl Table {
     fn install<'a, Op: Operation>(&mut self, table: &'a Queue, op: Op) -> Posting<'a, Op> {
         let index = self.free.pop().expect("capacity checked under table lock");
         let (cell, ticket) = OpCell::new(op);
+        self.reads += u8::from(Op::IS_READ);
         let slot = &mut self.slots[index];
         slot.entry = Some(Entry {
             cell,
             phase: Phase::Posting,
             detached: false,
+            read: Op::IS_READ,
         });
         Posting {
             table,
@@ -129,6 +147,7 @@ impl Table {
     fn retire(&mut self, index: usize) -> (Arc<dyn Complete>, bool) {
         let slot = &mut self.slots[index];
         let entry = slot.entry.take().expect("retiring an empty registry slot");
+        self.reads -= u8::from(entry.read);
         // Posting without a CQE is a rollback, not an uncollected result.
         if !entry.detached && !matches!(entry.phase, Phase::Posting) {
             self.retained += 1;
@@ -153,14 +172,17 @@ fn notify(queue: &Queue) {
     loop {
         let (sender, wake_all) = {
             let mut state = queue.lock().unwrap();
-            let capacity = state.check_capacity();
+            let capacity = state.check_capacity(false);
             if matches!(capacity, Err(Error::WouldBlock)) {
                 return;
             }
-            let Some(sender) = state.waiters.pop_front() else {
+            // A blocked READ must not hide an eligible SEND or WRITE.
+            let read_ready = capacity.is_err() || state.reads < state.read_limit;
+            let Some(pos) = state.waiters.iter().position(|w| !w.read || read_ready) else {
                 return;
             };
-            (sender, capacity.is_err())
+            let waiting = state.waiters.remove(pos).expect("selected waiter");
+            (waiting.sender, capacity.is_err())
         };
         if sender.send(()).is_ok() && !wake_all {
             return;
@@ -182,7 +204,7 @@ impl Drop for Waiter<'_> {
         let pos = state
             .waiters
             .iter()
-            .position(|s| s.is_connected_to(&self.receiver));
+            .position(|w| w.sender.is_connected_to(&self.receiver));
         let sender = pos.and_then(|i| state.waiters.remove(i));
         drop(state);
         if sender.is_none() {
@@ -260,6 +282,15 @@ impl Registry {
         self.table(direction).lock().unwrap().slots.len()
     }
 
+    pub(super) fn send_closed(&self) -> bool {
+        self.send.lock().unwrap().closed
+    }
+
+    /// Set once after CM establishment, before handing out the public QP.
+    pub(super) fn set_read_limit(&self, limit: u8) {
+        self.send.lock().unwrap().read_limit = limit;
+    }
+
     /// After admission stops, a posting token (even with an early CQE) still
     /// holds a route. Completed but uncollected tickets do not.
     pub(super) fn drained(&self) -> bool {
@@ -296,7 +327,7 @@ impl Registry {
             Err(TryLockError::WouldBlock) => return Err((Error::WouldBlock, op)),
             Err(TryLockError::Poisoned(err)) => panic!("registry poisoned: {err}"),
         };
-        match state.check_capacity() {
+        match state.check_capacity(Op::IS_READ) {
             Ok(()) => Ok(state.install(table, op)),
             Err(error) => Err((error, op)),
         }
@@ -304,14 +335,24 @@ impl Registry {
 
     pub(super) async fn register<Op: Operation>(&self, op: Op) -> Admission<'_, Op> {
         let queue = self.table(Op::DIRECTION);
+        let mut retry = false;
         loop {
             let mut waiter = {
                 let mut state = queue.lock().unwrap();
-                match state.check_capacity() {
+                match state.check_capacity(Op::IS_READ) {
                     Ok(()) => return Ok(state.install(queue, op)),
                     Err(Error::WouldBlock) => {
                         let (sender, receiver) = oneshot::channel();
-                        state.waiters.push_back(sender);
+                        state.waiters.push_back(Waiting {
+                            read: Op::IS_READ,
+                            sender,
+                        });
+                        // A woken READ may have lost the READ credit while
+                        // general send capacity is still available.
+                        if retry && Op::IS_READ && state.check_capacity(false).is_ok() {
+                            drop(state);
+                            notify(queue);
+                        }
                         Waiter { queue, receiver }
                     }
                     Err(error) => return Err((error, op)),
@@ -320,6 +361,7 @@ impl Registry {
             (&mut waiter.receiver)
                 .await
                 .expect("queue retains waiting senders");
+            retry = true;
         }
     }
 
@@ -585,6 +627,64 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[test_log::test]
+    fn read_waiters_do_not_block_other_send_work() {
+        use crate::v3::{RdmaBuf, RdmaBufMut, RegisteredBuf, RemoteAccess, RemoteRegion, op};
+
+        let pd = require_rdma_device!().alloc_pd().unwrap();
+        let registry = registry(2, 3);
+        let remote = RemoteRegion::new(0, 1, 4, RemoteAccess::ReadWrite).unwrap();
+        let read = || {
+            let mut buf = RegisteredBuf::register(&pd, vec![0; 4]).unwrap();
+            buf.set_len(0).unwrap();
+            op::Read::new(buf, remote, 0)
+        };
+        assert!(matches!(
+            registry.try_register(read()),
+            Err((Error::InvalidArg(_), _))
+        ));
+        registry.set_read_limit(1);
+        let first = registry
+            .try_register(read())
+            .unwrap_or_else(|(e, _)| panic!("{e}"));
+        let other = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let mut waiting = Box::pin(registry.register(read()));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let mut send = Box::pin(registry.register(Probe(Arc::new(()))));
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        assert!(
+            send.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        other.unposted().unwrap();
+        assert!(signal.0.load(Ordering::Acquire));
+        let send = send.now_or_never().unwrap().unwrap();
+        assert!(waiting.as_mut().now_or_never().is_none());
+        first.unposted().unwrap();
+        let next = waiting
+            .now_or_never()
+            .unwrap()
+            .unwrap_or_else(|(e, _)| panic!("{e}"));
+        let mut short = completion(next.wr_id(), 3);
+        short.inner.opcode = rdma_io_sys::IBV_WC_RDMA_READ;
+        registry.dispatch(Direction::Send, short).unwrap();
+        assert!(matches!(
+            registry.try_register(read()),
+            Err((Error::WouldBlock, _))
+        ));
+        let ticket = next.posted().unwrap();
+        let retry = registry
+            .try_register(read())
+            .unwrap_or_else(|(e, _)| panic!("{e}"));
+        let (result, buf) = ticket.now_or_never().unwrap();
+        assert!(matches!(result, Err(Error::ConnectionFault(_))));
+        assert!(buf.is_empty());
+        retry.unposted().unwrap();
+        send.unposted().unwrap();
     }
 
     #[test]

@@ -91,16 +91,32 @@ unsafe impl Sync for OwnedMemoryRegion {}
 
 impl Drop for OwnedMemoryRegion {
     fn drop(&mut self) {
-        let ret = unsafe { ibv_dereg_mr(self.inner) };
-        if ret != 0 {
-            std::mem::forget(std::mem::take(&mut self._buf));
-            std::mem::forget(Arc::clone(&self._pd));
-            tracing::error!(ret, "ibv_dereg_mr failed; retaining owned memory and PD");
+        if !self.inner.is_null()
+            && let Err(error) = self.deregister()
+        {
+            tracing::error!(%error, "ibv_dereg_mr failed; retaining owned memory and PD");
         }
     }
 }
 
 impl OwnedMemoryRegion {
+    fn deregister(&mut self) -> crate::Result<()> {
+        // Never retry a failed destroy from Drop.
+        let mr = std::mem::replace(&mut self.inner, std::ptr::null_mut());
+        let ret = unsafe { ibv_dereg_mr(mr) };
+        if ret != 0 {
+            std::mem::forget(std::mem::take(&mut self._buf));
+            std::mem::forget(Arc::clone(&self._pd));
+            return Err(std::io::Error::from_raw_os_error(ret.abs()).into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_vec(mut self) -> crate::Result<Vec<u8>> {
+        self.deregister()?;
+        Ok(std::mem::take(&mut self._buf))
+    }
+
     /// The local key.
     pub fn lkey(&self) -> u32 {
         unsafe { (*self.inner).lkey }

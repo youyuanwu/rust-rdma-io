@@ -19,7 +19,7 @@ waiters have been cancelled.
 
 The [progress task](../../../rdma-io/src/v3/driver.rs) processes up to 32
 lifecycle requests per poll. Its `futures` channel carries internal QP setup,
-last-endpoint release and control wakeups, **never** SEND/RECV operations.
+last-endpoint release and control wakeups, **never** data operations.
 The driver owns the routes; endpoints keep the control channel open without
 keeping retired QPs alive. Closing the last factory handle cannot invalidate
 active endpoints. Explicit shutdown and abort do not require dropping handles.

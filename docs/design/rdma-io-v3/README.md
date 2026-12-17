@@ -2,12 +2,12 @@
 
 **Status: in progress.** [`rdma_io::v3`](../../../rdma-io/src/v3/mod.rs)
 provides [registered buffers](registered-buffers.md#fixed-buffers),
-[SEND/RECV descriptors](../../../rdma-io/src/v3/op.rs) and
+[SEND, RECV, READ and WRITE descriptors](../../../rdma-io/src/v3/op.rs) and
 [typed completion tickets](../../../rdma-io/src/v3/submitted.rs) without
 requiring any Cargo features. Build without Tokio using
 `cargo build -p rdma-io --no-default-features`.
 The internal [direct posting path](../../../rdma-io/src/v3/post.rs) supports
-SEND and explicit RECV with [waiting and immediate admission](resources.md#backpressure).
+all four operations with [waiting and immediate admission](resources.md#backpressure).
 The internal [completion driver](../../../rdma-io/src/v3/completion.rs)
 polls a CQ pair in bounded sweeps and routes batches to per-QP registries.
 The [FD backend](../../../rdma-io/src/v3/completion/fd.rs) can park on a
@@ -18,8 +18,10 @@ shutdown and abort. Only the Tokio adapter requires the `tokio` feature.
 [CM setup](../../../rdma-io/src/v3/cm.rs) and the public
 [QP API](../../../rdma-io/src/v3/qp.rs) support standalone RC SEND and
 explicit RECV (`recv_into`) or [managed receive pools](registered-buffers.md#provided-receive-buffers)
-with `recv()` and `receives()`. One-sided operations and transport rewrites
-are not yet implemented.
+with `recv()` and `receives()`. `qp.export(bytes, access)` creates a
+[dedicated remote registration](teardown.md#remote-access). `qp.read` and
+`qp.write` use a peer's `RemoteRegion` and a byte offset, without consuming
+a peer receive. Immediate-data submission and transport rewrites are pending.
 
 ## Library boundary
 
@@ -102,8 +104,8 @@ For repeated messages, `listener.accept_with_receive_pool(config)` and
 receives automatically. See the [zero-copy echo](registered-buffers.md#provided-receive-buffers).
 
 The snippets show the successful path. Supervise the driver and QP
-independently in applications. The following **proposed** example also
-uses one-sided operations that are not yet available:
+independently in applications. In this example `remote` is a readable
+descriptor for at least 8192 bytes, obtained from the peer for this session:
 
 ```rust
 let (handle, driver) = RdmaDriver::builder()
@@ -115,7 +117,9 @@ let grace = std::time::Duration::from_secs(5);
 
 let work = async {
     let qp = handle.connect(addr).await?;
-    // Two concurrent reads into separate 4 KiB registered buffers.
+    let a = RegisteredBuf::register(qp.pd(), vec![0; 4096])?;
+    let b = RegisteredBuf::register(qp.pd(), vec![0; 4096])?;
+    // Concurrent callers; admission respects the QP's READ credit.
     let reads = async {
         tokio::join!(
             qp.read(a, remote, 0),
@@ -124,7 +128,7 @@ let work = async {
     };
     let ((first, a), (second, b)) = tokio::select! {
         result = reads => result,
-        reason = qp.closed() => return Err(reason.into()),
+        reason = qp.closed() => return Err(format!("QP closed: {reason:?}").into()),
     };
     first?;
     second?;
@@ -137,7 +141,7 @@ let work = async {
             return Err(elapsed.into());
         }
     }
-    Ok((a, b))
+    Ok::<_, Box<dyn std::error::Error>>((a, b))
 };
 
 let result = tokio::select! {
@@ -231,7 +235,11 @@ shutdown flushes an unmatched receive before the task exits.
 exercises the public CM handshake, preposted receives, echo, disconnect
 isolation and abort in both modes on SIW or RXE. The managed echo test
 also checks cancellation, FIFO delivery and reuse of a single receive slot
-after forwarding. Device-dependent tests
+after forwarding. The export test checks registration lifetime across driver
+shutdown and recovery of the original allocation when no peer used the key.
+The one-sided test writes a bounded payload, reads it back through a slice,
+and waits for a second READ before collecting the first ticket.
+Device-dependent tests
 log `SKIPPED` and return when the required device is absent; failures on
 a selected device fail the test.
 

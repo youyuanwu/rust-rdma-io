@@ -41,6 +41,7 @@ mod qp;
 mod reactor;
 mod receive;
 mod registry;
+mod remote;
 mod submitted;
 
 pub use buf::{
@@ -53,4 +54,5 @@ pub use qp::{CloseReason, PreparedQueuePair, QueuePair};
 #[cfg(feature = "tokio")]
 pub use reactor::TokioReactor;
 pub use reactor::{FdNotifier, Reactor};
+pub use remote::{ExportedRegion, RemoteAccess, RemoteRegion};
 pub use submitted::Submitted;

@@ -1,8 +1,9 @@
 //! Owned operation descriptors. Constructing a descriptor does not post work.
 
-use super::{RdmaBuf, RdmaBufMut, buf};
+use super::{RdmaBuf, RdmaBufMut, RemoteAccess, RemoteRegion, buf};
 use crate::pd::ProtectionDomain;
 use crate::wc::{WcOpcode, WorkCompletion};
+use crate::wr::{Sge, WrOpcode};
 use crate::{Error, Result};
 
 pub(super) mod private {
@@ -10,7 +11,10 @@ pub(super) mod private {
 
     pub struct Terminal(pub(in crate::v3) Result<WorkCompletion>);
 
-    pub struct Prepared(pub(in crate::v3) Option<crate::wr::Sge>);
+    pub struct Prepared {
+        pub(in crate::v3) sge: Option<Sge>,
+        pub(in crate::v3) remote: Option<(u64, u32)>,
+    }
 
     impl Prepared {
         pub(super) fn new(addr: u64, len: usize, lkey: u32) -> Result<Self> {
@@ -18,9 +22,40 @@ pub(super) mod private {
                 Error::InvalidArg("buffer length exceeds the verbs SGE limit".into())
             })?;
             // A zero-length verbs SGE can denote 2^32 bytes. Use no SGE instead.
-            Ok(Self(
-                (len != 0).then(|| crate::wr::Sge::new(addr, len, lkey)),
-            ))
+            Ok(Self {
+                sge: (len != 0).then(|| Sge::new(addr, len, lkey)),
+                remote: None,
+            })
+        }
+
+        pub(super) fn source(buf: &impl RdmaBuf, pd: &ProtectionDomain) -> Result<Self> {
+            let lkey = buf::local_key(buf, pd)?;
+            let payload = buf.as_slice();
+            Self::new(payload.as_ptr() as u64, payload.len(), lkey)
+        }
+
+        pub(super) fn destination(
+            buf: &mut impl RdmaBufMut,
+            pd: &ProtectionDomain,
+        ) -> Result<Self> {
+            let lkey = buf::local_key(buf, pd)?;
+            let destination = buf.as_mut_slice();
+            Self::new(destination.as_mut_ptr() as u64, destination.len(), lkey)
+        }
+
+        pub(super) fn with_remote(
+            mut self,
+            remote: RemoteRegion,
+            offset: usize,
+            access: RemoteAccess,
+        ) -> Result<Self> {
+            let len = self.sge.as_ref().map_or(0, |sge| sge.inner.length as usize);
+            // SIW consumes the first destination SGE even for a zero-SGE READ.
+            if access == RemoteAccess::Read && len == 0 {
+                return Err(Error::InvalidArg("RDMA READ requires a destination".into()));
+            }
+            self.remote = Some((remote.checked_addr(offset, len, access)?, remote.rkey()));
+            Ok(self)
         }
     }
 
@@ -31,7 +66,12 @@ pub(super) mod private {
     }
 
     pub trait Sealed<Output> {
-        const DIRECTION: Direction;
+        const SEND_OPCODE: Option<WrOpcode>;
+        const DIRECTION: Direction = match Self::SEND_OPCODE {
+            Some(_) => Direction::Send,
+            None => Direction::Recv,
+        };
+        const IS_READ: bool = matches!(Self::SEND_OPCODE, Some(WrOpcode::RdmaRead));
 
         fn prepare(&mut self, pd: &ProtectionDomain) -> Result<Prepared>;
 
@@ -64,12 +104,10 @@ impl<B: RdmaBuf + 'static> Operation for Send<B> {
 }
 
 impl<B: RdmaBuf> private::Sealed<(Result<()>, B)> for Send<B> {
-    const DIRECTION: private::Direction = private::Direction::Send;
+    const SEND_OPCODE: Option<WrOpcode> = Some(WrOpcode::Send);
 
     fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
-        let lkey = buf::local_key(&self.0, pd)?;
-        let payload = self.0.as_slice();
-        private::Prepared::new(payload.as_ptr() as u64, payload.len(), lkey)
+        private::Prepared::source(&self.0, pd)
     }
 
     fn finish(self, completion: private::Terminal) -> (Result<()>, B) {
@@ -78,6 +116,102 @@ impl<B: RdmaBuf> private::Sealed<(Result<()>, B)> for Send<B> {
             _ => Err(Error::ConnectionFault("unexpected SEND completion opcode")),
         });
         (result, self.0)
+    }
+}
+
+/// Read from a peer into the entire writable view of a local buffer.
+pub struct Read<B> {
+    buf: B,
+    remote: RemoteRegion,
+    offset: usize,
+}
+
+impl<B: RdmaBufMut> Read<B> {
+    pub fn new(buf: B, remote: RemoteRegion, offset: usize) -> Self {
+        Self {
+            buf,
+            remote,
+            offset,
+        }
+    }
+
+    /// Recover the destination from an unposted operation.
+    pub fn into_inner(self) -> B {
+        self.buf
+    }
+}
+
+impl<B: RdmaBufMut + 'static> Operation for Read<B> {
+    type Output = (Result<()>, B);
+}
+
+impl<B: RdmaBufMut> private::Sealed<(Result<()>, B)> for Read<B> {
+    const SEND_OPCODE: Option<WrOpcode> = Some(WrOpcode::RdmaRead);
+
+    fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
+        private::Prepared::destination(&mut self.buf, pd)?.with_remote(
+            self.remote,
+            self.offset,
+            RemoteAccess::Read,
+        )
+    }
+
+    fn finish(mut self, completion: private::Terminal) -> (Result<()>, B) {
+        let result = completion.0.and_then(|wc| {
+            if wc.opcode() != WcOpcode::RdmaRead || wc.byte_len() as usize != self.buf.capacity() {
+                return Err(Error::ConnectionFault("invalid RDMA READ completion"));
+            }
+            self.buf.set_len(self.buf.capacity())
+        });
+        (result, self.buf)
+    }
+}
+
+/// Write the readable payload of a local buffer into a peer's region.
+pub struct Write<B> {
+    buf: B,
+    remote: RemoteRegion,
+    offset: usize,
+}
+
+impl<B: RdmaBuf> Write<B> {
+    pub fn new(buf: B, remote: RemoteRegion, offset: usize) -> Self {
+        Self {
+            buf,
+            remote,
+            offset,
+        }
+    }
+
+    /// Recover the source from an unposted operation.
+    pub fn into_inner(self) -> B {
+        self.buf
+    }
+}
+
+impl<B: RdmaBuf + 'static> Operation for Write<B> {
+    type Output = (Result<()>, B);
+}
+
+impl<B: RdmaBuf> private::Sealed<(Result<()>, B)> for Write<B> {
+    const SEND_OPCODE: Option<WrOpcode> = Some(WrOpcode::RdmaWrite);
+
+    fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
+        private::Prepared::source(&self.buf, pd)?.with_remote(
+            self.remote,
+            self.offset,
+            RemoteAccess::Write,
+        )
+    }
+
+    fn finish(self, completion: private::Terminal) -> (Result<()>, B) {
+        let result = completion.0.and_then(|wc| match wc.opcode() {
+            WcOpcode::RdmaWrite => Ok(()),
+            _ => Err(Error::ConnectionFault(
+                "unexpected RDMA WRITE completion opcode",
+            )),
+        });
+        (result, self.buf)
     }
 }
 
@@ -121,12 +255,10 @@ impl<B: RdmaBufMut + 'static> Operation for Recv<B> {
 }
 
 impl<B: RdmaBufMut> private::Sealed<(Result<RecvEvent>, B)> for Recv<B> {
-    const DIRECTION: private::Direction = private::Direction::Recv;
+    const SEND_OPCODE: Option<WrOpcode> = None;
 
     fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
-        let lkey = buf::local_key(&self.0, pd)?;
-        let destination = self.0.as_mut_slice();
-        private::Prepared::new(destination.as_mut_ptr() as u64, destination.len(), lkey)
+        private::Prepared::destination(&mut self.0, pd)
     }
 
     fn finish(mut self, completion: private::Terminal) -> (Result<RecvEvent>, B) {
@@ -153,10 +285,10 @@ pub(super) mod tests {
     }
 
     impl private::Sealed<(Result<u32>, Arc<()>)> for Probe {
-        const DIRECTION: private::Direction = private::Direction::Send;
+        const SEND_OPCODE: Option<WrOpcode> = Some(WrOpcode::Send);
 
         fn prepare(&mut self, _: &ProtectionDomain) -> Result<private::Prepared> {
-            Ok(private::Prepared(None))
+            private::Prepared::new(0, 0, 0)
         }
 
         fn finish(self, completion: private::Terminal) -> <Self as Operation>::Output {

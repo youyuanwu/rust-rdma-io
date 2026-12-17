@@ -1,4 +1,4 @@
-//! Owned local buffers for SEND and RECV.
+//! Owned local buffers for SEND, RECV, READ and WRITE.
 
 use std::slice::SliceIndex;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ pub(super) fn local_key(buf: &impl RdmaBuf, pd: &ProtectionDomain) -> Result<u32
 
 /// A registered buffer with a readable payload. Only v3 can implement this trait.
 pub trait RdmaBuf: private::Sealed + Send {
-    /// Bytes to send, excluding unused storage.
+    /// Bytes to send or write, excluding unused storage.
     fn as_slice(&self) -> &[u8];
 
     /// Payload length in bytes.
@@ -49,7 +49,7 @@ pub trait RdmaBuf: private::Sealed + Send {
     }
 }
 
-/// An exclusive receive destination. All storage is initialized.
+/// An exclusive RECV or READ destination. All storage is initialized.
 pub trait RdmaBufMut: RdmaBuf {
     /// Maximum payload length in bytes.
     fn capacity(&self) -> usize;
