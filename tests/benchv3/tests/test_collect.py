@@ -1,0 +1,129 @@
+import csv
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import collect
+
+
+HOSTS = {"vm1": dict(vcpus=16, cores=8, sku="server"),
+         "vm2": dict(vcpus=8, cores=4, sku="client")}
+
+
+def emit(args, rate=100, errors=0):
+    vars = json.loads(args[0])
+    result = {k: vars["bench_" + k] for k in ("threads", "connections", "mode", "transport", "in_flight")}
+    result.update(payload_bytes=vars["bench_payload"], duration_secs=vars["bench_duration"],
+                  throughput_rps=rate, total_requests=rate * vars["bench_duration"], errors=errors,
+                  latency_us={"p50": 10, "p99": 20}, cpu_seconds=1, cpu_us_per_op=2, peak_rss_kb=4096)
+    (Path(vars["bench_out_dir"]) / "bench-test.json").write_text(json.dumps(result))
+    return 0
+
+
+class CollectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "results").mkdir()
+
+    def test_asymmetric_smt_pair_and_framing(self):
+        points = list(collect.plan(collect.settings({"connections": "2,16"}), HOSTS))
+        for p in points:
+            self.assertIn(p["connections"], (2, 16))
+            if p["mode"].endswith(("-busy", "-park")):
+                self.assertEqual((p["threads"], p["transport"], p["payload"]), (4, "read-ring", 64))
+            elif p["transport"] != "tcp":
+                self.assertEqual(p["threads"], 8)
+            if p["mode"].startswith(("rh1", "tcp1")):
+                self.assertEqual(p["in_flight"], 1)
+            if p["payload"] == 8192 and "ring" in p["transport"]:
+                self.assertEqual(p["ring_max_msg"], 8192 if p["mode"] == "echo" else 9216)
+        self.assertEqual({p["threads"] for p in points if p["mode"] == "tcp1"}, {4, 8})
+        self.assertEqual({p["mode"] for p in points if p["transport"] == "read-ring"},
+                         {"echo", "echo-park", "echo-busy", "rh2", "rh1", "rh1-busy", "rh1-park"})
+
+    def test_yaml_and_cli_precedence(self):
+        config = self.root / "test.yaml"
+        config.write_text("profile: smoke\nthreads: 2\nconnections: [1, 4]\nadaptive: false\n")
+        cfg = collect.settings(collect.options([f"config={config}", "threads=1,3"]))
+        points = list(collect.plan(cfg, HOSTS))
+        self.assertEqual({(p["threads"], p["connections"]) for p in points},
+                         {(1, 1), (1, 4), (3, 1), (3, 4)})
+        self.assertFalse(cfg["adaptive"])
+        for bad in ({"repeats": 0}, {"typo": "x"}, {"transports": "invalid"},
+                    {"reboot": "yes"}, {"payload": 8192, "ring_max_msg": 1500}):
+            with self.assertRaises(ValueError):
+                list(collect.plan(collect.settings(bad), HOSTS))
+
+    def test_saturation_is_per_series_and_fixed_grid_never_prunes(self):
+        cfg = collect.settings(dict(profile="smoke", scenarios="grpc", connections="1,2,4,8",
+                                    reboot="each"))
+        points = list(collect.plan(cfg, HOSTS))
+        reboot = Mock(return_value=0)
+        skipped = collect.run(points, cfg, self.root, emit, reboot)
+        self.assertEqual(skipped, [3, 7])
+        self.assertEqual(reboot.call_count, 5)
+        launch = Mock(side_effect=emit)
+        self.assertEqual(collect.run(points, dict(cfg, adaptive=False), self.root, launch, reboot), [])
+        self.assertEqual(launch.call_count, 2)
+
+    def test_legacy_matrices_preserve_order_controls_and_failure_status(self):
+        args = Mock(legacy="bench", inventory="hosts", output=self.root,
+                    options=["rh2 rh3 tcp", "read-ring send-recv", "2", "3", "64",
+                             "false", "15", "false", "4"])
+        launcher = Mock(side_effect=[1, 0, 0, 0, 0])
+        with patch.object(collect.run_matrix, "ansible_launcher", return_value=launcher), \
+                patch.object(collect.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "1 failed"):
+                collect.legacy(args)
+            self.assertEqual(sleep.call_count, 4)
+        cases = [json.loads(call.args[0][0]) for call in launcher.call_args_list]
+        self.assertEqual([(p["bench_mode"], p["bench_transport"]) for p in cases],
+                         [("rh2", "read-ring"), ("rh2", "send-recv"), ("rh3", "read-ring"),
+                          ("rh3", "send-recv"), ("tcp", "tcp")])
+        self.assertEqual(cases[-1], dict(bench_out_dir=str(self.root), bench_mode="tcp",
+                         bench_transport="tcp", bench_threads="2", bench_connections="2",
+                         bench_duration="3", bench_payload="64", bench_require_mw="false",
+                         bench_in_flight="4"))
+        echo = list(collect.legacy_points("echo", ["tcp read-ring", "1 4", "1", "3",
+                                                   "64", "true", "0", "false", "128"]))
+        self.assertEqual(len(echo), 4)
+        self.assertEqual(echo[-1], dict(mode="echo", transport="read-ring", in_flight="4",
+                         connections="1", threads="1", duration="3", payload="64",
+                         mw_fallback="true", ring_queue_depth="128"))
+        shell = list(collect.legacy_points("shell", ["rh2", "read-ring", "1 4", "1 2", "5", "64"]))
+        self.assertEqual([(p["connections"], p["threads"]) for p in shell],
+                         [("1", "1"), ("1", "2"), ("4", "1"), ("4", "2")])
+
+    def test_resume_only_successful_samples_and_regenerate_report(self):
+        args = Mock(output=self.root, inventory="test", options=[
+            "profile=smoke", "scenarios=grpc", "payload=64,8192", "repeats=2", "commit=test"])
+        launcher = Mock(side_effect=[0])
+        with patch.object(collect, "discover", return_value=HOSTS), \
+                patch.object(collect.run_matrix, "ansible_launcher", return_value=launcher):
+            with self.assertRaisesRegex(RuntimeError, "0 result files"):
+                collect.collect(args)
+            args.options = ["resume=true", "commit=test"]
+            launcher.side_effect = lambda a: emit(a, errors=int(launcher.call_count == 3))
+            with self.assertRaisesRegex(ValueError, "errors=0"):
+                collect.collect(args)
+            launcher.side_effect = emit
+            collect.collect(args)
+            self.assertEqual(launcher.call_count, 10)
+            collect.collect(args)
+            self.assertEqual(launcher.call_count, 10)
+            args.options.append("duration=12")
+            with self.assertRaisesRegex(ValueError, "plan changed"):
+                collect.collect(args)
+        directory = next(self.root.glob("*/*/config.json")).parent
+        with (directory / "summary.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len({r["sample"] for r in rows}), 8)
+        self.assertEqual({r["payload_bytes"] for r in rows}, {"64", "8192"})
+        self.assertIn("1.0x | 1.0x | 100%", (directory / "report.md").read_text())

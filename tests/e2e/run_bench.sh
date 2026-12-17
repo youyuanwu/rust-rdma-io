@@ -84,31 +84,7 @@ if [[ "$MATRIX" != "true" ]]; then
     # Single run
     run_one "${MODE:-rh2}" "${TRANSPORT:-send-recv}" "${CONNECTIONS:-1}" "${THREADS:-1}"
 else
-    # Matrix run
-    echo "========================================="
-    echo "  RDMA Benchmark Matrix"
-    echo "  Modes: $MATRIX_MODES"
-    echo "  Transports: $MATRIX_TRANSPORTS"
-    echo "  Connections: $MATRIX_CONNECTIONS"
-    echo "  Threads: $MATRIX_THREADS"
-    echo "========================================="
-    echo ""
-
-    COUNT=0
-    for m in $MATRIX_MODES; do
-        for x in $MATRIX_TRANSPORTS; do
-            for c in $MATRIX_CONNECTIONS; do
-                for th in $MATRIX_THREADS; do
-                    run_one "$m" "$x" "$c" "$th"
-                    ((COUNT++))
-                    echo ""
-                done
-            done
-        done
-    done
-
-    echo "========================================="
-    echo "  Matrix complete: $COUNT configurations"
-    echo "  Results saved to /tmp/bench-*.json"
-    echo "========================================="
+    exec python3 "$SCRIPT_DIR/../benchv3/collect.py" --inventory "$INVENTORY" --legacy shell \
+        "$MATRIX_MODES" "$MATRIX_TRANSPORTS" "$MATRIX_CONNECTIONS" "$MATRIX_THREADS" \
+        "$DURATION" "$PAYLOAD"
 fi

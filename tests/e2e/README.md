@@ -46,6 +46,7 @@ sudo apt install -y ansible
 | `rdma_ping_test.yml` | Cross-node rping (server on VM1, client on VM2) |
 | `run_tests.yml` | Full suite: setup + connectivity + rping |
 | `deploy_bench.yml` | Generate certs, copy benchmark binaries to VMs |
+| `bench_facts.yml` | Read benchmark host topology, memory, OS, RDMA and SKU metadata |
 | `bench_run.yml` | Parameterized gRPC benchmark: server on VM1, client on VM2 |
 | `perf_bench.yml` | Bandwidth/latency micro-benchmark: perftest (`ib_write_bw`/`ib_write_lat`) + qperf (`tcp_bw`/`tcp_lat`) |
 
@@ -74,6 +75,99 @@ cargo build -p rdma-io-bench --release
 ```
 
 See [docs/future/RdmaBenchmark.md](../../docs/future/RdmaBenchmark.md) for full design.
+
+### Hardware-sized benchmark collection
+
+Use `just bench-collect` for the [peak-finding workloads](../../docs/bench/README.md).
+It shares the transport mapping and launcher with [bench v3](../benchv3/README.md)
+but does **not** change that tool's fixed-workload grid. It never provisions or
+deploys VMs. Use Linux hosts with Python 3.10+, `lscpu` and the benchmark binaries
+already deployed. Run from the repo root with `build/inventory.json` (Azure:
+`just inventory-refresh`), or export `ANSIBLE_INVENTORY` for another inventory.
+
+```bash
+# Offline preview: assumes one physical core per vCPU; no Ansible or VMs needed.
+just bench-collect dry_run=true vcpus=16 profile=full scenarios=grpc
+
+# Read both hosts and show the upper bound before launching a sweep.
+just bench-collect dry_run=true profile=standard
+just bench-collect profile=smoke
+just bench-collect profile=standard scenarios=echo,grpc
+
+# Identical grid across sizes: set both axes explicitly and disable pruning.
+just bench-collect threads=1 connections=1,4,8 in_flight=1,4 payload=64,8192 \
+    transports=read-ring,tcp completion=false adaptive=false repeats=3
+just bench-collect resume=true
+just bench-report build/bench/<environment>/<timestamp>
+```
+
+| Profile | Defaults |
+|---|---|
+| `smoke` | One 3 s sample after 1 s warmup, 64 B, 1 connection, depth 1, read-ring vs TCP on echo, gRPC and HTTP/1.1 |
+| `standard` (default) | Three 10 s samples after 3 s warmup, 64 B and 8 KiB, all transports, connections up to 4x workers (16x for HTTP/1.1) |
+| `full` | As standard, up to 8x workers (64x for HTTP/1.1), deeper scenario-specific pipelines |
+
+Standard and full sweeps can take hours. Start with a dry run. Workers default
+to the smaller logical CPU count across the pair. At 64 B, `completion=true`
+adds read-ring busy and park variants for echo and HTTP/1.1, using the smaller
+physical core count and a TCP comparison at that budget. Explicit `threads`
+also sets pinned workers. HTTP/1.1 always uses depth 1. Ring sizes default to
+at least 1500 bytes, with 1024 bytes of framing allowance for gRPC and HTTP;
+8 KiB echo uses 8192, framed workloads use 9216. Avoid large fractions of the
+64 KiB ring: the collector rejects ring sizes over 16384 and truncated raw echo.
+
+Pass `key=value` overrides or `config=path/to/sweep.yaml` (requires `python3-yaml`
+on the controller). CLI values override YAML, which overrides profile defaults.
+Use comma-separated lists on the CLI or YAML lists:
+
+```yaml
+profile: standard
+scenarios: [echo, grpc, http1]
+transports: [send-recv, read-ring, credit-ring, tcp]
+threads: [1, 2]
+connections: [1, 4, 16]
+in_flight: [1, 4, 16]
+payload: [64, 8192]
+duration: 10
+warmup: 3
+repeats: 3
+min_available_mb: 256
+adaptive: true
+patience: 2
+gain_pct: 3
+settle: 0
+reboot: never
+```
+
+- `adaptive=true` stops increasing connections after `patience` consecutive
+  points whose median throughput fails to beat the previous best by more than
+  `gain_pct` percent. Each path, payload, worker count and depth starts afresh.
+  This is a bounded search, not proof of a global maximum. Use `adaptive=false`
+  for an exhaustive run. Optional `ring_max_msg` and `ring_queue_depth` override
+  ring settings (queue depth 0 = automatic).
+- Before each sample both hosts must have `min_available_mb` MiB available.
+  This is a headroom check, not a memory allocation limit. `settle` pauses in
+  seconds. **Reboots are opt-in**: `reboot=sweep` before a new RDMA mode,
+  transport or payload after the first sample; `reboot=each` between all samples.
+  Use only on dedicated VMs; see [MANA recovery](../../docs/bench/methodology.md).
+- `build/bench/<environment>/<UTC timestamp>/` contains `environment.json`,
+  `config.json` (resolved settings and ordered points), `results/<point>-<repeat>.json`
+  (zero-based point, one-based repeat), `status.json`, `summary.csv` and `report.md`.
+  The recorded commit defaults to this Rust checkout's HEAD. Pass `commit=<revision>`
+  if deployed binaries differ. Inventory `bench_sku` overrides Azure size discovery.
+  Unavailable driver/firmware fields are not inferred.
+- A failed play, timeout, bad result or request error stops the run. Inspect
+  Ansible output and `failures.jsonl`; rejected JSON is kept under `failures/`.
+  After recovery use `resume=true` for the latest run in this environment or
+  `resume=<directory>`. Repeat any non-default reboot policy and commit override.
+  Settings, hosts and plan must match. Validated samples are not rerun.
+  Use the [collection protocol](../../docs/bench/collection.md) when publishing.
+
+`just run-bench` remains independent. `just bench-matrix`, `just echo-matrix`
+and `run_bench.sh --matrix` use the collector's compatibility path: original
+positional arguments, flat filenames and playbook defaults, no hardware probes
+or adaptive tuning. `just bench-report` without a directory still summarizes
+flat JSON into Markdown and HTML.
 
 ## Dynamic Inventory
 
