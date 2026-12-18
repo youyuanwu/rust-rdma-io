@@ -171,6 +171,9 @@ flat JSON into Markdown and HTML.
 
 ### Compare the v1 and v3 stream APIs
 
+For single-host RXE iteration without Ansible, see
+[`just bench-local`](../benchv3/README.md#local-rxe-stream-comparison).
+
 This is independent of the **bench v3** fixed-grid methodology. Deploy the same
 release build to both hosts. Each run selects **one** API on both endpoints;
 there is no mixed-version connection or wire compatibility test.
