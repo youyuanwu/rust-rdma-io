@@ -29,7 +29,9 @@ source direction to the [operation table](operations.md), even if a previous
 entry in the batch failed. Individual operation futures never poll a CQ.
 
 Attaching a QP reserves its full send and receive queue depths against the
-provider's CQ capacities. Retirement stops admission, then waits for both
+provider's CQ capacities. When a provider leaves `ibv_cq.cqe` at zero, use
+the requested depth guaranteed by successful `ibv_create_cq` instead. Retirement
+stops admission, then waits for both
 directions to drain before releasing either reservation. A completion that
 raced its posting call still occupies a slot; an uncollected ticket does not
 occupy CQ capacity.

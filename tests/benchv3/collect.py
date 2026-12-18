@@ -69,19 +69,20 @@ def settings(overrides):
                     reboot="never", settle=0, min_available_mb=256, ring_queue_depth=0,
                     **PROFILES[profile])
     axes = ("threads", "connections", "in_flight", "payload")
-    unknown = overrides.keys() - defaults.keys() - set(axes) - {"ring_max_msg"}
+    unknown = overrides.keys() - defaults.keys() - set(axes) - {"ring_max_msg", "api_versions"}
     if unknown:
         raise ValueError(f"unknown options: {unknown}")
     cfg = {**defaults, **overrides}
-    for key in ("scenarios", "transports", *axes):
+    choices = {"scenarios": grid.SCENARIOS, "transports": PROFILES["standard"]["transports"],
+               "api_versions": ("v1", "v3")}
+    for key in (*choices, *axes):
         if key not in cfg:
             continue
         values = cfg[key] if isinstance(cfg[key], list) else str(cfg[key]).split(",")
         if key in axes:
             cfg[key] = sorted({positive(v, key) for v in values})
         else:
-            choices = grid.SCENARIOS if key == "scenarios" else PROFILES["standard"]["transports"]
-            if not all(v in choices for v in values):
+            if not all(v in choices[key] for v in values):
                 raise ValueError(f"invalid {key}: {values}")
             cfg[key] = list(dict.fromkeys(values))
         if not cfg[key]:
@@ -93,6 +94,16 @@ def settings(overrides):
             cfg[key] = positive(cfg[key], key, minimum)
     for key in ("completion", "adaptive"):
         cfg[key] = boolean(cfg[key], key)
+    if "api_versions" in cfg:
+        if "completion" in overrides and cfg["completion"]:
+            raise ValueError("API sweeps use FD-driven streams; set completion=false")
+        cfg["completion"] = False
+        if len(cfg["api_versions"]) > 1:
+            if "adaptive" in overrides and cfg["adaptive"]:
+                raise ValueError("paired API sweeps require adaptive=false for matched loads")
+            cfg["adaptive"] = False
+        if "v3" in cfg["api_versions"] and "credit-ring" in cfg["transports"] and cfg["ring_queue_depth"] > 7:
+            raise ValueError("v3 credit-ring supports ring_queue_depth <= 7")
     if cfg["reboot"] not in ("never", "sweep", "each"):
         raise ValueError("reboot must be never, sweep or each")
     return cfg
@@ -164,7 +175,15 @@ def plan(cfg, hosts):
                                 if size > 16384 or (scenario == "echo" and size < payload):
                                     raise ValueError(f"unsafe ring size {size} for {scenario} payload {payload}")
                                 point.update(ring_max_msg=size, ring_queue_depth=cfg["ring_queue_depth"])
-                            yield point
+                            if "api_versions" not in cfg or path.transport == "tcp":
+                                yield point
+                                continue
+                            if scenario == "echo":
+                                point["mode"] = "stream-echo"
+                            if path.transport == "credit-ring" and "v3" in cfg["api_versions"]:
+                                point["ring_queue_depth"] = cfg["ring_queue_depth"] or 7
+                            for version in cfg["api_versions"]:
+                                yield dict(point, api_version=version)
 
 
 def launch(launcher, point, directory):

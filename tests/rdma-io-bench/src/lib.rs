@@ -10,4 +10,5 @@ pub mod h3_common;
 pub mod load;
 pub mod metrics;
 pub mod report;
+pub mod streams;
 pub mod tls_common;

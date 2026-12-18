@@ -37,6 +37,7 @@ mod driver;
 mod events;
 pub mod op;
 mod post;
+mod provider;
 mod qp;
 mod reactor;
 mod receive;
@@ -53,6 +54,7 @@ pub use buf::{
 pub use driver::{CompletionMode, DriverBuilder, DriverHandle, Listener, QueueDepths, RdmaDriver};
 pub use op::{Operation, RecvEvent};
 pub use post::PostError;
+pub(crate) use provider::ProviderCache;
 pub use qp::{CloseReason, PreparedQueuePair, QpCapabilities, QueuePair};
 #[cfg(feature = "tokio")]
 pub use reactor::TokioReactor;

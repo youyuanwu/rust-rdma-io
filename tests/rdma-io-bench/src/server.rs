@@ -5,10 +5,13 @@ use clap::Parser;
 use rdma_io::credit_ring_transport::CreditRingConfig;
 use rdma_io::read_ring_transport::ReadRingConfig;
 use rdma_io::send_recv_transport::SendRecvConfig;
+use rdma_io::transport::TransportBuilder;
 use rdma_io::transport_common::MemoryWindowMode;
 use rdma_io::wr::QpType;
+use rdma_io_tonic::RdmaIncoming;
 
 use rdma_io_bench::common::{ServerOpts, require_read_ring};
+use rdma_io_bench::streams::{self, ApiVersion};
 use rdma_io_bench::{echo, grpc, h1};
 
 #[derive(Parser)]
@@ -19,6 +22,10 @@ struct Args {
 
     #[arg(long, default_value = "rh2")]
     mode: String,
+
+    /// RDMA byte-stream implementation (rh1, rh2 and stream-echo).
+    #[arg(long, value_enum, default_value = "v1")]
+    api_version: ApiVersion,
 
     /// RDMA transport: send-recv, read-ring, or credit-ring.
     /// Works with both rh2 and rh3 modes.
@@ -165,6 +172,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    args.api_version.validate(
+        &args.mode,
+        &args.transport,
+        args.require_mw,
+        args.ring_max_msg,
+        args.ring_queue_depth,
+    )?;
 
     // Busy-poll (`--mode echo-busy`) runs its data path on the BusyPool's pinned
     // `current_thread` runtimes, so `main` uses only a small single-threaded
@@ -204,12 +218,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// runtime.
 async fn run_arm_park(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let opts = args.server_opts();
+    if args.api_version == ApiVersion::V3 {
+        return streams::v3_server(
+            &opts,
+            &args.mode,
+            &args.transport,
+            args.in_flight,
+            args.ring_max_msg,
+            args.ring_queue_depth,
+            shutdown_signal(),
+        )
+        .await;
+    }
 
     match args.mode.as_str() {
-        "rh2" => dispatch_rh2_server(&args, &opts).await,
+        "stream-echo" | "rh1" | "rh2" => match args.transport.as_str() {
+            "send-recv" => {
+                serve_v1(
+                    &args,
+                    &opts,
+                    SendRecvConfig::stream_with_depth(args.in_flight),
+                )
+                .await
+            }
+            "read-ring" => serve_v1(&args, &opts, ring_config_read(&args)).await,
+            "credit-ring" => serve_v1(&args, &opts, ring_config_credit(&args)).await,
+            other => Err(format!("unknown RDMA stream transport: {other}").into()),
+        },
         "rh3" => dispatch_rh3_server(&args, &opts).await,
         "tcp" => grpc::run_tcp_server(&opts, shutdown_signal()).await,
-        "rh1" => dispatch_rh1_server(&args, &opts).await,
         "tcp1" => h1::run_tcp1_server(&opts, shutdown_signal()).await,
         "echo" => run_echo_server(args).await,
         other => {
@@ -298,85 +335,19 @@ async fn run_rh1_park_server(args: &Args) -> Result<(), Box<dyn std::error::Erro
     .await
 }
 
-/// Build the selected RDMA transport for `rh2` and serve gRPC.
-async fn dispatch_rh2_server(
+async fn serve_v1(
     args: &Args,
     opts: &ServerOpts,
+    builder: impl TransportBuilder,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    match args.transport.as_str() {
-        "send-recv" => {
-            grpc::run_rh2_server(
-                SendRecvConfig::stream_with_depth(args.in_flight),
-                opts,
-                &args.transport,
-                shutdown_signal(),
-            )
-            .await
-        }
-        "read-ring" => {
-            grpc::run_rh2_server(
-                ring_config_read(args),
-                opts,
-                &args.transport,
-                shutdown_signal(),
-            )
-            .await
-        }
-        "credit-ring" => {
-            grpc::run_rh2_server(
-                ring_config_credit(args),
-                opts,
-                &args.transport,
-                shutdown_signal(),
-            )
-            .await
-        }
-        other => {
-            eprintln!("Unknown transport: {other}. Supported: send-recv, read-ring, credit-ring");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Build the selected RDMA transport for `rh1` and serve HTTP/1.1.
-async fn dispatch_rh1_server(
-    args: &Args,
-    opts: &ServerOpts,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match args.transport.as_str() {
-        "send-recv" => {
-            let depth = args.in_flight.max(1);
-            h1::run_h1_server(
-                SendRecvConfig::stream_with_depth(depth),
-                opts,
-                &args.transport,
-                shutdown_signal(),
-            )
-            .await
-        }
-        "read-ring" => {
-            h1::run_h1_server(
-                ring_config_read(args),
-                opts,
-                &args.transport,
-                shutdown_signal(),
-            )
-            .await
-        }
-        "credit-ring" => {
-            h1::run_h1_server(
-                ring_config_credit(args),
-                opts,
-                &args.transport,
-                shutdown_signal(),
-            )
-            .await
-        }
-        other => {
-            eprintln!("Unknown transport: {other}. Supported: send-recv, read-ring, credit-ring");
-            std::process::exit(1);
-        }
-    }
+    let incoming = RdmaIncoming::bind(&opts.bind, builder)?;
+    eprintln!(
+        "v1 server listening on {:?} ({}/{})",
+        incoming.local_addr(),
+        args.mode,
+        args.transport
+    );
+    streams::serve(incoming, opts, &args.mode, shutdown_signal()).await
 }
 
 /// Build the selected RDMA transport for `rh3` and serve HTTP/3.

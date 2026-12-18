@@ -21,6 +21,8 @@ Compare against the kernel baseline here, not the absolute rates of the
 
 ## Workloads
 
+- [v1 vs v3 streams](stream-apis.md): repeated single-connection comparisons
+  for SEND/RECV, read-ring and credit-ring, separate from the peak scoreboard.
 - [Echo](../scenarios/echo.md): [64 B message rate](echo/message-rate-64b.md)
   including [busy-poll](echo/busy-poll.md) and [pinned park](echo/thread-per-core-park.md);
   [8 KiB bandwidth](echo/large-payload-8kib.md).

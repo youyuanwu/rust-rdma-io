@@ -79,7 +79,8 @@ traffic accordingly, particularly when pipelining multiple sends.
 [`CreditRingStream`](../../../rdma-io/src/v3/stream/credit.rs) requires Linux
 (x86-64 or AArch64), InfiniBand/RoCE immediate data and
 [coherent registered memory](ring-streams.md#receive-copy-boundary).
-RXE is the tested software backend; hardware is not yet qualified.
+Tested on RXE and [Linux MANA RoCE](ring-streams.md#copy-out-boundary);
+the provider requirements still apply.
 The stream requires an independently driven
 protocol future **in addition to** the core driver. No hidden task is
 spawned. For example, on the connecting side with Tokio:

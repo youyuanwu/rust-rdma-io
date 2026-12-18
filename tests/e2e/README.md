@@ -169,6 +169,55 @@ positional arguments, flat filenames and playbook defaults, no hardware probes
 or adaptive tuning. `just bench-report` without a directory still summarizes
 flat JSON into Markdown and HTML.
 
+### Compare the v1 and v3 stream APIs
+
+This is independent of the **bench v3** fixed-grid methodology. Deploy the same
+release build to both hosts. Each run selects **one** API on both endpoints;
+there is no mixed-version connection or wire compatibility test.
+
+The stream servers wait for connections without an idle timeout. An RDMA
+accept error ends the run instead of retrying. The [runner](playbooks/bench_run.yml)
+bounds the run, signals the server to drain after the client finishes, and
+writes result JSON only after both processes exit successfully. It collects
+the server log on failure or when `save_logs=true`.
+
+```bash
+just deploy-bench
+just run-bench mode=rh2 transport=send-recv api_version=v1 threads=1 connections=1 in_flight=8
+just run-bench mode=rh2 transport=send-recv api_version=v3 threads=1 connections=1 in_flight=8
+
+just bench-collect profile=smoke api_versions=v1,v3 transports=send-recv \
+    in_flight=8 repeats=3 duration=5 warmup=2
+```
+
+- `--api-version v1` (the binary default) uses the original async RDMA stream.
+  `v3` uses a routed CM context, one FD completion driver per process and
+  separate protocol progress tasks for rings. Bind the server to its RDMA IP.
+  Client CPU measurements include all these tasks. Both versions use the same
+  `rh2` tonic/TLS and `rh1` hyper/TLS workloads. The benchmark adapter gives
+  OpenSSL v1-style flush semantics for writes already posted to the NIC; it
+  still delegates shutdown to the underlying v3 stream. `stream-echo` compares ordered
+  bytes without TLS. It is distinct from the existing message-based `echo`.
+- Explicit `api_versions` selects `stream-echo` for the collector's `echo`
+  scenario. TCP, if requested, is measured once per coordinate, not per API.
+  Paired sweeps disable adaptive pruning. The report compares per-metric medians
+  across repeats at identical loads, not independently tuned peaks. The CSV
+  includes each sample's `api_version`. Explicit `api_version` in `run-bench`
+  adds the version to flat filenames; omitting it preserves legacy names.
+- Use `send-recv`, `read-ring` or `credit-ring`. Send/recv uses the same 64 KiB
+  pool slots and buffer counts on both APIs. V3's default QP has 16 entries per
+  direction, so deeper pools do not imply more than 16 simultaneous work requests.
+  Read-ring uses the same automatic pipeline budget. V3 credit-ring needs room
+  for both notification windows and a token, so the paired collector sets both
+  windows to 7 unless overridden. For manual credit-ring comparisons, explicitly
+  pass `ring_queue_depth=7` on both runs. No v3 support for `--require-mw`,
+  HTTP/3, pinned busy/park or raw transport echo.
+- On MANA try `transports=read-ring,credit-ring` with the same command. V3
+  uses [CM READ limits](../../docs/design/rdma-io-v3/resources.md) and
+  [acknowledged RESET](../../docs/design/rdma-io-v3/teardown.md#safe-public-reclamation)
+  when the provider lacks QP queries. A failed setup or driver shutdown is
+  **not** a valid performance result.
+
 ## Dynamic Inventory
 
 The `inventory_local.py` script reads VM IPs from libvirt DHCP leases.

@@ -1,6 +1,6 @@
 //! Owned operation descriptors. Constructing a descriptor does not post work.
 
-use super::{RdmaBuf, RdmaBufMut, RemoteAccess, RemoteRegion, buf};
+use super::{RdmaBuf, RdmaBufMut, RemoteAccess, RemoteRegion, buf, provider};
 use crate::pd::ProtectionDomain;
 use crate::wc::{WcOpcode, WorkCompletion};
 use crate::wr::{Sge, WrOpcode};
@@ -225,9 +225,7 @@ impl<B: RdmaBufMut> private::Sealed<(Result<()>, B)> for Read<B> {
 
     fn finish(mut self, completion: private::Terminal) -> (Result<()>, B) {
         let result = completion.0.and_then(|wc| {
-            if wc.opcode() != WcOpcode::RdmaRead || wc.byte_len() as usize != self.buf.capacity() {
-                return Err(Error::ConnectionFault("invalid RDMA READ completion"));
-            }
+            provider::validate_read_completion(buf::context(&self.buf), wc, self.buf.capacity())?;
             self.buf.set_len(self.buf.capacity())
         });
         (result, self.buf)

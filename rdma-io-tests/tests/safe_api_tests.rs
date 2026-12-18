@@ -450,8 +450,17 @@ async fn explicit_pair(handle: &DriverHandle) -> (QueuePair, QueuePair) {
 async fn run_v3_modes(
     case: impl AsyncFn(DriverHandle, tokio::task::JoinHandle<rdma_io::Result<()>>),
 ) {
-    require_software_rdma!();
-    let ctx = software_cm_context();
+    let ctx = match std::env::var("RDMA_V3_TEST_DEVICE") {
+        Ok(name) => rdma_io::cm::RdmaCmDeviceList::new()
+            .unwrap()
+            .context_by_name(&name)
+            .expect("RDMA_V3_TEST_DEVICE must name the routed CM device"),
+        Err(std::env::VarError::NotPresent) => {
+            require_software_rdma!();
+            software_cm_context()
+        }
+        Err(error) => panic!("invalid RDMA_V3_TEST_DEVICE: {error}"),
+    };
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
