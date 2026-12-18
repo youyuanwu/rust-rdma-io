@@ -76,7 +76,7 @@ impl Lifecycle {
 }
 
 /// An RC QP in INIT. Only receives can be posted before the CM handshake.
-#[must_use = "call connect after posting any initial receives"]
+#[must_use = "call establish after posting any initial receives"]
 pub struct PreparedQueuePair(pub(super) Endpoint);
 
 impl PreparedQueuePair {
@@ -98,16 +98,23 @@ impl PreparedQueuePair {
     }
 
     /// Initiate the connection, or accept it for a listener's incoming QP.
-    pub async fn connect(self) -> Result<QueuePair> {
-        self.0.establish(None).await?;
-        Ok(QueuePair(Arc::new(self.0)))
+    pub async fn establish(self) -> Result<QueuePair> {
+        self.establish_with_pool(None).await
     }
 
-    // Called only on a fresh QP, before any explicit receives can be posted.
-    pub(super) async fn connect_managed(mut self, config: PoolConfig) -> Result<QueuePair> {
-        let (pool, inbox) = Managed::new(self.pd(), config)?;
-        self.0.inbox = Some(inbox);
-        self.0.establish(Some(Box::new(pool))).await?;
+    // Only the one-step setup paths may supply a pool, before the QP escapes.
+    pub(super) async fn establish_with_pool(
+        mut self,
+        config: Option<PoolConfig>,
+    ) -> Result<QueuePair> {
+        let receives = if let Some(config) = config {
+            let (pool, inbox) = Managed::new(self.pd(), config)?;
+            self.0.inbox = Some(inbox);
+            Some(Box::new(pool))
+        } else {
+            None
+        };
+        self.0.establish(receives).await?;
         Ok(QueuePair(Arc::new(self.0)))
     }
 }

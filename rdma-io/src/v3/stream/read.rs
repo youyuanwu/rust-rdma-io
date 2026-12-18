@@ -134,9 +134,7 @@ impl ReadRingStream {
         config: ReadRingConfig,
     ) -> Result<(Self, ReadRingProgress)> {
         let rx = config.validate()?;
-        let prepared = driver
-            .prepare_connect_with_depths(addr, config.depths())
-            .await?;
+        let prepared = driver.prepare_connect(addr, config.depths()).await?;
         Self::establish(prepared, config, rx).await
     }
 
@@ -146,7 +144,7 @@ impl ReadRingStream {
         config: ReadRingConfig,
     ) -> Result<(Self, ReadRingProgress)> {
         let rx = config.validate()?;
-        let prepared = listener.prepare_accept_with_depths(config.depths()).await?;
+        let prepared = listener.prepare_accept(config.depths()).await?;
         Self::establish(prepared, config, rx).await
     }
 
@@ -167,7 +165,7 @@ impl ReadRingStream {
         let memory = SharedRegisteredMemory::register(prepared.pd(), config.ring_capacity)?;
         let sample = RegisteredBuf::register(prepared.pd(), vec![0; 4])?;
         let (token, receives) = prepost(&prepared, config.recv_pipeline, 32)?;
-        let qp = prepared.connect().await?;
+        let qp = prepared.establish().await?;
         if qp.capabilities()?.read_capacity == 0 {
             return Err(Error::InvalidArg(
                 "read ring requires outbound READ capacity".into(),

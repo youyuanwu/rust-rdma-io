@@ -38,7 +38,10 @@ async fn accepted_write_survives_proactive_read_rejection() {
             recv_pipeline: 5,
             ..Default::default()
         };
-        let prepared = handle.prepare_connect(listener.local_addr()).await.unwrap();
+        let prepared = handle
+            .prepare_connect(listener.local_addr(), config.depths())
+            .await
+            .unwrap();
         let submitter = prepared.0.submitter.upgrade().unwrap();
         let ((mut stream, progress), (_peer, peer_progress)) = tokio::try_join!(
             ReadRingStream::establish(prepared, config, config.validate().unwrap()),
@@ -120,7 +123,10 @@ async fn doorbell_heartbeat_and_flushed_head_preserve_final_data() {
             recv_pipeline: 3,
             ..Default::default()
         };
-        let prepared = handle.prepare_connect(listener.local_addr()).await.unwrap();
+        let prepared = handle
+            .prepare_connect(listener.local_addr(), config.depths())
+            .await
+            .unwrap();
         let submitter = prepared.0.submitter.upgrade().unwrap();
         let ((mut stream, mut progress), (mut peer, peer_progress)) = tokio::try_join!(
             ReadRingStream::establish(prepared, config, config.validate().unwrap()),

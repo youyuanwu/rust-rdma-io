@@ -211,8 +211,9 @@ just bench-collect profile=smoke api_versions=v1,v3 transports=send-recv \
   includes each sample's `api_version`. Explicit `api_version` in `run-bench`
   adds the version to flat filenames; omitting it preserves legacy names.
 - Use `send-recv`, `read-ring` or `credit-ring`. Send/recv uses the same 64 KiB
-  pool slots and buffer counts on both APIs. V3's default QP has 16 entries per
-  direction, so deeper pools do not imply more than 16 simultaneous work requests.
+  slots on both APIs: `in_flight + 1` send slots and `max(8, 2 * in_flight)`
+  receive slots per endpoint. This leaves room for another burst before the
+  driver reposts consumed receives. V3 sizes both queues to the local pools.
   Read-ring uses the same automatic pipeline budget. V3 credit-ring needs room
   for both notification windows and a token, so the paired collector sets both
   windows to 7 unless overridden. For manual credit-ring comparisons, explicitly

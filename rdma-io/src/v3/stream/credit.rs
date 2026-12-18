@@ -12,8 +12,8 @@ use futures_io::{AsyncRead, AsyncWrite};
 use super::ring::{CreditWindow, ReceiveRing, decode_credit_token, encode_credit_token};
 use super::ring_io::{Notifications, Shared, Status, exchange, flushed, post_error, prepost};
 use crate::v3::{
-    DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, RdmaBuf, RecvEvent,
-    RegisteredBufPool, RemoteRegion, SharedRegisteredMemory, Submitted, op,
+    DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths, RdmaBuf,
+    RecvEvent, RegisteredBufPool, RemoteRegion, SharedRegisteredMemory, Submitted, op,
 };
 use crate::{Error, Result};
 
@@ -87,7 +87,7 @@ impl CreditRingStream {
         config: CreditRingConfig,
     ) -> Result<(Self, CreditRingProgress)> {
         let rx = config.validate()?;
-        let prepared = driver.prepare_connect(addr).await?;
+        let prepared = driver.prepare_connect(addr, QueueDepths::default()).await?;
         Self::establish(prepared, config, rx).await
     }
 
@@ -98,7 +98,7 @@ impl CreditRingStream {
         config: CreditRingConfig,
     ) -> Result<(Self, CreditRingProgress)> {
         let rx = config.validate()?;
-        let prepared = listener.prepare_accept().await?;
+        let prepared = listener.prepare_accept(QueueDepths::default()).await?;
         Self::establish(prepared, config, rx).await
     }
 
@@ -127,7 +127,7 @@ impl CreditRingStream {
             },
         )?;
         let (token, receives) = prepost(&prepared, depth, 20)?;
-        let qp = prepared.connect().await?;
+        let qp = prepared.establish().await?;
         let grant = qp.publish_shared(memory)?;
         let bytes = encode_credit_token(grant.descriptor())?;
         let token = exchange(&qp, token, bytes).await?;

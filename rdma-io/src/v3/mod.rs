@@ -51,7 +51,10 @@ pub use buf::{
     PoolConfig, RdmaBuf, RdmaBufMut, ReceivedBuf, RegisteredBuf, RegisteredBufPool,
     RegisteredBufRanges, RegisteredSlice,
 };
-pub use driver::{CompletionMode, DriverBuilder, DriverHandle, Listener, QueueDepths, RdmaDriver};
+pub use driver::{
+    CompletionMode, ConnectionOptions, DriverBuilder, DriverHandle, Listener, QueueDepths,
+    RdmaDriver,
+};
 pub use op::{Operation, RecvEvent};
 pub use post::PostError;
 pub(crate) use provider::ProviderCache;

@@ -54,13 +54,18 @@ let client = SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).a
 let server = SendRecvStream::accept(&listener, SendRecvConfig::default()).await?;
 ```
 
-`SendRecvConfig` specifies separate local send and receive pools. The
-defaults are one send slot and eight receive slots, each 64 KiB. Each
+`SendRecvConfig` specifies separate local send and receive pools. Each
+queue reserves one entry per buffer in its pool, not the ordinary QP's
+fixed default of 16. The defaults are one send slot and eight receive
+slots, each 64 KiB. Each
 peer's send slot must fit the other's receive slot. No sizes or receive
 credits are negotiated. Preposting managed receives covers the handshake,
 not unlimited traffic. Keep reading during bidirectional writes. RXE can
 retry a SEND when no receive is ready; iWARP need not. Size and pace
-traffic accordingly, particularly when pipelining multiple sends.
+traffic accordingly. For pipelined echo at depth `D`, provision at least
+`2 * D` receives on both endpoints: the application may send the next
+window before the driver reposts the previous one. This is not flow
+control for arbitrary streams.
 
 - A scalar or vectored write copies a prefix directly into one registered
   slot. Only a posted SEND counts as accepted. A pending write retains no
