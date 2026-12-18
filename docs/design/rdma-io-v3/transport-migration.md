@@ -9,6 +9,70 @@ API, configuration, polling conventions, buffer indices, internal code and
 consumer adapters can all be discarded. No compatibility layer or parallel
 v1 implementation is required.
 
+## Public stream API
+
+Expose one concrete byte stream per protocol in `rdma_io::v3::stream`: `SendRecvStream`,
+`CreditRingStream` and `ReadRingStream`. Each implements
+`futures_io::AsyncRead` and `futures_io::AsyncWrite` directly, plus
+`tokio::io::AsyncRead` and `tokio::io::AsyncWrite` with the `tokio` feature.
+The standard I/O traits are the common abstraction. Do not introduce a
+lower transport trait, a generic stream wrapper or a protocol dispatch enum.
+
+Applications select the concrete type when connecting or accepting, using
+the caller's v3 driver and protocol-specific configuration. A consumer that
+only needs ordered bytes can be generic over `AsyncRead + AsyncWrite`.
+Applications and benchmarks that select a protocol at runtime can branch
+once at setup and pass each concrete stream to the same generic function.
+
+The stream presents ordered bytes, not message boundaries. A read can
+consume part of a received payload; retain the unread suffix for the next
+read. A write can accept a prefix that fits one protocol transfer. Neither
+operation adds framing or changes the [wire contract](#wire-contract).
+Callers needing individual SEND messages can use the v3 QP directly.
+
+Each stream owns its protocol state, flow control and progress. Share
+concrete helpers where behavior matches, such as a partial-read cursor,
+gathering vectored writes into registered buffers or computing ring padding.
+Protocol-specific owned or zero-copy methods need not share a trait. In
+particular, a ring notification alone does not establish [exclusive access
+to the announced bytes](open-questions.md#remote-memory-ownership).
+
+## Send/Recv stream
+
+[`SendRecvStream`](../../../rdma-io/src/v3/stream/send_recv.rs) uses an existing v3
+driver. Connect and accept on **different** peers, with the progress task
+running throughout:
+
+```rust
+use rdma_io::v3::stream::{SendRecvConfig, SendRecvStream};
+
+// Client
+let client = SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).await?;
+
+// Server
+let server = SendRecvStream::accept(&listener, SendRecvConfig::default()).await?;
+```
+
+`SendRecvConfig` specifies separate local send and receive pools. The
+defaults are one send slot and eight receive slots, each 64 KiB. Each
+peer's send slot must fit the other's receive slot. No sizes or receive
+credits are negotiated. Preposting managed receives covers the handshake,
+not unlimited traffic. Keep reading during bidirectional writes. RXE can
+retry a SEND when no receive is ready; iWARP need not. Size and pace
+traffic accordingly, particularly when pipelining multiple sends.
+
+- A scalar or vectored write copies a prefix directly into one registered
+  slot. Only a posted SEND counts as accepted. A pending write retains no
+  caller bytes. An empty write posts nothing.
+- Flush collects accepted SENDs, reporting completion errors. This does not
+  acknowledge application consumption. Close drains writes and disconnects
+  the whole connection; the wire format has no half-close marker.
+- Reads hold at most one partially consumed receive lease. Consuming its
+  last byte frees the slot for reposting. Empty SENDs are not EOF. Drain
+  queued payloads before reporting EOF on local close or peer disconnect.
+  The protocol cannot distinguish a peer abort from a graceful peer
+  disconnect solely from that event. Local faults are errors, not EOF.
+
 ## Wire contract
 
 The Rust API version is not a protocol version. Do not add a v3 header,
@@ -72,6 +136,9 @@ is a transport decision, independent of the caller-spawned RDMA driver.
 
 ## Acceptance criteria
 
+- Exercise all three concrete streams through the same generic I/O tests.
+  Check partial reads, writes larger than one transfer and ordered delivery
+  across transfer boundaries with both the futures and Tokio traits.
 - Implement each protocol using only public v3 operations, buffers and
   connection APIs. No transport may poll a hardware CQ or inspect private
   driver state.

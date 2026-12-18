@@ -24,7 +24,9 @@ unpublished export frees it normally. `qp.read` and
 `qp.write` use a peer's `RemoteRegion` and a byte offset, without consuming
 a peer receive. On InfiniBand/RoCE, `qp.send_with_imm` and
 `qp.write_with_imm` deliver [immediate data](operations.md#immediate-data)
-through a peer receive. Transport rewrites are pending.
+through a peer receive. The first [concrete byte stream](transport-migration.md#sendrecv-stream),
+`rdma_io::v3::stream::SendRecvStream`, uses only this public API. Both ring
+rewrites are pending.
 
 ## Library boundary
 
@@ -200,7 +202,7 @@ Verbs                post work           dispatch completions
 | [Typed submission](operations.md#typed-submission) | How can a caller post now and await the result later? |
 | [Operation ownership](operation-ownership.md) | How do the ticket and driver share an `Arc`-backed operation cell? |
 | [Shutdown and DMA reclamation](teardown.md#shutdown-api) | How do close, abort and last-handle drop affect in-flight work? |
-| [Protocol rewrites](transport-migration.md) | Which wire formats must the three protocols preserve? |
+| [Protocol rewrites](transport-migration.md) | How do the three concrete streams implement standard I/O traits and preserve their wire formats? |
 | [Registered buffers](registered-buffers.md) | How can applications encode, receive and forward data without staging copies? |
 | [Resource limits and failures](resources.md) | Which limits apply, when is capacity returned, and who sees an error? |
 | [Completion modes](completion-modes.md) | What changes between fd, busy-poll and a future hybrid mode? |

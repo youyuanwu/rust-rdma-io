@@ -42,6 +42,7 @@ mod reactor;
 mod receive;
 mod registry;
 mod remote;
+pub mod stream;
 mod submitted;
 
 pub use buf::{
