@@ -1083,7 +1083,7 @@ pub async fn run_stream_client(
     connector: impl tonic_tls::Transport<Error = rdma_io::Error>,
     opts: &ClientOpts,
     transport: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     if opts.payload == 0 || opts.in_flight == 0 || opts.connections == 0 {
         return Err("stream-echo requires nonzero payload, in-flight and connections".into());
     }
@@ -1135,11 +1135,7 @@ pub async fn run_stream_client(
     )
     .with_resource_usage(cpu, rss);
     result.api_version = Some(opts.api_version);
-    match opts.report.as_str() {
-        "json" => result.print_json(),
-        _ => result.print_text(),
-    }
-    Ok(())
+    Ok(result)
 }
 
 /// Echo loop for one accepted byte stream: read bytes, write them back.

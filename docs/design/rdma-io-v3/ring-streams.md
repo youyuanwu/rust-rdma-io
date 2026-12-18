@@ -364,8 +364,9 @@ completion modes. On Linux `7.0.0-1020-azure`, `ibverbs-providers`
 `50.0-2ubuntu0.2`, MANA loopback tests also covered bidirectional wrap and
 final drain for both rings, READ credit and export reclamation in both modes.
 Set `RDMA_V3_TEST_DEVICE` to the routed CM device name from `rdma link show`
-when running these `safe_api_tests` cases on hardware. By default the tests
-still select software devices. These tests do not prove DMA coherence or
+when running these `safe_api_tests` cases on hardware. Ring tests check the
+selected context's transport, not other installed devices. By default the
+tests still select software devices. These tests do not prove DMA coherence or
 atomicity on other systems.
 
 ### Head publication and grant release

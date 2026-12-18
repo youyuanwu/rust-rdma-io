@@ -192,7 +192,10 @@ just bench-collect profile=smoke api_versions=v1,v3 transports=send-recv \
 
 - `--api-version v1` (the binary default) uses the original async RDMA stream.
   `v3` uses a routed CM context, one FD completion driver per process and
-  separate protocol progress tasks for rings. Bind the server to its RDMA IP.
+  separate protocol progress tasks for rings. A protocol error or task panic
+  cancels the benchmark. The v3 client checks for late failures during
+  shutdown before printing its report.
+  Bind the server to its RDMA IP.
   Client CPU measurements include all these tasks. Both versions use the same
   `rh2` tonic/TLS and `rh1` hyper/TLS workloads. The benchmark adapter gives
   OpenSSL v1-style flush semantics for writes already posted to the NIC; it

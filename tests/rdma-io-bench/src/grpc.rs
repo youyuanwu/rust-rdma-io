@@ -40,14 +40,17 @@ pub async fn run_rh2_client<B>(
 where
     B: TransportBuilder,
 {
-    run_stream_client(RdmaTransport::new(builder), opts, transport_label).await
+    run_stream_client(RdmaTransport::new(builder), opts, transport_label)
+        .await?
+        .print(&opts.report);
+    Ok(())
 }
 
 pub(crate) async fn run_stream_client(
     transport: impl tonic_tls::Transport,
     opts: &ClientOpts,
     transport_label: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let uri = format!("https://{}:{}", opts.connect.ip(), opts.connect.port());
     let ssl_connector = tls_common::build_connector(&opts.cert);
 
@@ -121,7 +124,10 @@ pub async fn run_tcp_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error:
         opts.connections, uri, opts.threads
     );
 
-    run_channel_clients(opts, clients, "tcp", "tcp").await
+    run_channel_clients(opts, clients, "tcp", "tcp")
+        .await?
+        .print(&opts.report);
+    Ok(())
 }
 
 /// Shared warmup + benchmark + report loop for any tonic `Channel`-based client
@@ -131,7 +137,7 @@ async fn run_channel_clients(
     clients: Vec<GreeterClient<tonic::transport::Channel>>,
     mode: &str,
     transport: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let payload = "x".repeat(opts.payload);
 
     // Concurrent in-flight RPCs per connection. Each is an independent request
@@ -250,12 +256,7 @@ async fn run_channel_clients(
         result.api_version = Some(opts.api_version);
     }
 
-    match opts.report.as_str() {
-        "json" => result.print_json(),
-        _ => result.print_text(),
-    }
-
-    Ok(())
+    Ok(result)
 }
 
 /// RDMA HTTP/3 gRPC client (`--mode rh3`): tonic-h3 over QUIC on an RDMA UDP

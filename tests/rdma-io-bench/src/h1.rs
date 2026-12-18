@@ -61,14 +61,17 @@ pub async fn run_h1_client<B>(
 where
     B: TransportBuilder,
 {
-    run_stream_client(RdmaTransport::new(builder), opts, transport_label).await
+    run_stream_client(RdmaTransport::new(builder), opts, transport_label)
+        .await?
+        .print(&opts.report);
+    Ok(())
 }
 
 pub(crate) async fn run_stream_client(
     builder: impl tonic_tls::Transport<Error = rdma_io::Error>,
     opts: &ClientOpts,
     transport_label: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let connector = tls_common::build_connector_h1(&opts.cert);
     let addr = opts.connect;
     let uri = format!("https://{addr}").parse::<http::Uri>()?;
@@ -129,7 +132,10 @@ pub async fn run_tcp1_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error
         opts.connections, addr, opts.threads
     );
 
-    run_h1_clients(opts, senders, "tcp1", "tcp").await
+    run_h1_clients(opts, senders, "tcp1", "tcp")
+        .await?
+        .print(&opts.report);
+    Ok(())
 }
 
 /// TLS-wrap an async byte stream (RDMA or TCP), perform the OpenSSL client
@@ -175,7 +181,7 @@ async fn run_h1_clients(
     senders: Vec<H1Sender>,
     mode: &str,
     transport: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     if opts.in_flight > 1 {
         eprintln!(
             "note: {mode} (HTTP/1.1) has no request multiplexing; --in-flight {} is treated as 1 \
@@ -300,12 +306,7 @@ async fn run_h1_clients(
         result.api_version = Some(opts.api_version);
     }
 
-    match opts.report.as_str() {
-        "json" => result.print_json(),
-        _ => result.print_text(),
-    }
-
-    Ok(())
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------

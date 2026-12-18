@@ -4,7 +4,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -15,12 +15,14 @@ use rdma_io::v3::stream::{
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, Listener, QueueDepths, RdmaDriver, TokioReactor};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::server::Connected;
 
 use crate::common::{ClientOpts, ServerOpts};
 use crate::{echo, grpc, h1};
 
-type BenchResult = Result<(), Box<dyn std::error::Error>>;
+type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,24 +102,73 @@ fn credit_config(size: usize, queue: usize) -> rdma_io::Result<CreditRingConfig>
     })
 }
 
-async fn with_driver(
+struct Protocols {
+    failed: CancellationToken,
+    tasks: Mutex<Option<JoinSet<rdma_io::Result<()>>>>,
+}
+
+impl Protocols {
+    fn new() -> Self {
+        Self {
+            failed: CancellationToken::new(),
+            tasks: Mutex::new(Some(JoinSet::new())),
+        }
+    }
+
+    fn drive<S>(
+        &self,
+        (stream, progress): (
+            S,
+            impl Future<Output = rdma_io::Result<()>> + Send + 'static,
+        ),
+    ) -> rdma_io::Result<S> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let tasks = tasks.as_mut().ok_or(rdma_io::Error::ConnectionFault(
+            "benchmark stopped accepting ring tasks",
+        ))?;
+        // Tokio catches task panics. Cancel the workload on either panic or Err.
+        let cancel = self.failed.clone().drop_guard();
+        tasks.spawn(async move {
+            progress.await?;
+            cancel.disarm();
+            Ok(())
+        });
+        Ok(stream)
+    }
+
+    async fn finish(&self) -> BenchResult {
+        let mut tasks = self.tasks.lock().unwrap().take().unwrap();
+        while let Some(done) = tasks.join_next().await {
+            done??;
+        }
+        Ok(())
+    }
+}
+
+async fn with_driver<T>(
     addr: SocketAddr,
-    work: impl AsyncFnOnce(DriverHandle) -> BenchResult,
-) -> BenchResult {
+    work: impl AsyncFnOnce(DriverHandle, Arc<Protocols>) -> BenchResult<T>,
+) -> BenchResult<T> {
     let (_probe, ctx) = echo::probe_device_context(addr).await?;
     let (handle, driver) = RdmaDriver::builder()
         .reactor(TokioReactor)
         .completion_mode(CompletionMode::Fd)
         .build(ctx)?;
+    let protocols = Arc::new(Protocols::new());
     let mut progress = tokio::spawn(driver.run());
     let result = tokio::select! {
-        result = work(handle.clone()) => result,
+        result = work(handle.clone(), protocols.clone()) => result,
+        _ = protocols.failed.cancelled() => Err("v3 ring progress failed".into()),
         stopped = &mut progress => {
             stopped??;
             return Err("v3 driver stopped during benchmark".into());
         }
     };
-    handle.shutdown();
+    if result.is_err() {
+        handle.abort();
+    } else {
+        handle.shutdown();
+    }
     match tokio::time::timeout(Duration::from_secs(4), &mut progress).await {
         Ok(stopped) => stopped??,
         Err(_) => {
@@ -126,22 +177,10 @@ async fn with_driver(
             return Err("v3 driver shutdown timed out".into());
         }
     }
+    tokio::time::timeout(Duration::from_secs(4), protocols.finish())
+        .await
+        .map_err(|_| "v3 ring progress shutdown timed out")??;
     result
-}
-
-fn drive<S>(
-    (stream, progress): (
-        S,
-        impl Future<Output = rdma_io::Result<()>> + Send + 'static,
-    ),
-) -> S {
-    // A failed protocol future also faults its stream, waking pending application I/O.
-    tokio::spawn(async move {
-        if let Err(error) = progress.await {
-            tracing::warn!(%error, "v3 ring progress stopped");
-        }
-    });
-    stream
 }
 
 #[derive(Clone)]
@@ -169,7 +208,7 @@ async fn client(
     opts: &ClientOpts,
     mode: &str,
     transport: &str,
-) -> BenchResult {
+) -> BenchResult<crate::report::BenchResult> {
     match mode {
         "rh1" => h1::run_stream_client(connector, opts, transport).await,
         "rh2" => grpc::run_stream_client(connector, opts, transport).await,
@@ -186,7 +225,7 @@ pub async fn v3_client(
     queue: usize,
 ) -> BenchResult {
     let addr = opts.connect;
-    with_driver(addr, async |handle| match transport {
+    let report = with_driver(addr, async |handle, protocols| match transport {
         "send-recv" => {
             let config = send_config(opts.in_flight);
             let open = move || {
@@ -199,11 +238,8 @@ pub async fn v3_client(
             let config = read_config(size, queue, opts.in_flight);
             let open = move || {
                 let driver = handle.clone();
-                async move {
-                    ReadRingStream::connect(&driver, addr, config)
-                        .await
-                        .map(drive)
-                }
+                let protocols = protocols.clone();
+                async move { protocols.drive(ReadRingStream::connect(&driver, addr, config).await?) }
             };
             client(Connector(open), opts, mode, transport).await
         }
@@ -211,17 +247,16 @@ pub async fn v3_client(
             let config = credit_config(size, queue)?;
             let open = move || {
                 let driver = handle.clone();
-                async move {
-                    CreditRingStream::connect(&driver, addr, config)
-                        .await
-                        .map(drive)
-                }
+                let protocols = protocols.clone();
+                async move { protocols.drive(CreditRingStream::connect(&driver, addr, config).await?) }
             };
             client(Connector(open), opts, mode, transport).await
         }
         _ => Err(format!("unsupported v3 transport: {transport}").into()),
     })
-    .await
+    .await?;
+    report.print(&opts.report);
+    Ok(())
 }
 
 // Only for v3 streams: a successful write has already posted every accepted
@@ -354,7 +389,7 @@ pub async fn v3_server(
     queue: usize,
     shutdown: impl Future<Output = ()>,
 ) -> BenchResult {
-    with_driver(opts.bind, async |handle| {
+    with_driver(opts.bind, async |handle, protocols| {
         let listener = handle.listen(opts.bind).await?;
         eprintln!(
             "v3 server listening on {} ({mode}/{transport})",
@@ -370,15 +405,17 @@ pub async fn v3_server(
             }
             "read-ring" => {
                 let config = read_config(size, queue, depth);
-                let streams = incoming(listener, move |l| async move {
-                    ReadRingStream::accept(&l, config).await.map(drive)
+                let streams = incoming(listener, move |l| {
+                    let protocols = protocols.clone();
+                    async move { protocols.drive(ReadRingStream::accept(&l, config).await?) }
                 });
                 serve(streams, opts, mode, shutdown).await
             }
             "credit-ring" => {
                 let config = credit_config(size, queue)?;
-                let streams = incoming(listener, move |l| async move {
-                    CreditRingStream::accept(&l, config).await.map(drive)
+                let streams = incoming(listener, move |l| {
+                    let protocols = protocols.clone();
+                    async move { protocols.drive(CreditRingStream::accept(&l, config).await?) }
                 });
                 serve(streams, opts, mode, shutdown).await
             }
@@ -392,6 +429,39 @@ pub async fn v3_server(
 mod tests {
     use super::*;
     use tokio::io::DuplexStream;
+
+    #[tokio::test]
+    async fn protocol_panic_cancels_the_benchmark() {
+        let protocols = Protocols::new();
+        protocols
+            .drive(((), async { panic!("test ring failure") }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), protocols.failed.cancelled())
+            .await
+            .unwrap();
+        assert!(
+            protocols
+                .finish()
+                .await
+                .unwrap_err()
+                .is::<tokio::task::JoinError>()
+        );
+    }
+
+    #[tokio::test]
+    async fn late_protocol_failure_rejects_completed_measurement() {
+        let protocols = Protocols::new();
+        protocols.drive(((), async { Ok(()) })).unwrap();
+        protocols
+            .drive(((), async { Err(rdma_io::Error::ConnectionFault("late")) }))
+            .unwrap();
+        let result = protocols.finish().await;
+        assert!(protocols.failed.is_cancelled());
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<rdma_io::Error>(),
+            Some(rdma_io::Error::ConnectionFault("late"))
+        ));
+    }
 
     #[test]
     fn reject_invalid_v3_ring_settings_before_listening() {

@@ -291,8 +291,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .await
                 }
-                _ => Err("stream-echo requires an RDMA stream transport".into()),
-            }
+                _ => return Err("stream-echo requires an RDMA stream transport".into()),
+            }?
+            .print(&opts.report);
+            Ok(())
         }
         "rh2" => dispatch_rh2(&args, &opts).await,
         "rh3" => dispatch_rh3(&args, &opts).await,
