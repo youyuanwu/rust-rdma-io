@@ -14,6 +14,8 @@ use rdma_io::v3::{
 use rdma_io::wc::WorkCompletion;
 use rdma_io::wr::QpType;
 use rdma_io_tests::require_software_rdma;
+use rdma_io_tests::test_helpers::retry_addr_in_use;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -203,21 +205,13 @@ fn software_cm_context() -> Arc<device::Context> {
 async fn listen_v3(handle: &DriverHandle) -> rdma_io::v3::Listener {
     use rdma_io_tests::test_helpers::bind_addr;
 
-    // SIW can select an ephemeral port still being released by a prior test.
-    let mut attempt = 1;
-    loop {
-        match handle.listen(bind_addr()).await {
-            Ok(listener) => return listener,
-            Err(rdma_io::Error::Verbs(error))
-                if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 5 =>
-            {
-                tracing::warn!(attempt, %error, "retrying CM listener bind");
-                tokio::time::sleep(Duration::from_millis(100 * attempt)).await;
-                attempt += 1;
-            }
-            Err(error) => panic!("CM listener bind failed: {error}"),
-        }
-    }
+    retry_addr_in_use("v3 listener bind", || handle.listen(bind_addr()))
+        .await
+        .expect("CM listener bind failed")
+}
+
+async fn connect_v3(handle: &DriverHandle, addr: SocketAddr) -> rdma_io::Result<QueuePair> {
+    retry_addr_in_use("v3 connect", || handle.connect(addr)).await
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
@@ -238,16 +232,20 @@ async fn safe_v3_cm_send_recv_echo() {
             let progress = tokio::spawn(driver.run());
             let listener = listen_v3(&handle).await;
             let addr = connect_addr_for(Some(listener.local_addr()));
-            let client = handle.prepare_connect(addr).await.unwrap();
-            let response = RegisteredBuf::register(client.pd(), vec![0; 64]).unwrap();
-            let response = client.try_submit(op::Recv::new(response)).unwrap();
+            let outgoing = retry_addr_in_use("v3 preposted connect", || async {
+                let client = handle.prepare_connect(addr).await?;
+                let response = RegisteredBuf::register(client.pd(), vec![0; 64])?;
+                let response = client.try_submit(op::Recv::new(response)).unwrap();
+                Ok((client.connect().await?, response))
+            });
             let incoming = async {
                 let server = listener.prepare_accept().await?;
                 let request = RegisteredBuf::register(server.pd(), vec![0; 64])?;
                 let request = server.try_submit(op::Recv::new(request)).unwrap();
                 Ok::<_, rdma_io::Error>((server.connect().await?, request))
             };
-            let (client, (server, request)) = tokio::try_join!(client.connect(), incoming).unwrap();
+            let ((client, response), (server, request)) =
+                tokio::try_join!(outgoing, incoming).unwrap();
             assert!(matches!(
                 client.recv().await,
                 Err(rdma_io::Error::InvalidArg(_))
@@ -270,7 +268,8 @@ async fn safe_v3_cm_send_recv_echo() {
             assert_eq!(reply.as_slice(), b"ping");
 
             // Keep a second connection live through the first one's disconnect.
-            let (other, peer) = tokio::try_join!(handle.connect(addr), listener.accept()).unwrap();
+            let (other, peer) =
+                tokio::try_join!(connect_v3(&handle, addr), listener.accept()).unwrap();
             drop(listener);
             let (closed, observed) = tokio::join!(client.close(), server.closed());
             closed.unwrap();
@@ -336,8 +335,11 @@ async fn safe_v3_busy_close_delivers_receives_beyond_one_batch() {
                     buffer_size: 8,
                 };
                 pairs.push(
-                    tokio::try_join!(tx.connect(addr), listener.accept_with_receive_pool(config),)
-                        .unwrap(),
+                    tokio::try_join!(
+                        connect_v3(&tx, addr),
+                        listener.accept_with_receive_pool(config),
+                    )
+                    .unwrap(),
                 );
             }
             pairs
@@ -393,7 +395,7 @@ async fn safe_v3_driver_abort_overrides_pending_disconnect() {
                 .unwrap();
             let mut progress = std::pin::pin!(driver.run());
             let setup =
-                async { tokio::try_join!(handle.connect(addr), listener.accept()).unwrap() };
+                async { tokio::try_join!(connect_v3(&handle, addr), listener.accept()).unwrap() };
             let (client, remote) = tokio::select! {
                 exit = &mut progress => panic!("client driver exited: {exit:?}"),
                 pair = setup => pair,
@@ -430,7 +432,8 @@ async fn managed_pair(
         buffer_count,
     };
     tokio::try_join!(
-        handle.connect_with_receive_pool(addr, config(client)),
+        retry_addr_in_use("v3 managed connect", || handle
+            .connect_with_receive_pool(addr, config(client))),
         listener.accept_with_receive_pool(config(server)),
     )
     .unwrap()
@@ -441,7 +444,7 @@ async fn explicit_pair(handle: &DriverHandle) -> (QueuePair, QueuePair) {
 
     let listener = listen_v3(handle).await;
     let addr = connect_addr_for(Some(listener.local_addr()));
-    tokio::try_join!(handle.connect(addr), listener.accept()).unwrap()
+    tokio::try_join!(connect_v3(handle, addr), listener.accept()).unwrap()
 }
 
 async fn run_v3_modes(
@@ -504,7 +507,9 @@ async fn safe_v3_stream_plain_send_wire_and_cancellation() {
             },
         };
         let (mut stream, peer) = tokio::try_join!(
-            SendRecvStream::connect(&handle, addr, config),
+            retry_addr_in_use("v3 stream connect", || SendRecvStream::connect(
+                &handle, addr, config
+            )),
             listener.accept()
         )
         .unwrap();
@@ -576,7 +581,9 @@ async fn safe_v3_stream_bidirectional_backpressure() {
             },
         };
         let (client, server) = tokio::try_join!(
-            SendRecvStream::connect(&handle, addr, config),
+            retry_addr_in_use("v3 stream connect", || SendRecvStream::connect(
+                &handle, addr, config
+            )),
             SendRecvStream::accept(&listener, config),
         )
         .unwrap();
@@ -628,7 +635,9 @@ async fn safe_v3_stream_receiver_not_ready() {
             ..Default::default()
         };
         let (mut stream, peer) = tokio::try_join!(
-            SendRecvStream::connect(&handle, addr, config),
+            retry_addr_in_use("v3 stream connect", || SendRecvStream::connect(
+                &handle, addr, config
+            )),
             listener.accept(),
         )
         .unwrap();
@@ -666,7 +675,7 @@ async fn safe_v3_stream_setup_and_abort() {
         ));
         let (mut stream, _peer) = tokio::try_join!(
             SendRecvStream::accept(&listener, SendRecvConfig::default()),
-            handle.connect(addr),
+            connect_v3(&handle, addr),
         )
         .unwrap();
         handle.abort();
@@ -1094,7 +1103,10 @@ async fn safe_v3_ring_progress_drop_and_setup_limits() {
             ..config
         };
         assert!(matches!(
-            CreditRingStream::connect(&handle, addr, too_deep).await,
+            retry_addr_in_use("v3 credit-ring connect", || CreditRingStream::connect(
+                &handle, addr, too_deep
+            ))
+            .await,
             Err(rdma_io::Error::InvalidArg(_))
         ));
         let read = ReadRingConfig::default();
@@ -1119,11 +1131,17 @@ async fn safe_v3_ring_progress_drop_and_setup_limits() {
             .starts_with("siw")
         {
             assert!(matches!(
-                CreditRingStream::connect(&handle, addr, config).await,
+                retry_addr_in_use("v3 credit-ring connect", || CreditRingStream::connect(
+                    &handle, addr, config
+                ))
+                .await,
                 Err(rdma_io::Error::InvalidArg(_))
             ));
             assert!(matches!(
-                ReadRingStream::connect(&handle, addr, read).await,
+                retry_addr_in_use("v3 read-ring connect", || ReadRingStream::connect(
+                    &handle, addr, read
+                ))
+                .await,
                 Err(rdma_io::Error::InvalidArg(_))
             ));
         } else {
@@ -1255,7 +1273,7 @@ async fn safe_v3_immediate_messages_and_doorbells() {
             buffer_count: 1,
         };
         let (client, server) = tokio::try_join!(
-            handle.connect(addr),
+            connect_v3(&handle, addr),
             listener.accept_with_receive_pool(pool)
         )
         .unwrap();

@@ -133,6 +133,25 @@ pub mod test_helpers {
         matches!(err, rdma_io::Error::Verbs(io) if io.raw_os_error() == Some(98))
     }
 
+    /// SIW releases CM ports asynchronously on both sides of a connection.
+    /// Start a fresh setup attempt each time; never retry application I/O.
+    pub async fn retry_addr_in_use<T, F: Future<Output = rdma_io::Result<T>>>(
+        operation: &str,
+        mut setup: impl FnMut() -> F,
+    ) -> rdma_io::Result<T> {
+        let mut attempt = 1;
+        loop {
+            match setup().await {
+                Err(error) if is_addr_in_use(&error) && attempt < 5 => {
+                    tracing::warn!(operation, attempt, %error, "CM port in use, retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Number of attempts used for transient software-RDMA CM handshakes.
     ///
     /// siw can take noticeably longer than rxe to settle after a rejected
@@ -256,24 +275,9 @@ pub mod test_helpers {
     pub async fn bind_listener_with_retry() -> rdma_io::async_cm::AsyncCmListener {
         use rdma_io::async_cm::AsyncCmListener;
         let addr = bind_addr();
-        let mut last_err = None;
-        for attempt in 0u64..5 {
-            match AsyncCmListener::bind(&addr) {
-                Ok(l) => return l,
-                Err(e) => {
-                    if is_addr_in_use(&e) && attempt < 4 {
-                        tracing::warn!("bind attempt {attempt} EADDRINUSE, retrying...");
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1)))
-                            .await;
-                        last_err = Some(e);
-                        continue;
-                    }
-
-                    panic!("listener bind failed: {e}");
-                }
-            }
-        }
-        panic!("listener bind failed after 5 attempts: {last_err:?}");
+        retry_addr_in_use("listener bind", || async { AsyncCmListener::bind(&addr) })
+            .await
+            .expect("listener bind failed")
     }
 
     /// Connect a [`TransportBuilder`] client to `addr`, retrying on `EADDRINUSE`.
@@ -285,23 +289,9 @@ pub mod test_helpers {
     where
         B: rdma_io::transport::TransportBuilder,
     {
-        let mut last_err = None;
-        for attempt in 0u64..5 {
-            match builder.connect(addr).await {
-                Ok(t) => return t,
-                Err(e) => {
-                    if is_addr_in_use(&e) && attempt < 4 {
-                        tracing::warn!("connect attempt {attempt} EADDRINUSE, retrying...");
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1)))
-                            .await;
-                        last_err = Some(e);
-                        continue;
-                    }
-                    panic!("connect failed: {e}");
-                }
-            }
-        }
-        panic!("connect failed after 5 attempts: {last_err:?}");
+        retry_addr_in_use("connect", || builder.connect(addr))
+            .await
+            .expect("connect failed")
     }
 
     /// Create an [`AsyncCmId`] client, resolve address+route, retrying on
@@ -315,30 +305,14 @@ pub mod test_helpers {
     ) -> rdma_io::async_cm::AsyncCmId {
         use rdma_io::async_cm::AsyncCmId;
         use rdma_io::cm::PortSpace;
-        let mut last_err = None;
-        for attempt in 0u64..5 {
-            let cm = AsyncCmId::new(PortSpace::Tcp).unwrap();
-            let resolved = async {
-                cm.resolve_addr(None, connect_addr, 2000).await?;
-                cm.resolve_route(2000).await?;
-                Ok::<(), rdma_io::Error>(())
-            }
-            .await;
-            match resolved {
-                Ok(()) => return cm,
-                Err(e) => {
-                    if is_addr_in_use(&e) && attempt < 4 {
-                        tracing::warn!("client resolve attempt {attempt} EADDRINUSE, retrying...");
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1)))
-                            .await;
-                        last_err = Some(e);
-                        continue;
-                    }
-                    panic!("client resolve failed: {e}");
-                }
-            }
-        }
-        panic!("client resolve failed after 5 attempts: {last_err:?}");
+        retry_addr_in_use("client resolve", || async {
+            let cm = AsyncCmId::new(PortSpace::Tcp)?;
+            cm.resolve_addr(None, connect_addr, 2000).await?;
+            cm.resolve_route(2000).await?;
+            Ok(cm)
+        })
+        .await
+        .expect("client resolve failed")
     }
 
     /// Establish a client [`AsyncCmId`] connection, retrying the entire
@@ -481,7 +455,25 @@ pub mod test_helpers {
 
 #[cfg(test)]
 mod tests {
-    use super::test_helpers::{enforce_software_rdma_requirement, is_transient_cm_error};
+    use super::test_helpers::{
+        enforce_software_rdma_requirement, is_transient_cm_error, retry_addr_in_use,
+    };
+
+    #[tokio::test]
+    async fn port_retry_restarts_setup_only_for_addr_in_use() {
+        let mut attempts = 0;
+        let result = retry_addr_in_use("client connect", || {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(98).into()),
+                2 => Err(std::io::Error::from_raw_os_error(22).into()),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        assert!(matches!(result, Err(rdma_io::Error::Verbs(e)) if e.raw_os_error() == Some(22)));
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     #[should_panic(expected = "RDMA_REQUIRE_PROVIDER=1")]
