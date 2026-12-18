@@ -253,10 +253,20 @@ local retirement. For connections with grants it issues a standard verbs
 transition and checks the resulting state: RESET on InfiniBand/RoCE,
 ERR on iWARP. Selection uses the actual transport, not a provider name or
 vendor ID. This happens once for all grants, never on the payload path.
-Unknown transports fail publication; a failed transition or query prevents
-release. The [CM QP owner](../../../rdma-io/src/v3/cm.rs) signals successful
+Unknown transports fail publication. Failed transitions, mismatched states
+and query errors prevent release, with one exception for unsupported state
+queries described below. The [CM QP owner](../../../rdma-io/src/v3/cm.rs) signals successful
 retirement only after its QP destructor runs. Removing a CQ route is too
 early: a posting thread may still hold the last strong reference.
+
+**Linux MANA RoCE:** the [provider](../../../rdma-io/src/v3/provider.rs)
+accepts one exception for a CM-managed RC QP on device `1414:0003`: a
+successful explicit RESET suffices if and only if the subsequent state
+query returns `EOPNOTSUPP`. The [userspace provider](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/providers/mana/qp.c#L521-L547)
+submits the change to the [kernel and hardware](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/hw/mana/qp.c#L724-L806)
+before updating its cache. This relies on the acknowledged transition, not
+the cached state. It does not replace the local drain, QP destruction or
+successful MR deregistration. Unidentified devices still fail closed.
 
 **Linux provider assumption.** The sole QP must stop admitting remote
 requests, and the provider must finish accesses before releasing registered

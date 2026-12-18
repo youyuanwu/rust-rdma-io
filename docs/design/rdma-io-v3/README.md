@@ -254,7 +254,10 @@ with an externally spawned task in both modes. The latter also verifies that
 shutdown flushes an unmatched receive before the task exits.
 `cargo test -p rdma-io-tests --test safe_api_tests safe_v3_`
 exercises the public CM handshake, preposted receives, echo, disconnect
-isolation and abort in both modes on SIW or RXE. The managed echo test
+isolation and abort in both modes on SIW or RXE by default. Set
+`RDMA_V3_TEST_DEVICE` to select an exact CM device for all `safe_v3_` tests.
+An unknown name fails the test. Tests requiring InfiniBand or RoCE check
+only the selected device's transport. The managed echo test
 also checks cancellation, FIFO delivery and reuse of a single receive slot
 after forwarding. The export test checks registration lifetime across driver
 shutdown and recovery of the original allocation when no peer used the key.

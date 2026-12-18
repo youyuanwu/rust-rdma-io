@@ -67,7 +67,11 @@ belong to the protocol.
 
 `read` and `write` take a `RemoteRegion` and a byte offset. READ fills
 the entire writable view and sets the payload length to capacity only on
-a matching successful completion with the requested byte count. Use a slice
+a matching successful READ completion. The byte count must match the posted
+length, except that [Linux MANA](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/providers/mana/cq.c#L105-L122)
+only writes `byte_len` for receives. The driver clears that field between
+uses of a batch slot. For MANA RoCE only, a zero count on a successful RC
+READ means the full posted length. A nonzero mismatch is still an error. Use a slice
 to request fewer bytes. Empty READ destinations are rejected: SIW uses the
 first destination SGE even when none was supplied. WRITE uses only the
 readable payload. Neither operation consumes a peer receive.

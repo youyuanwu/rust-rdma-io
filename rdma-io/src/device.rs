@@ -95,6 +95,7 @@ impl Device {
         Ok(Context {
             inner: ctx,
             ownership: ContextOwnership::Owned,
+            provider: Default::default(),
         })
     }
 
@@ -111,6 +112,7 @@ impl Device {
 pub struct Context {
     pub(crate) inner: *mut ibv_context,
     ownership: ContextOwnership,
+    pub(crate) provider: crate::v3::ProviderCache,
 }
 
 pub(crate) trait ContextAnchor: Send + Sync {}
@@ -152,6 +154,7 @@ impl Context {
     pub unsafe fn from_raw(ctx: *mut ibv_context, owned: bool) -> Self {
         Self {
             inner: ctx,
+            provider: Default::default(),
             ownership: if owned {
                 ContextOwnership::Owned
             } else {
@@ -171,6 +174,7 @@ impl Context {
         Self {
             inner: ctx,
             ownership: ContextOwnership::Anchored(anchor),
+            provider: Default::default(),
         }
     }
 

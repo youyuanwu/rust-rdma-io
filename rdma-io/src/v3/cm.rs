@@ -7,7 +7,8 @@ use std::task::{Context, Poll};
 
 use futures::channel::oneshot;
 
-use super::{CloseReason, FdNotifier, Reactor};
+use super::post::Submitter;
+use super::{CloseReason, FdNotifier, Reactor, provider};
 use crate::cm::{CmEventType as Event, CmId, CmQueuePair, ConnParam, EventChannel, PortSpace};
 use crate::cq::CompletionQueue;
 use crate::device;
@@ -53,24 +54,8 @@ impl VerbsQp {
         }
     }
 
-    pub(super) fn read_limit(&self) -> Result<u8> {
-        use rdma_io_sys::{IBV_QP_MAX_QP_RD_ATOMIC, ibv_qp_attr, ibv_qp_init_attr, ibv_query_qp};
-
-        let mut attr = ibv_qp_attr::default();
-        let mut init = ibv_qp_init_attr::default();
-        // SAFETY: the established QP and both output structs live through the call.
-        let ret = unsafe {
-            ibv_query_qp(
-                self.as_raw(),
-                &mut attr,
-                IBV_QP_MAX_QP_RD_ATOMIC as i32,
-                &mut init,
-            )
-        };
-        if ret != 0 {
-            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
-        }
-        Ok(attr.max_rd_atomic.min(ConnParam::default().initiator_depth))
+    fn read_limit(&self, id: &CmId) -> Result<u8> {
+        provider::for_context(self.pd().context()).query_read_depth(self, id)
     }
 
     pub(super) fn cqs(&self) -> (&Arc<CompletionQueue>, &Arc<CompletionQueue>) {
@@ -102,20 +87,7 @@ impl VerbsQp {
         if ret != 0 {
             return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
         }
-        let mut actual = ibv_qp_attr::default();
-        let mut init = ibv_qp_init_attr::default();
-        // SAFETY: the same QP is live and both output structures are writable.
-        let ret =
-            unsafe { ibv_query_qp(self.as_raw(), &mut actual, IBV_QP_STATE as i32, &mut init) };
-        if ret != 0 {
-            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
-        }
-        if actual.qp_state != state {
-            return Err(Error::ConnectionFault(
-                "provider did not stop the responder",
-            ));
-        }
-        Ok(())
+        provider::verify_transition(self, state)
     }
 }
 
@@ -266,7 +238,11 @@ enum Phase {
 }
 
 impl Phase {
-    fn on_event(&mut self, event: Result<Notification>) -> Option<CloseReason> {
+    fn on_event(
+        &mut self,
+        event: Result<Notification>,
+        established: impl FnOnce(),
+    ) -> Option<CloseReason> {
         let phase = std::mem::replace(self, Phase::Terminal);
         let reason = match &event {
             Ok(e) if e.kind == Event::DeviceRemoval => CloseReason::DeviceFailure,
@@ -284,6 +260,7 @@ impl Phase {
             let result = event.and_then(|e| e.check(Event::Established));
             if result.is_ok() {
                 *self = Phase::Established;
+                established();
                 let _ = reply.send(result);
                 return None;
             }
@@ -354,14 +331,25 @@ impl<N: FdNotifier> Connection<N> {
         Ok(())
     }
 
-    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Option<CloseReason> {
+    pub(super) fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        qp: &Submitter<VerbsQp>,
+    ) -> Option<CloseReason> {
         if matches!(self.phase, Phase::Terminal | Phase::PeerDisconnected) {
             return None;
         }
         let Poll::Ready(event) = self.source.poll_event(cx) else {
             return None;
         };
-        let reason = self.phase.on_event(event);
+        let reason = self
+            .phase
+            .on_event(event, || match qp.qp.read_limit(&self.source.owner.id) {
+                Ok(limit) => qp.registry.set_read_limit(limit),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot determine QP READ depth; disabling READ")
+                }
+            });
         if reason.is_none() {
             // Recheck for a disconnect already queued on this same edge.
             cx.waker().wake_by_ref();
@@ -418,15 +406,20 @@ mod tests {
     fn handshake_and_disconnect_are_distinct_transitions() {
         let (reply, mut established) = oneshot::channel();
         let mut phase = Phase::Establishing(reply);
-        assert_eq!(phase.on_event(event(Event::Established, 0)), None);
+        let mut initialized = false;
+        assert_eq!(
+            phase.on_event(event(Event::Established, 0), || initialized = true),
+            None
+        );
+        assert!(initialized);
         assert!(matches!(established.try_recv(), Ok(Some(Ok(())))));
         assert_eq!(
-            phase.on_event(event(Event::Disconnected, 0)),
+            phase.on_event(event(Event::Disconnected, 0), || unreachable!()),
             Some(CloseReason::PeerDisconnected)
         );
         let mut local = Phase::Disconnecting;
         assert_eq!(
-            local.on_event(event(Event::Disconnected, 0)),
+            local.on_event(event(Event::Disconnected, 0), || unreachable!()),
             Some(CloseReason::LocalClose)
         );
         assert!(matches!(local, Phase::Terminal));
@@ -441,7 +434,10 @@ mod tests {
         ] {
             let (reply, mut established) = oneshot::channel();
             let mut phase = Phase::Establishing(reply);
-            assert_eq!(phase.on_event(event(kind, status)), Some(reason));
+            assert_eq!(
+                phase.on_event(event(kind, status), || unreachable!()),
+                Some(reason)
+            );
             assert!(matches!(established.try_recv(), Ok(Some(Err(_)))));
             assert!(matches!(phase, Phase::Terminal));
         }

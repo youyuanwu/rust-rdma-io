@@ -120,10 +120,39 @@ fn safe_mr_owned() {
     assert_eq!(mr.as_slice()[0], 42);
 }
 
+macro_rules! require_v3_device {
+    () => {{
+        let requested = match std::env::var("RDMA_V3_TEST_DEVICE") {
+            Ok(name) => Some(name),
+            Err(std::env::VarError::NotPresent) => {
+                require_software_rdma!();
+                None
+            }
+            Err(error) => panic!("invalid RDMA_V3_TEST_DEVICE: {error}"),
+        };
+        let devices = rdma_io::cm::RdmaCmDeviceList::new().unwrap();
+        let name = requested.unwrap_or_else(|| {
+            devices
+                .device_names()
+                .into_iter()
+                .find(|name| name.starts_with("siw") || name.starts_with("rxe"))
+                .expect("software CM context")
+        });
+        devices.context_by_name(&name).expect("v3 CM device")
+    }};
+    (ib) => {{
+        let ctx = require_v3_device!();
+        if ctx.transport_type() != Some(rdma_io_sys::IBV_TRANSPORT_IB) {
+            tracing::warn!("SKIPPED: test requires InfiniBand or RoCE on the selected device");
+            return;
+        }
+        ctx
+    }};
+}
+
 #[test_log::test]
 fn safe_v3_registered_buffers() {
-    // Local registration needs no loopback connection and also works on hardware.
-    let pd = require_rdma_device().alloc_pd().unwrap();
+    let pd = require_v3_device!().alloc_pd().unwrap();
     let mut bytes = Vec::with_capacity(4096);
     bytes.extend_from_slice(b"hello");
     let address = bytes.as_ptr();
@@ -162,7 +191,7 @@ fn safe_v3_registered_buffers() {
 
 #[test_log::test]
 fn safe_v3_view_holds_slot_and_preserves_parent_length() {
-    let pd = require_rdma_device().alloc_pd().unwrap();
+    let pd = require_v3_device!().alloc_pd().unwrap();
     let pool = RegisteredBufPool::new(
         &pd,
         PoolConfig {
@@ -192,16 +221,6 @@ fn safe_v3_view_holds_slot_and_preserves_parent_length() {
     assert_eq!(next.capacity(), 8);
 }
 
-fn software_cm_context() -> Arc<device::Context> {
-    let devices = rdma_io::cm::RdmaCmDeviceList::new().unwrap();
-    let name = devices
-        .device_names()
-        .into_iter()
-        .find(|name| name.starts_with("siw") || name.starts_with("rxe"))
-        .expect("software CM context");
-    devices.context_by_name(&name).unwrap()
-}
-
 async fn listen_v3(handle: &DriverHandle) -> rdma_io::v3::Listener {
     use rdma_io_tests::test_helpers::bind_addr;
 
@@ -220,8 +239,7 @@ async fn safe_v3_cm_send_recv_echo() {
     use rdma_io::v3::{CloseReason, PostError, RecvEvent, op};
     use rdma_io_tests::test_helpers::connect_addr_for;
 
-    require_software_rdma!();
-    let ctx = software_cm_context();
+    let ctx = require_v3_device!();
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
@@ -311,8 +329,7 @@ async fn safe_v3_cm_send_recv_echo() {
 async fn safe_v3_busy_close_delivers_receives_beyond_one_batch() {
     use rdma_io_tests::test_helpers::connect_addr_for;
 
-    require_software_rdma!();
-    let ctx = software_cm_context();
+    let ctx = require_v3_device!();
     tokio::time::timeout(Duration::from_secs(10), async {
         let (tx, sender) = RdmaDriver::builder()
             .reactor(TokioReactor)
@@ -377,8 +394,7 @@ async fn safe_v3_driver_abort_overrides_pending_disconnect() {
     use rdma_io::v3::CloseReason;
     use rdma_io_tests::test_helpers::connect_addr_for;
 
-    require_software_rdma!();
-    let ctx = software_cm_context();
+    let ctx = require_v3_device!();
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (peer, server) = RdmaDriver::builder()
@@ -448,10 +464,9 @@ async fn explicit_pair(handle: &DriverHandle) -> (QueuePair, QueuePair) {
 }
 
 async fn run_v3_modes(
+    ctx: Arc<device::Context>,
     case: impl AsyncFn(DriverHandle, tokio::task::JoinHandle<rdma_io::Result<()>>),
 ) {
-    require_software_rdma!();
-    let ctx = software_cm_context();
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
@@ -470,7 +485,7 @@ async fn run_v3_modes(
 async fn safe_v3_managed_disconnect_preserves_final_message() {
     use rdma_io::v3::CloseReason;
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let (sender, receiver) = managed_pair(&handle, 2, 2).await;
         let buf = RegisteredBuf::register(sender.pd(), b"last".to_vec()).unwrap();
         sender.send(buf).await.0.unwrap();
@@ -492,7 +507,7 @@ async fn safe_v3_stream_plain_send_wire_and_cancellation() {
     use std::io::IoSlice;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let pool = PoolConfig {
@@ -567,7 +582,7 @@ async fn safe_v3_stream_bidirectional_backpressure() {
     use futures_util::io::{AsyncReadExt, AsyncWriteExt};
     use rdma_io_tests::test_helpers::connect_addr_for;
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let config = SendRecvConfig {
@@ -623,8 +638,7 @@ async fn safe_v3_stream_receiver_not_ready() {
     use tokio::io::AsyncWriteExt;
 
     // iWARP doesn't guarantee retry when the peer has no receive posted.
-    rdma_io_tests::require_no_iwarp!();
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let config = SendRecvConfig {
@@ -664,7 +678,7 @@ async fn safe_v3_stream_setup_and_abort() {
     use rdma_io_tests::test_helpers::connect_addr_for;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let mut invalid = SendRecvConfig::default();
@@ -692,8 +706,7 @@ async fn safe_v3_read_ring_concurrent_writes_wrap_and_final_drain() {
     use futures_util::io::{AsyncReadExt, AsyncWriteExt};
     use rdma_io_tests::test_helpers::connect_addr_for;
 
-    rdma_io_tests::require_no_iwarp!();
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let a = ReadRingConfig {
@@ -758,8 +771,7 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
     use std::io::IoSlice;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    rdma_io_tests::require_no_iwarp!();
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let config = ReadRingConfig {
@@ -875,8 +887,7 @@ async fn safe_v3_credit_ring_bidirectional_wrap_and_final_drain() {
     use futures_util::io::{AsyncReadExt, AsyncWriteExt};
     use rdma_io_tests::test_helpers::connect_addr_for;
 
-    rdma_io_tests::require_no_iwarp!();
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let a = CreditRingConfig {
@@ -938,8 +949,7 @@ async fn safe_v3_credit_ring_raw_peer_and_cancellation() {
     use std::io::IoSlice;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    rdma_io_tests::require_no_iwarp!();
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let config = CreditRingConfig {
@@ -1042,8 +1052,7 @@ async fn safe_v3_ring_caller_timeout_and_invalid_token() {
     use rdma_io::v3::op;
     use rdma_io_tests::test_helpers::connect_addr_for;
 
-    rdma_io_tests::require_no_iwarp!();
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         for (token_size, reply) in [(20, false), (20, true), (32, false), (32, true)] {
@@ -1093,7 +1102,9 @@ async fn safe_v3_ring_progress_drop_and_setup_limits() {
     use rdma_io_tests::test_helpers::connect_addr_for;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    run_v3_modes(async |handle, progress| {
+    let ctx = require_v3_device!();
+    let immediate = ctx.transport_type() == Some(rdma_io_sys::IBV_TRANSPORT_IB);
+    run_v3_modes(ctx, async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let config = CreditRingConfig::default();
@@ -1125,11 +1136,7 @@ async fn safe_v3_ring_progress_drop_and_setup_limits() {
                 Err(rdma_io::Error::InvalidArg(_))
             ));
         }
-        if software_cm_context()
-            .device_name()
-            .unwrap()
-            .starts_with("siw")
-        {
+        if !immediate {
             assert!(matches!(
                 retry_addr_in_use("v3 credit-ring connect", || CreditRingStream::connect(
                     &handle, addr, config
@@ -1181,8 +1188,7 @@ async fn safe_v3_ring_wire_and_credit_return() {
     };
     use rdma_io::v3::{RecvEvent, SharedRegisteredMemory, op};
 
-    rdma_io_tests::require_no_iwarp!();
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let (writer, owner) = explicit_pair(&handle).await;
         let foreign = SharedRegisteredMemory::register(writer.pd(), 16).unwrap();
         assert!(owner.publish_shared(foreign).is_err());
@@ -1265,7 +1271,7 @@ async fn safe_v3_immediate_messages_and_doorbells() {
     use rdma_io::v3::{PostError, RecvEvent, RemoteAccess, op};
     use rdma_io_tests::test_helpers::connect_addr_for;
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         let pool = PoolConfig {
@@ -1290,17 +1296,11 @@ async fn safe_v3_immediate_messages_and_doorbells() {
         let dst = RegisteredBuf::register(client.pd(), vec![0; 8]).unwrap();
         let receive = client.try_submit(op::Recv::new(dst)).unwrap();
         let message = op::Send::with_imm(data, 0x80ab_1200);
-        let expected = if client
-            .pd()
-            .context()
-            .device_name()
-            .unwrap()
-            .starts_with("siw")
-        {
+        let expected = if !server.capabilities().unwrap().immediate_data {
             let Err(PostError::Rejected(Error::InvalidArg(_), message)) =
                 server.try_submit(message)
             else {
-                panic!("SIW must reject SEND_WITH_IMM before posting");
+                panic!("unsupported SEND_WITH_IMM must be rejected before posting");
             };
             let (result, ()) = server.write_with_imm((), remote, 0, 0).await;
             assert!(matches!(result, Err(Error::InvalidArg(_))));
@@ -1376,7 +1376,7 @@ async fn safe_v3_one_sided_views_and_read_credit() {
     use rdma_io::Error;
     use rdma_io::v3::{PostError, RemoteAccess, RemoteRegion, op};
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let (client, server) = explicit_pair(&handle).await;
         let export = server
             .export(b"abcdefgh".to_vec(), RemoteAccess::ReadWrite)
@@ -1451,7 +1451,7 @@ async fn safe_v3_one_sided_views_and_read_credit() {
 async fn safe_v3_revoked_registration_fails_only_its_connection() {
     use rdma_io::v3::{RemoteAccess, RemoteRegion, op};
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let (reader, owner) = explicit_pair(&handle).await;
         let (other, peer) = explicit_pair(&handle).await;
 
@@ -1482,16 +1482,12 @@ async fn safe_v3_revoked_registration_fails_only_its_connection() {
         let Err(rdma_io::Error::WorkCompletion { status, .. }) = result else {
             panic!("expected a failed READ completion after revocation: {result:?}");
         };
-        // SIW can terminate the connection and flush the READ instead
+        // iWARP can terminate the connection and flush the READ instead
         // of delivering a remote-access error to the requester.
         assert!(
             status == rdma_io_sys::IBV_WC_REM_ACCESS_ERR
-                || (reader
-                    .pd()
-                    .context()
-                    .device_name()
-                    .unwrap()
-                    .starts_with("siw")
+                || (reader.pd().context().transport_type()
+                    == Some(rdma_io_sys::IBV_TRANSPORT_IWARP)
                     && status == rdma_io_sys::IBV_WC_WR_FLUSH_ERR),
             "unexpected revoked READ status: {status}"
         );
@@ -1520,7 +1516,7 @@ async fn safe_v3_detached_export_requires_drain_not_peer_ack() {
     use rdma_io::Error;
     use rdma_io::v3::{RemoteAccess, op};
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let (reader, owner) = explicit_pair(&handle).await;
         let bytes = b"data".to_vec();
         let ptr = bytes.as_ptr();
@@ -1603,7 +1599,7 @@ async fn safe_v3_abort_during_export_drain() {
         }
     }
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let (reader, owner) = explicit_pair(&handle).await;
         let pd = Arc::downgrade(owner.pd());
         let export = owner
@@ -1679,7 +1675,7 @@ async fn safe_v3_abort_during_export_drain() {
 async fn safe_v3_shared_heap_write_and_retirement() {
     use rdma_io::v3::{RemoteAccess, SharedRegisteredMemory};
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let (writer, owner) = explicit_pair(&handle).await;
         let memory = SharedRegisteredMemory::register(owner.pd(), 65536).unwrap();
         let mut dst = [1; 33];
@@ -1716,7 +1712,7 @@ async fn safe_v3_shared_heap_write_and_retirement() {
 async fn safe_v3_export_outlives_connection_and_driver() {
     use rdma_io::v3::{RemoteAccess, RemoteRegion};
 
-    run_v3_modes(async |handle, progress| {
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
         let (client, server) = explicit_pair(&handle).await;
         let pd = Arc::downgrade(server.pd());
         assert!(matches!(
@@ -1788,8 +1784,7 @@ async fn safe_v3_managed_receives_repost_after_echo() {
     use futures_util::{FutureExt, StreamExt};
     use rdma_io::v3::{PostError, op};
 
-    require_software_rdma!();
-    let ctx = software_cm_context();
+    let ctx = require_v3_device!();
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
@@ -1872,8 +1867,7 @@ async fn exchange_messages(
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_symmetric_forwarding_with_tiny_pools() {
-    require_software_rdma!();
-    let ctx = software_cm_context();
+    let ctx = require_v3_device!();
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
@@ -1930,8 +1924,7 @@ async fn safe_v3_concurrent_senders_and_detached_tickets() {
     use futures_util::FutureExt;
     use rdma_io::v3::{PostError, op};
 
-    require_software_rdma!();
-    let ctx = software_cm_context();
+    let ctx = require_v3_device!();
     const COUNT: usize = 16;
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -2005,9 +1998,7 @@ async fn safe_v3_graceful_drain_reposts_returned_receives() {
     use rdma_io::v3::{CloseReason, op};
 
     // RXE retries a SEND without a matching receive. iWARP need not do so.
-    require_software_rdma!();
-    rdma_io_tests::require_no_iwarp!();
-    let ctx = software_cm_context();
+    let ctx = require_v3_device!(ib);
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()

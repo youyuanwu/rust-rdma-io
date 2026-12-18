@@ -3,6 +3,7 @@
 import csv
 import json
 import math
+import statistics
 from collections import defaultdict
 from pathlib import Path
 
@@ -13,6 +14,10 @@ def read_sample(path, point):
     data = json.loads(path.read_text())
     expected = {k: point[k] for k in ("mode", "transport", "connections", "threads", "in_flight")}
     expected.update(payload_bytes=point["payload"], duration_secs=point["duration"], errors=0)
+    if "api_version" in point:
+        expected["api_version"] = point["api_version"]
+    elif isinstance(data, dict) and data.get("api_version") == "v3":
+        raise ValueError(f"{path}: unexpected v3 result in a legacy sweep")
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected a benchmark result")
     for key, value in expected.items():
@@ -95,6 +100,40 @@ def board(title, rows, characterization=False):
     return lines + [""]
 
 
+def api_comparison(rows):
+    """Only compare repeats at the same workload and queue settings."""
+    matched = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        key = (r["scenario"], r["payload_bytes"], r["threads"], r["connections"],
+               r["in_flight"], r["transport"])
+        matched[key][r["api_version"]].append(r)
+    lines = ["## Matched stream results", "",
+             "Median of each metric across clean repeats. Change = v3 vs v1 throughput at the same load. "
+             "TCP is a single unversioned reference. CPU and RSS are client-side.", "",
+             "| scenario | bytes | threads | conns | depth | transport | API | runs | req/s | change | CPU/op us | p50 us | p99 us | RSS MiB |",
+             "|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for key, versions in matched.items():
+        baseline = None
+        for version in ("v1", "v3", "-"):
+            if version not in versions:
+                continue
+            samples = versions[version]
+
+            def median(field):
+                values = [r[field] for r in samples]
+                return statistics.median(values) if None not in values else None
+
+            rate = median("throughput_rps")
+            if version == "v1":
+                baseline = rate
+            change = f"{rate / baseline - 1:+.1%}" if version == "v3" and baseline else "-"
+            rss = median("peak_rss_kb")
+            lines.append(f"| {' | '.join(map(str, key))} | {version} | {len(samples)} | {rate:,.1f} "
+                         f"| {change} | {metric(median('cpu_us_per_op'), 3)} | {metric(median('p50_us'))} "
+                         f"| {metric(median('p99_us'))} | {metric(rss / 1024 if rss is not None else None)} |")
+    return lines
+
+
 def report(directory: Path):
     config = json.loads((directory / "config.json").read_text())
     status = json.loads((directory / "status.json").read_text())
@@ -109,7 +148,7 @@ def report(directory: Path):
         for repeat in range(1, config["settings"]["repeats"] + 1):
             sample = f"{index:05d}-{repeat}"
             r = read_sample(directory / "results" / f"{sample}.json", point)
-            scenario = grid.scenario_of(r["mode"], r["transport"])
+            scenario = "echo" if r["mode"] == "stream-echo" else grid.scenario_of(r["mode"], r["transport"])
             cpu = r.get("cpu_seconds")
             row = dict(sample=sample, scenario=scenario, mode=r["mode"], transport=r["transport"],
                        connections=r["connections"], threads=r["threads"], in_flight=r["in_flight"],
@@ -118,6 +157,8 @@ def report(directory: Path):
                        cores=cpu / r["duration_secs"] if cpu is not None else None,
                        p50_us=r["latency_us"]["p50"], p99_us=r["latency_us"]["p99"],
                        peak_rss_kb=r.get("peak_rss_kb"), gbps=r["throughput_rps"] * r["payload_bytes"] * 8e-9)
+            if "api_versions" in config["settings"]:
+                row["api_version"] = r.get("api_version", "-")
             groups[scenario, r["payload_bytes"]].append(row)
             rows.append(row)
     if not rows:
@@ -126,10 +167,16 @@ def report(directory: Path):
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    lines = ["# RDMA vs TCP", "", f"- **Date:** {config['date']}",
+    title = "RDMA stream API comparison" if "api_versions" in config["settings"] else "RDMA vs TCP"
+    lines = [f"# {title}", "", f"- **Date:** {config['date']}",
              f"- **Environment:** [{directory.parent.name}](environment.json)",
              f"- **Commit:** `{config['commit']}`", f"- **Command:** `{config['command']}`",
-             f"- {len(rows)} samples; {len(skipped)} points skipped after saturation. [Plan](config.json)", "",
+             f"- {len(rows)} samples; {len(skipped)} points skipped after saturation. [Plan](config.json)", ""]
+    if "api_versions" in config["settings"]:
+        (directory / "report.md").write_text("\n".join(lines + api_comparison(rows)) + "\n")
+        print(f"Report: {directory / 'report.md'}")
+        return
+    lines += [
              "Peak = fastest recorded sample; CPU/op and latency in us, rates in req/s. "
              "CPU and p99 ratios use the same threads, connections and depth. "
              "Summary tput% compares peaks; detail compares matched rates. "

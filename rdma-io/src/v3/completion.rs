@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::cm::VerbsQp as QueuePair;
 use super::op::private::Direction;
 use super::post::Submitter;
+use super::provider;
 use super::registry::Limits;
 use crate::cq::CompletionQueue;
 use crate::wc::WorkCompletion;
@@ -58,11 +59,10 @@ impl CompletionDriver {
         }
         fn source(cq: Arc<CompletionQueue>) -> Result<Source<Arc<CompletionQueue>>> {
             // SAFETY: the Arc keeps the CQ alive; v3 never resizes a CQ.
-            let capacity = unsafe { (*cq.as_raw()).cqe };
-            if capacity <= 0 {
-                return Err(Error::InvalidArg("invalid provider CQ capacity".into()));
-            }
-            Ok(Source::new(cq, capacity as usize))
+            let reported = unsafe { (*cq.as_raw()).cqe };
+            let capacity =
+                provider::for_context(&cq.ctx).cq_capacity(reported, cq.requested_cqe)?;
+            Ok(Source::new(cq, capacity))
         }
         Ok(Self::from_sources(source(send)?, source(recv)?))
     }
@@ -188,6 +188,9 @@ impl<C: PollCq, Q> CompletionDriver<C, Q> {
             total += n;
             for i in 0..n {
                 let wc = self.batch[i];
+                // Providers may omit send counts. A READ must not inherit a
+                // receive length when the two CQs reuse this batch.
+                self.batch[i].inner.byte_len = 0;
                 let qp_num = wc.qp_num();
                 let error = match self.routes.get(&qp_num) {
                     Some(qp) => match qp.dispatch(direction, wc) {
@@ -300,6 +303,18 @@ mod tests {
         let posting = qp.registry.try_register(Probe(Arc::new(()))).unwrap();
         let wc = completion(qp.registry.qp_num(), posting.wr_id(), bytes);
         (posting.posted().unwrap(), wc)
+    }
+
+    #[test]
+    fn unset_provider_depth_only_reserves_the_requested_capacity() {
+        use super::provider::{DefaultProvider, Provider};
+
+        let mut queues = driver(DefaultProvider.cq_capacity(0, 4).unwrap());
+        queues.insert(qp(1, 4)).unwrap();
+        assert!(queues.insert(qp(2, 1)).is_err());
+        assert_eq!(DefaultProvider.cq_capacity(8, 4).unwrap(), 8);
+        assert!(DefaultProvider.cq_capacity(-1, 4).is_err());
+        assert!(DefaultProvider.cq_capacity(0, 0).is_err());
     }
 
     #[test_log::test]

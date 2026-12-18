@@ -66,7 +66,7 @@ def combo_label(r: dict) -> str:
     """
     in_flight = r.get("in_flight", 1)
     suffix = f"@if{in_flight}" if in_flight and in_flight > 1 else ""
-    return f"{r['mode']}/{r.get('transport', '-')}{suffix}"
+    return f"{group_label(r)}{suffix}"
 
 
 def group_label(r: dict) -> str:
@@ -75,7 +75,8 @@ def group_label(r: dict) -> str:
     Used as the series name when a chart's x-axis is the in-flight depth, so all
     points for one transport share a line, e.g. 'echo/send-recv'.
     """
-    return f"{r['mode']}/{r.get('transport', '-')}"
+    version = f"/{r['api_version']}" if "api_version" in r else ""
+    return f"{r['mode']}/{r.get('transport', '-')}{version}"
 
 
 # High-contrast palette + matching emoji for the text legend. Index i in a
@@ -118,7 +119,7 @@ def results_table(results: list) -> list:
         rss_kb = r.get("peak_rss_kb")
         rss_str = f"{rss_kb / 1024:.1f}" if rss_kb is not None else "-"
         lines.append(
-            f"| {r['mode']} | {r.get('transport', '-')} | {r['connections']} | "
+            f"| {r['mode']} | {r.get('transport', '-')} {r.get('api_version', '')} | {r['connections']} | "
             f"{r['threads']} | {r.get('in_flight', 1)} | {r['payload_bytes']} | {r['total_requests']} | "
             f"{r['throughput_rps']:.1f} | {lat['avg']:.1f} | {lat['p50']:.0f} | "
             f"{lat['p95']:.0f} | {lat['p99']:.0f} | {lat['p999']:.0f} | {lat['max']:.0f} | {r['errors']} | "

@@ -13,7 +13,8 @@ use crate::wc::WorkCompletion;
 /// An RDMA Completion Queue (`ibv_cq`).
 pub struct CompletionQueue {
     pub(crate) inner: *mut ibv_cq,
-    _ctx: Arc<Context>,
+    pub(crate) requested_cqe: i32,
+    pub(crate) ctx: Arc<Context>,
     _channel: Option<Arc<CompletionChannel>>,
 }
 
@@ -99,7 +100,8 @@ impl CompletionQueue {
         })?;
         Ok(Self {
             inner: cq,
-            _ctx: ctx,
+            requested_cqe: cqe,
+            ctx,
             _channel: None,
         })
     }

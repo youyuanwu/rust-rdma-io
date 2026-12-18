@@ -4,10 +4,28 @@
 
 ## Capabilities and admission
 
-After CM establishment, v3 queries `max_rd_atomic` and caps outbound READs
-at the requested initiator depth (currently one). Zero depth or a failed
-query disables READ without disabling SEND, RECV or WRITE. A failed query
-also logs a warning. No device query runs on the submission path.
+The internal [provider trait](../../../rdma-io/src/v3/provider.rs) handles
+READ depth discovery, CQ capacity, READ completion validation and QP
+transition verification. Selection is automatic and cached per verbs
+context, not per host or device name. Only Linux IB/RoCE device `1414:0003`
+selects MANA. Other devices, including the separate Ethernet function, use
+standard verbs checks. If identification fails, v3 logs a warning and
+retains those conservative checks. There is no application override.
+
+Both providers use the same negotiated READ depth and CQ capacity rules.
+MANA specializes only [omitted READ lengths](operations.md#one-sided-transfers)
+and [acknowledged RESET](teardown.md#safe-public-reclamation). The driver
+still owns admission, draining and reclamation.
+
+On establishment the progress task queries `max_rd_atomic` before publishing
+the connected QP. For an IB/RoCE CM connection **only** `EOPNOTSUPP` permits
+falling back to `rdma_init_qp_attr` for RTS, with `IBV_QP_MAX_QP_RD_ATOMIC`
+present in the returned mask. These are the [CM settings used for RTS](https://github.com/linux-rdma/rdma-core/blob/v50.0/librdmacm/cma.c#L1307-L1324),
+not the device maximum. Both paths cap outbound READs at the same requested
+initiator depth as v1 (`ConnParam::default()`, currently one). A negotiated
+zero remains zero. Missing or failed discovery logs a warning and leaves READ
+disabled without disabling SEND, RECV or WRITE. No device query runs on the
+submission path.
 
 `prepared.capabilities()` and `qp.capabilities()` report the effective
 send and receive capacities (the smaller of reserved queue depth and

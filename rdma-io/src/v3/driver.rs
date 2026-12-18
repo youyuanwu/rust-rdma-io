@@ -406,14 +406,9 @@ impl Endpoint {
             })
             .map_err(|_| EXITED)?;
         rx.await.map_err(|_| EXITED)??;
-        let qp = self
-            .submitter
+        self.submitter
             .upgrade()
             .ok_or(Error::ConnectionFault("QP retired during establishment"))?;
-        match qp.qp.read_limit() {
-            Ok(limit) => qp.registry.set_read_limit(limit),
-            Err(error) => tracing::warn!(%error, "cannot determine QP READ depth; disabling READ"),
-        }
         Ok(())
     }
 
@@ -826,7 +821,7 @@ impl<R: Reactor> Progress<R> {
         // this driver use the same pinned verbs context.
         for route in self.routes.values_mut() {
             if let Some(cm) = &mut route.cm
-                && let Some(reason) = cm.poll(cx)
+                && let Some(reason) = cm.poll(cx, &route.submitter)
             {
                 if reason == CloseReason::DeviceFailure {
                     self.events.device_removed();

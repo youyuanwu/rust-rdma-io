@@ -3,6 +3,8 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 pub struct BenchResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<crate::streams::ApiVersion>,
     pub mode: String,
     pub transport: String,
     pub connections: usize,
@@ -65,6 +67,7 @@ impl BenchResult {
             0.0
         };
         Self {
+            api_version: None,
             mode: mode.to_string(),
             transport: transport.to_string(),
             connections,
@@ -110,7 +113,17 @@ impl BenchResult {
         self
     }
 
+    pub fn print(&self, format: &str) {
+        match format {
+            "json" => self.print_json(),
+            _ => self.print_text(),
+        }
+    }
+
     pub fn print_text(&self) {
+        if let Some(version) = self.api_version {
+            println!("RDMA API:     {version:?}");
+        }
         println!("=== RDMA Benchmark Results ===");
         println!("Mode:         {}", self.mode);
         println!("Transport:    {}", self.transport);

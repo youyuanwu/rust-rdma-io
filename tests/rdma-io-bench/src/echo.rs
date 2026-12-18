@@ -38,11 +38,12 @@ use rdma_io::device::Context;
 use rdma_io::read_ring_transport::ReadRingConfig;
 use rdma_io::transport::{RecvCompletion, Transport, TransportBuilder};
 use rdma_io_busy::{ArmParkPool, BusyPool};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::common::{ClientOpts, connect_with_retry};
 use crate::load::RateSchedule;
 use crate::metrics::{run_readiness_barrier, spawn_resource_sampler};
 use crate::report::BenchResult;
@@ -1017,8 +1018,128 @@ pub async fn run_tcp_echo_client(
     Ok(())
 }
 
-/// Echo loop for one accepted TCP connection: read bytes, write them back.
-async fn tcp_echo_conn(mut stream: TcpStream) {
+// Poll both directions from one task: a blocked v1 write may stash received
+// bytes and register this task as the next reader. Track partial I/O explicitly.
+async fn stream_client_conn(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    payload: Arc<[u8]>,
+    depth: usize,
+    warmup: Instant,
+    end: Instant,
+) -> std::io::Result<Histogram<u64>> {
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let mut hist = new_histogram();
+    let mut sent = VecDeque::with_capacity(depth);
+    let mut reply = vec![0; payload.len()];
+    let (mut written, mut read) = (0, 0);
+    // Stop issuing requests at the deadline but finish the pipeline before
+    // closing. Dropping a live v3 ring requests abort, not a graceful close.
+    let deadline = tokio::time::sleep_until((end + Duration::from_secs(3)).into());
+    tokio::pin!(deadline);
+    loop {
+        let measuring = Instant::now() < end;
+        if !measuring && sent.is_empty() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut deadline => return Err(std::io::ErrorKind::TimedOut.into()),
+            n = wr.write(&payload[written..]), if written != 0 || (measuring && sent.len() < depth) => {
+                let n = n?;
+                if n == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+                if written == 0 {
+                    sent.push_back(Instant::now());
+                }
+                written += n;
+                if written == payload.len() {
+                    written = 0;
+                }
+            }
+            n = rd.read(&mut reply[read..]), if !sent.is_empty() => {
+                let n = n?;
+                if n == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                read += n;
+                if read == payload.len() {
+                    let stamp = sent.pop_front().expect("outstanding request");
+                    let now = Instant::now();
+                    if stamp >= warmup && now < end {
+                        let _ = hist.record(now.duration_since(stamp).as_micros() as u64);
+                    }
+                    read = 0;
+                }
+            }
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), wr.shutdown()).await??;
+    Ok(hist)
+}
+
+/// Compare byte streams, not raw Transport messages. Reads can split or coalesce writes.
+pub async fn run_stream_client(
+    connector: impl tonic_tls::Transport<Error = rdma_io::Error>,
+    opts: &ClientOpts,
+    transport: &str,
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
+    if opts.payload == 0 || opts.in_flight == 0 || opts.connections == 0 {
+        return Err("stream-echo requires nonzero payload, in-flight and connections".into());
+    }
+    let uri = format!("http://{}", opts.connect).parse()?;
+    let mut streams = Vec::with_capacity(opts.connections);
+    for i in 0..opts.connections {
+        streams.push(
+            connect_with_retry(
+                &format!("stream-echo conn {i}"),
+                Duration::from_secs(15),
+                || async { Ok(connector.connect(&uri).await?) },
+            )
+            .await?,
+        );
+    }
+    let payload: Arc<[u8]> = vec![b'x'; opts.payload].into();
+    let warmup = Instant::now() + Duration::from_secs(opts.warmup);
+    let end = warmup + Duration::from_secs(opts.duration);
+    let sampler = spawn_resource_sampler(warmup, end);
+    let mut tasks = tokio::task::JoinSet::new();
+    for stream in streams {
+        tasks.spawn(stream_client_conn(
+            stream,
+            payload.clone(),
+            opts.in_flight,
+            warmup,
+            end,
+        ));
+    }
+    let mut merged = new_histogram();
+    while let Some(done) = tasks.join_next().await {
+        let hist = done??;
+        if hist.is_empty() {
+            return Err("stream-echo connection completed no measured requests".into());
+        }
+        merged.add(&hist)?;
+    }
+    let (cpu, rss) = sampler.await?;
+    let mut result = BenchResult::from_histogram(
+        &merged,
+        "stream-echo",
+        transport,
+        opts.connections,
+        opts.threads,
+        opts.in_flight,
+        opts.duration,
+        opts.payload,
+        0,
+    )
+    .with_resource_usage(cpu, rss);
+    result.api_version = Some(opts.api_version);
+    Ok(result)
+}
+
+/// Echo loop for one accepted byte stream: read bytes, write them back.
+pub(crate) async fn stream_echo_conn(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match stream.read(&mut buf).await {
@@ -1031,6 +1152,24 @@ async fn tcp_echo_conn(mut stream: TcpStream) {
             Err(_) => break,
         }
     }
+}
+
+#[tokio::test]
+async fn stream_echo_pipelines_across_partial_reads_and_writes() {
+    let (client, server) = tokio::io::duplex(11);
+    let echo = tokio::spawn(stream_echo_conn(server));
+    let now = Instant::now();
+    let hist = stream_client_conn(
+        client,
+        vec![b'x'; 64].into(),
+        4,
+        now,
+        now + Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    assert!(hist.len() > 4);
+    echo.await.unwrap();
 }
 
 /// Run the raw-TCP echo server: accept until `shutdown` resolves, spawning a
@@ -1053,7 +1192,7 @@ where
                 match res {
                     Ok((stream, _)) => {
                         let _ = stream.set_nodelay(true);
-                        tokio::spawn(tcp_echo_conn(stream));
+                        tokio::spawn(stream_echo_conn(stream));
                     }
                     Err(e) => tracing::warn!(error = %e, "tcp echo accept failed"),
                 }

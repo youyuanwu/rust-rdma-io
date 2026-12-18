@@ -16,7 +16,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures_util::StreamExt;
 use hdrhistogram::Histogram;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -28,7 +27,7 @@ use rdma_io::async_stream::AsyncRdmaStream;
 use rdma_io::read_ring_transport::{ReadRingConfig, ReadRingTransport};
 use rdma_io::transport::TransportBuilder;
 use rdma_io_busy::{ArmParkPool, BusyPool};
-use rdma_io_tonic::{RdmaIncoming, TokioRdmaStream};
+use rdma_io_tonic::{TokioRdmaStream, tls::RdmaTransport};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_openssl::SslStream;
 use tokio_util::sync::CancellationToken;
@@ -62,21 +61,33 @@ pub async fn run_h1_client<B>(
 where
     B: TransportBuilder,
 {
+    run_stream_client(RdmaTransport::new(builder), opts, transport_label)
+        .await?
+        .print(&opts.report);
+    Ok(())
+}
+
+pub(crate) async fn run_stream_client(
+    builder: impl tonic_tls::Transport<Error = rdma_io::Error>,
+    opts: &ClientOpts,
+    transport_label: &str,
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let connector = tls_common::build_connector_h1(&opts.cert);
     let addr = opts.connect;
+    let uri = format!("https://{addr}").parse::<http::Uri>()?;
 
     let mut senders = Vec::with_capacity(opts.connections);
     for i in 0..opts.connections {
         let sender = connect_with_retry(&format!("rh1 conn {i}"), Duration::from_secs(15), || {
             let builder = builder.clone();
+            let uri = uri.clone();
             let connector = connector.clone();
             let transport_name = transport_label.to_string();
             async move {
-                let transport = builder
-                    .connect(&addr)
+                let rdma = builder
+                    .connect(&uri)
                     .await
                     .map_err(|e| transport_setup_error(&transport_name, e))?;
-                let rdma = TokioRdmaStream::new(AsyncRdmaStream::new(transport));
                 h1_connect(rdma, &connector).await
             }
         })
@@ -121,7 +132,10 @@ pub async fn run_tcp1_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error
         opts.connections, addr, opts.threads
     );
 
-    run_h1_clients(opts, senders, "tcp1", "tcp").await
+    run_h1_clients(opts, senders, "tcp1", "tcp")
+        .await?
+        .print(&opts.report);
+    Ok(())
 }
 
 /// TLS-wrap an async byte stream (RDMA or TCP), perform the OpenSSL client
@@ -167,7 +181,7 @@ async fn run_h1_clients(
     senders: Vec<H1Sender>,
     mode: &str,
     transport: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     if opts.in_flight > 1 {
         eprintln!(
             "note: {mode} (HTTP/1.1) has no request multiplexing; --in-flight {} is treated as 1 \
@@ -275,7 +289,7 @@ async fn run_h1_clients(
 
     let (cpu_seconds, peak_rss_kb) = sampler.await.unwrap_or((0.0, 0));
     let hist = metrics.merged_histogram().await;
-    let result = BenchResult::from_histogram(
+    let mut result = BenchResult::from_histogram(
         &hist,
         mode,
         transport,
@@ -288,13 +302,11 @@ async fn run_h1_clients(
     )
     .with_resource_usage(cpu_seconds, peak_rss_kb)
     .with_target_rps(opts.target_rps.map(|r| r as f64));
-
-    match opts.report.as_str() {
-        "json" => result.print_json(),
-        _ => result.print_text(),
+    if mode == "rh1" {
+        result.api_version = Some(opts.api_version);
     }
 
-    Ok(())
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -304,42 +316,16 @@ async fn run_h1_clients(
 /// RDMA HTTP/1.1 server (`--mode rh1`): serves hyper `http1` over the same
 /// OpenSSL/TLS layer as `rh2`, on the raw RDMA byte stream. Hands each accepted
 /// connection to [`serve_h1_conn`].
-pub async fn run_h1_server<B>(
-    builder: B,
+pub(crate) async fn run_stream_server(
+    incoming: impl tonic_tls::Incoming<Error = rdma_io::Error> + Unpin,
     opts: &ServerOpts,
-    transport_label: &str,
-    shutdown: impl std::future::Future<Output = ()>,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    B: TransportBuilder,
-{
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let acceptor = Arc::new(tls_common::build_acceptor_h1(&opts.cert, &opts.key));
-
-    let listener = AsyncCmListener::bind(&opts.bind)?;
-    let local_addr = listener.local_addr();
-    let mut incoming = RdmaIncoming::new(listener, builder);
-
-    eprintln!(
-        "Benchmark server listening on {:?} (mode=rh1, transport={})",
-        local_addr, transport_label
-    );
-
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            conn = incoming.next() => match conn {
-                Some(Ok(stream)) => {
-                    let acceptor = acceptor.clone();
-                    tokio::spawn(serve_h1_conn(stream, acceptor));
-                }
-                Some(Err(e)) => tracing::warn!(error = %e, "rh1 accept failed"),
-                None => break,
-            }
-        }
-    }
-
-    Ok(())
+    crate::streams::serve_connections(incoming, shutdown, |stream| {
+        serve_h1_conn(stream, acceptor.clone())
+    })
+    .await
 }
 
 /// TCP HTTP/1.1 baseline server (`--mode tcp1`): the same hyper `http1` +

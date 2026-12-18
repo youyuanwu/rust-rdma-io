@@ -23,6 +23,10 @@ mod private {
     }
 }
 
+pub(super) fn context(buf: &impl RdmaBuf) -> &crate::device::Context {
+    buf.registration().0._pd.context()
+}
+
 pub(super) fn local_key(buf: &impl RdmaBuf, pd: &ProtectionDomain) -> Result<u32> {
     let mr = buf.registration().0;
     if mr._pd.as_raw() != pd.as_raw() {

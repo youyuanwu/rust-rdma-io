@@ -21,6 +21,8 @@ def emit(args, rate=100, errors=0):
     result.update(payload_bytes=vars["bench_payload"], duration_secs=vars["bench_duration"],
                   throughput_rps=rate, total_requests=rate * vars["bench_duration"], errors=errors,
                   latency_us={"p50": 10, "p99": 20}, cpu_seconds=1, cpu_us_per_op=2, peak_rss_kb=4096)
+    if "bench_api_version" in vars:
+        result["api_version"] = vars["bench_api_version"]
     (Path(vars["bench_out_dir"]) / "bench-test.json").write_text(json.dumps(result))
     return 0
 
@@ -47,6 +49,43 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual({p["threads"] for p in points if p["mode"] == "tcp1"}, {4, 8})
         self.assertEqual({p["mode"] for p in points if p["transport"] == "read-ring"},
                          {"echo", "echo-park", "echo-busy", "rh2", "rh1", "rh1-busy", "rh1-park"})
+
+    def test_stream_api_pairs_keep_same_load_and_single_tcp_reference(self):
+        cfg = collect.settings(dict(api_versions="v1,v3", connections=2, in_flight=4,
+                                    payload=64, transports="credit-ring,tcp"))
+        self.assertFalse(cfg["adaptive"])
+        points = list(collect.plan(cfg, HOSTS))
+        self.assertEqual(len(points), 9)
+        for i, mode in enumerate(("stream-echo", "rh2", "rh1")):
+            v1, v3, tcp = points[i*3:i*3+3]
+            self.assertEqual((v1["mode"], v1["api_version"], v1["ring_queue_depth"]), (mode, "v1", 7))
+            self.assertEqual(v3, dict(v1, api_version="v3"))
+            self.assertNotIn("api_version", tcp)
+            self.assertEqual(tcp["transport"], "tcp")
+        for invalid in ({"api_versions": "v2"}, {"completion": True}, {"adaptive": True},
+                        {"ring_queue_depth": 8}):
+            with self.assertRaises(ValueError):
+                collect.settings({"api_versions": "v1,v3", **invalid})
+
+    def test_versioned_results_are_checked_and_compared_per_load(self):
+        args = Mock(output=self.root, inventory="test", options=[
+            "profile=smoke", "scenarios=echo", "connections=1,2", "api_versions=v1,v3",
+            "transports=send-recv", "repeats=3", "commit=test"])
+        rates = iter([100, 2000, 100, 120, 120, 120, 200, 200, 200, 100, 100, 100])
+        with patch.object(collect, "discover", return_value=HOSTS), \
+                patch.object(collect.run_matrix, "ansible_launcher",
+                             return_value=lambda args: emit(args, rate=next(rates))):
+            collect.collect(args)
+        directory = next(self.root.glob("*/*/config.json")).parent
+        report = (directory / "report.md").read_text()
+        self.assertIn("+20.0%", report)
+        self.assertIn("-50.0%", report)
+        with (directory / "summary.csv").open() as stream:
+            self.assertEqual({r["api_version"] for r in csv.DictReader(stream)}, {"v1", "v3"})
+        result = directory / "results" / "00001-1.json"
+        result.write_text((directory / "results" / "00000-1.json").read_text())
+        with self.assertRaisesRegex(ValueError, "api_version=v3"):
+            collect.report(directory)
 
     def test_yaml_and_cli_precedence(self):
         config = self.root / "test.yaml"

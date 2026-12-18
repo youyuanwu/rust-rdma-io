@@ -10,6 +10,7 @@ use rdma_io::transport_common::MemoryWindowMode;
 use rdma_io::wr::QpType;
 
 use rdma_io_bench::common::{ClientOpts, require_read_ring};
+use rdma_io_bench::streams::{self, ApiVersion};
 use rdma_io_bench::{echo, grpc, h1};
 
 #[derive(Parser)]
@@ -20,6 +21,10 @@ struct Args {
 
     #[arg(long, default_value = "rh2")]
     mode: String,
+
+    /// RDMA byte-stream implementation (rh1, rh2 and stream-echo).
+    #[arg(long, value_enum, default_value = "v1")]
+    api_version: ApiVersion,
 
     /// RDMA transport: send-recv, read-ring, or credit-ring.
     /// Works with both rh2 and rh3 modes.
@@ -122,6 +127,7 @@ impl Args {
     /// runners (`grpc`, `h1`).
     fn client_opts(&self) -> ClientOpts {
         ClientOpts {
+            api_version: self.api_version,
             connect: self.connect,
             connections: self.connections,
             threads: self.threads,
@@ -172,6 +178,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    args.api_version.validate(
+        &args.mode,
+        &args.transport,
+        args.require_mw,
+        args.ring_max_msg,
+        args.ring_queue_depth,
+    )?;
 
     // `--target-rps` (open-loop) is only meaningful for the echo and HTTP/1.1
     // clients; the gRPC (`rh2`/`rh3`/`tcp`) runners ignore it. Reject misuse
@@ -239,8 +252,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let opts = args.client_opts();
+    if args.api_version == ApiVersion::V3 {
+        return streams::v3_client(
+            &opts,
+            &args.mode,
+            &args.transport,
+            args.ring_max_msg,
+            args.ring_queue_depth,
+        )
+        .await;
+    }
 
     match args.mode.as_str() {
+        "stream-echo" => {
+            use rdma_io_tonic::tls::RdmaTransport;
+            match args.transport.as_str() {
+                "send-recv" => {
+                    echo::run_stream_client(
+                        RdmaTransport::new(SendRecvConfig::stream_with_depth(args.in_flight)),
+                        &opts,
+                        &args.transport,
+                    )
+                    .await
+                }
+                "read-ring" => {
+                    echo::run_stream_client(
+                        RdmaTransport::new(ring_config_read(&args)),
+                        &opts,
+                        &args.transport,
+                    )
+                    .await
+                }
+                "credit-ring" => {
+                    echo::run_stream_client(
+                        RdmaTransport::new(ring_config_credit(&args)),
+                        &opts,
+                        &args.transport,
+                    )
+                    .await
+                }
+                _ => return Err("stream-echo requires an RDMA stream transport".into()),
+            }?
+            .print(&opts.report);
+            Ok(())
+        }
         "rh2" => dispatch_rh2(&args, &opts).await,
         "rh3" => dispatch_rh3(&args, &opts).await,
         "tcp" => grpc::run_tcp_client(&opts).await,

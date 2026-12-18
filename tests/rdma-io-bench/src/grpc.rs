@@ -11,10 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use rdma_io::async_cm::AsyncCmListener;
+use futures_util::TryStreamExt;
 use rdma_io::transport::TransportBuilder;
 use rdma_io_quinn::RdmaUdpSocket;
-use rdma_io_tonic::RdmaIncoming;
 use rdma_io_tonic::tls::RdmaTransport;
 use tonic::transport::{Endpoint, Server};
 use tonic::{Request, Response, Status};
@@ -41,9 +40,19 @@ pub async fn run_rh2_client<B>(
 where
     B: TransportBuilder,
 {
+    run_stream_client(RdmaTransport::new(builder), opts, transport_label)
+        .await?
+        .print(&opts.report);
+    Ok(())
+}
+
+pub(crate) async fn run_stream_client(
+    transport: impl tonic_tls::Transport,
+    opts: &ClientOpts,
+    transport_label: &str,
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let uri = format!("https://{}:{}", opts.connect.ip(), opts.connect.port());
     let ssl_connector = tls_common::build_connector(&opts.cert);
-    let transport = RdmaTransport::new(builder);
 
     // Create connections (retry: read-ring's RDMA-CM is flaky under connect
     // churn on MANA — see connect_with_retry).
@@ -115,7 +124,10 @@ pub async fn run_tcp_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error:
         opts.connections, uri, opts.threads
     );
 
-    run_channel_clients(opts, clients, "tcp", "tcp").await
+    run_channel_clients(opts, clients, "tcp", "tcp")
+        .await?
+        .print(&opts.report);
+    Ok(())
 }
 
 /// Shared warmup + benchmark + report loop for any tonic `Channel`-based client
@@ -125,7 +137,7 @@ async fn run_channel_clients(
     clients: Vec<GreeterClient<tonic::transport::Channel>>,
     mode: &str,
     transport: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let payload = "x".repeat(opts.payload);
 
     // Concurrent in-flight RPCs per connection. Each is an independent request
@@ -228,7 +240,7 @@ async fn run_channel_clients(
     // Report
     let (cpu_seconds, peak_rss_kb) = sampler.await.unwrap_or((0.0, 0));
     let hist = metrics.merged_histogram().await;
-    let result = BenchResult::from_histogram(
+    let mut result = BenchResult::from_histogram(
         &hist,
         mode,
         transport,
@@ -240,13 +252,11 @@ async fn run_channel_clients(
         metrics.total_errors.load(Ordering::Relaxed),
     )
     .with_resource_usage(cpu_seconds, peak_rss_kb);
-
-    match opts.report.as_str() {
-        "json" => result.print_json(),
-        _ => result.print_text(),
+    if mode == "rh2" {
+        result.api_version = Some(opts.api_version);
     }
 
-    Ok(())
+    Ok(result)
 }
 
 /// RDMA HTTP/3 gRPC client (`--mode rh3`): tonic-h3 over QUIC on an RDMA UDP
@@ -408,32 +418,30 @@ impl Greeter for BenchGreeter {
 }
 
 /// RDMA HTTP/2 gRPC server (`--mode rh2`).
-pub async fn run_rh2_server<B>(
-    builder: B,
+pub(crate) async fn run_stream_server<I>(
+    incoming: I,
     opts: &ServerOpts,
-    transport_label: &str,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
-    B: TransportBuilder,
+    I: tonic_tls::Incoming,
+    I::Io: tonic::transport::server::Connected,
 {
     let acceptor = tls_common::build_acceptor(&opts.cert, &opts.key);
-
-    let listener = AsyncCmListener::bind(&opts.bind)?;
-    let local_addr = listener.local_addr();
-    let incoming = RdmaIncoming::new(listener, builder);
-    let tls_incoming = tonic_tls::openssl::TlsIncoming::new(incoming, acceptor);
-
-    eprintln!(
-        "Benchmark server listening on {:?} (mode=rh2, transport={})",
-        local_addr, transport_label
-    );
+    // Tonic logs incoming errors and returns success at EOF. Preserve the
+    // terminal RDMA accept error from tonic-tls for the benchmark runner.
+    let mut accept_error = None;
+    let tls_incoming = tonic_tls::openssl::TlsIncoming::new(incoming, acceptor)
+        .inspect_err(|e| accept_error = Some(format!("rh2 accept failed: {e}")));
 
     Server::builder()
         .add_service(GreeterServer::new(BenchGreeter))
         .serve_with_incoming_shutdown(tls_incoming, shutdown)
         .await?;
 
+    if let Some(error) = accept_error {
+        return Err(error.into());
+    }
     Ok(())
 }
 
