@@ -3,7 +3,10 @@
 use rdma_io::device;
 use rdma_io::mr::AccessFlags;
 use rdma_io::qp::QpInitAttr;
-use rdma_io::v3::stream::{CreditRingConfig, CreditRingStream, SendRecvConfig, SendRecvStream};
+use rdma_io::v3::stream::{
+    CreditRingConfig, CreditRingStream, ReadRingConfig, ReadRingStream, SendRecvConfig,
+    SendRecvStream,
+};
 use rdma_io::v3::{
     CompletionMode, DriverHandle, PoolConfig, QueuePair, RdmaBuf, RdmaBufMut, RdmaDriver,
     ReceivedBuf, RegisteredBuf, RegisteredBufPool, TokioReactor,
@@ -676,6 +679,189 @@ async fn safe_v3_stream_setup_and_abort() {
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn safe_v3_read_ring_concurrent_writes_wrap_and_final_drain() {
+    use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+    use rdma_io_tests::test_helpers::connect_addr_for;
+
+    rdma_io_tests::require_no_iwarp!();
+    run_v3_modes(async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let a = ReadRingConfig {
+            ring_capacity: 127,
+            max_message_size: 7,
+            min_free_threshold: 2,
+            send_pipeline: 3,
+            recv_pipeline: 5,
+        };
+        let b = ReadRingConfig {
+            ring_capacity: 97,
+            max_message_size: 11,
+            send_pipeline: 5,
+            recv_pipeline: 3,
+            ..a
+        };
+        let ((client, cp), (server, sp)) = tokio::try_join!(
+            ReadRingStream::connect(&handle, addr, a),
+            ReadRingStream::accept(&listener, b),
+        )
+        .unwrap();
+        let cp = tokio::spawn(cp);
+        let sp = tokio::spawn(sp);
+        let (mut cr, mut cw) = client.split();
+        let (mut sr, mut sw) = server.split();
+        // More doorbells than either RQ, before either application reads.
+        let outbound: Vec<_> = (0..=255u8).cycle().take(4097).collect();
+        let inbound: Vec<_> = outbound.iter().rev().copied().collect();
+        tokio::try_join!(cw.write_all(&outbound[..77]), sw.write_all(&inbound[..77])).unwrap();
+        let mut received = vec![0; outbound.len()];
+        let mut echoed = vec![0; inbound.len()];
+        tokio::try_join!(
+            cw.write_all(&outbound[77..]),
+            sw.write_all(&inbound[77..]),
+            sr.read_exact(&mut received),
+            cr.read_exact(&mut echoed),
+        )
+        .unwrap();
+        assert_eq!(received, outbound);
+        assert_eq!(echoed, inbound);
+        sw.flush().await.unwrap();
+        cw.write_all(b"last").await.unwrap();
+        cw.close().await.unwrap();
+        cw.close().await.unwrap();
+        cp.await.unwrap().unwrap();
+        sp.await.unwrap().unwrap();
+        let mut tail = Vec::new();
+        sr.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"last");
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_read_ring_raw_peer_and_head_publication() {
+    use futures_util::FutureExt;
+    use rdma_io::v3::stream::ring::{decode_read_token, encode_read_token};
+    use rdma_io::v3::{RecvEvent, SharedRegisteredMemory, op};
+    use rdma_io_tests::test_helpers::connect_addr_for;
+    use std::io::IoSlice;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    rdma_io_tests::require_no_iwarp!();
+    run_v3_modes(async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let config = ReadRingConfig {
+            ring_capacity: 12,
+            max_message_size: 5,
+            min_free_threshold: 0,
+            ..Default::default()
+        };
+        let raw = async {
+            let prepared = listener.prepare_accept().await.unwrap();
+            assert_eq!(prepared.capabilities().unwrap().read_capacity, 0);
+            let slot = RegisteredBuf::register(prepared.pd(), vec![0; 32]).unwrap();
+            let token = prepared.try_submit(op::Recv::new(slot)).unwrap();
+            let peer = prepared.connect().await.unwrap();
+            assert!(peer.capabilities().unwrap().read_capacity > 0);
+            let grant = peer
+                .publish_shared(SharedRegisteredMemory::register(peer.pd(), 12).unwrap())
+                .unwrap();
+            let head = peer.publish_u32(0).unwrap();
+            assert!(head.reclaim().await.is_err());
+            assert_eq!(peer.outstanding_exports(), 2);
+            let payload = encode_read_token(grant.descriptor(), head.descriptor()).unwrap();
+            peer.send(RegisteredBuf::register(peer.pd(), payload.to_vec()).unwrap())
+                .await
+                .0
+                .unwrap();
+            let (event, token) = token.await;
+            assert_eq!(event.unwrap(), RecvEvent::Message { len: 32, imm: None });
+            let (remote, remote_head) = decode_read_token(token.as_slice()).unwrap();
+            (peer, grant, head, remote, remote_head)
+        };
+        let (connected, (peer, grant, head, remote, remote_head)) =
+            tokio::join!(ReadRingStream::connect(&handle, addr, config), raw);
+        let (mut stream, protocol) = connected.unwrap();
+        let receive = || {
+            let slot = RegisteredBuf::register(peer.pd(), vec![0]).unwrap();
+            peer.try_submit(op::Recv::new(slot)).unwrap()
+        };
+        let first = receive();
+        let second = receive();
+        let slices = [IoSlice::new(b"ab"), IoSlice::new(b"cdef")];
+        assert_eq!(stream.write_vectored(&slices).await.unwrap(), 5);
+        // Do not drive protocol progress yet: the proactive head READ cannot
+        // have been collected. The cached peer space still admits a WRITE.
+        assert_eq!(stream.write(b"fgh").await.unwrap(), 3);
+        assert!(stream.write(b"lost").now_or_never().is_none());
+        let protocol = tokio::spawn(protocol);
+        stream.flush().await.unwrap();
+        assert_eq!(
+            first.await.0.unwrap(),
+            RecvEvent::RemoteWrite { len: 5, imm: 5 }
+        );
+        assert_eq!(
+            second.await.0.unwrap(),
+            RecvEvent::RemoteWrite {
+                len: 3,
+                imm: (5 << 16) | 3
+            }
+        );
+        let mut dst = [0; 8];
+        grant.read_into(0, &mut dst).unwrap();
+        assert_eq!(&dst, b"abcdefgh");
+
+        let data = RegisteredBuf::register(peer.pd(), b"reply".to_vec()).unwrap();
+        peer.write_with_imm(data, remote, 0, 5).await.0.unwrap();
+        let sample = RegisteredBuf::register(peer.pd(), vec![0; 4]).unwrap();
+        stream.read_exact(&mut dst[..2]).await.unwrap();
+        let (result, sample) = peer.read(sample, remote_head, 0).await;
+        result.unwrap();
+        assert_eq!(sample.as_slice(), 0u32.to_ne_bytes());
+        stream.read_exact(&mut dst[2..5]).await.unwrap();
+        assert_eq!(&dst[..5], b"reply");
+        let (result, sample) = peer.read(sample, remote_head, 0).await;
+        result.unwrap();
+        assert_eq!(sample.as_slice(), 5u32.to_ne_bytes());
+
+        let pad = receive();
+        let wrapped = receive();
+        head.store(8);
+        stream.write_all(b"12345").await.unwrap();
+        assert_eq!(
+            pad.await.0.unwrap(),
+            RecvEvent::RemoteWrite {
+                len: 0,
+                imm: 8 << 16
+            }
+        );
+        assert_eq!(
+            wrapped.await.0.unwrap(),
+            RecvEvent::RemoteWrite { len: 5, imm: 5 }
+        );
+        grant.read_into(0, &mut dst[..5]).unwrap();
+        assert_eq!(&dst[..5], b"12345");
+        // Offset 1 is inside a posted record, never a valid head.
+        head.store(1);
+        assert!(stream.write(b"wrong").await.is_err());
+        assert!(protocol.await.unwrap().is_err());
+        peer.closed().await;
+        let id = head.id();
+        drop(head);
+        peer.reclaim_u32(id).await.unwrap();
+        assert!(peer.reclaim_u32(id).await.is_err());
+        grant.reclaim().await.unwrap();
+        assert_eq!(peer.outstanding_exports(), 0);
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn safe_v3_credit_ring_bidirectional_wrap_and_final_drain() {
     use futures_util::io::{AsyncReadExt, AsyncWriteExt};
     use rdma_io_tests::test_helpers::connect_addr_for;
@@ -842,7 +1028,7 @@ async fn safe_v3_credit_ring_raw_peer_and_cancellation() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
-async fn safe_v3_credit_ring_caller_timeout_and_invalid_token() {
+async fn safe_v3_ring_caller_timeout_and_invalid_token() {
     use rdma_io::Error;
     use rdma_io::v3::op;
     use rdma_io_tests::test_helpers::connect_addr_for;
@@ -851,21 +1037,31 @@ async fn safe_v3_credit_ring_caller_timeout_and_invalid_token() {
     run_v3_modes(async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
-        for reply in [false, true] {
+        for (token_size, reply) in [(20, false), (20, true), (32, false), (32, true)] {
             let peer = async {
                 let prepared = listener.prepare_accept().await.unwrap();
-                let slot = RegisteredBuf::register(prepared.pd(), vec![0; 20]).unwrap();
+                let slot = RegisteredBuf::register(prepared.pd(), vec![0; token_size]).unwrap();
                 let recv = prepared.try_submit(op::Recv::new(slot)).unwrap();
                 let peer = prepared.connect().await.unwrap();
                 let (event, mut token) = recv.await;
                 event.unwrap();
                 if reply {
-                    token.as_mut_slice()[0] = 2;
+                    token.as_mut_slice()[0] = 0;
                     peer.send(token).await.0.unwrap();
                 }
                 peer.closed().await;
             };
-            let setup = CreditRingStream::connect(&handle, addr, CreditRingConfig::default());
+            let setup = async {
+                if token_size == 20 {
+                    CreditRingStream::connect(&handle, addr, CreditRingConfig::default())
+                        .await
+                        .map(drop)
+                } else {
+                    ReadRingStream::connect(&handle, addr, ReadRingConfig::default())
+                        .await
+                        .map(drop)
+                }
+            };
             let (result, ()) = tokio::join!(
                 tokio::time::timeout(Duration::from_millis(500), setup),
                 peer
@@ -883,7 +1079,7 @@ async fn safe_v3_credit_ring_caller_timeout_and_invalid_token() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
-async fn safe_v3_credit_ring_progress_drop_and_setup_limits() {
+async fn safe_v3_ring_progress_drop_and_setup_limits() {
     use futures_util::FutureExt;
     use rdma_io_tests::test_helpers::connect_addr_for;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -901,6 +1097,22 @@ async fn safe_v3_credit_ring_progress_drop_and_setup_limits() {
             CreditRingStream::connect(&handle, addr, too_deep).await,
             Err(rdma_io::Error::InvalidArg(_))
         ));
+        let read = ReadRingConfig::default();
+        for invalid in [
+            ReadRingConfig {
+                recv_pipeline: usize::MAX,
+                ..read
+            },
+            ReadRingConfig {
+                send_pipeline: i32::MAX as usize,
+                ..read
+            },
+        ] {
+            assert!(matches!(
+                ReadRingStream::connect(&handle, addr, invalid).await,
+                Err(rdma_io::Error::InvalidArg(_))
+            ));
+        }
         if software_cm_context()
             .device_name()
             .unwrap()
@@ -908,6 +1120,10 @@ async fn safe_v3_credit_ring_progress_drop_and_setup_limits() {
         {
             assert!(matches!(
                 CreditRingStream::connect(&handle, addr, config).await,
+                Err(rdma_io::Error::InvalidArg(_))
+            ));
+            assert!(matches!(
+                ReadRingStream::connect(&handle, addr, read).await,
                 Err(rdma_io::Error::InvalidArg(_))
             ));
         } else {
@@ -918,6 +1134,16 @@ async fn safe_v3_credit_ring_progress_drop_and_setup_limits() {
             .unwrap();
             let mut byte = [0];
             assert!(client.read(&mut byte).now_or_never().is_none());
+            drop(cp);
+            assert!(client.read(&mut byte).await.is_err());
+            assert!(client.write(b"x").await.is_err());
+            sp.await.unwrap();
+            assert_eq!(server.read(&mut byte).await.unwrap(), 0);
+            let ((mut client, cp), (mut server, sp)) = tokio::try_join!(
+                ReadRingStream::connect(&handle, addr, read),
+                ReadRingStream::accept(&listener, read),
+            )
+            .unwrap();
             drop(cp);
             assert!(client.read(&mut byte).await.is_err());
             assert!(client.write(b"x").await.is_err());

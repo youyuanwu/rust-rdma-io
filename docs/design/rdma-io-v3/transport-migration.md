@@ -102,6 +102,8 @@ On the other endpoint, `CreditRingStream::accept(&listener, config).await?`
 returns the same pair. Supervise protocol errors alongside I/O; dropping the
 protocol future early aborts its connection. There is no built-in setup
 deadline. Use the caller's runtime to bound the wait for the peer token.
+A terminal connection event interrupts token exchange even if a SEND or
+RECV completion cannot be delivered.
 A timeout around `accept` also includes idle listener time.
 The default ring is 65,536 bytes with a 1,500-byte outbound message limit
 and four records in each direction. Match each `send_window` to the peer's
@@ -114,6 +116,28 @@ write retains no application bytes. Shutdown drains accepted writes and
 disconnects the entire QP. Read buffered data before EOF, even after the
 protocol future has completed. Avoid two unbounded write-only peers:
 application reads must eventually return byte and record capacity.
+
+## Read-ring stream
+
+[`ReadRingStream`](../../../rdma-io/src/v3/stream/read.rs) has the same
+connect/accept, caller timeout and shutdown pattern as the credit ring.
+Use `ReadRingConfig` and drive the returned `ReadRingProgress` separately
+from the RDMA driver and application reads. The default ring holds 65,536
+bytes, with a 1,500-byte message limit, a one-byte gap and a 128-byte
+reserve. Match `send_pipeline` to the peer's `recv_pipeline` (default
+43, minimum three). The default matches the original 65,536 / 1,500
+pipeline. Each connection [requests queue depths](execution.md#connection-management)
+of `send_pipeline + 1` and `recv_pipeline + 1` for the additional head READ
+and token RECV. Setup fails rather than silently shrinking the agreed
+pipeline. The threshold must leave at least one usable byte in the **peer's** ring.
+
+Data travels by pipelined WRITE_WITH_IMM. A four-byte RDMA READ refreshes
+the cached head on pressure or low space. No credit SENDs or payload READs
+are involved. In addition to the credit ring's platform requirements,
+this requires an outbound READ credit, matching native byte order and
+[coherent, untorn head samples](ring-streams.md#head-publication-and-grant-release).
+As in the original protocol, selecting this stream assumes the last
+property; verbs cannot discover it. Use the credit ring if uncertain.
 
 ## Wire contract
 

@@ -96,8 +96,11 @@ with a waiting accept and one event per prepared or established QP.
 
 Use `RdmaCmDeviceList::context_by_name` to keep the CM-owned context
 anchored. The resolved route or incoming ID must match the driver's raw
-context before QP creation. Each QP has its own PD and starts with the
-default RC queue depths. A prepared QP can only post receives; `connect()`
+context before QP creation. Each QP has its own PD. Use
+`prepare_connect_with_depths(addr, depths)` or `prepare_accept_with_depths(depths)`
+to request per-connection `QueueDepths { send, recv }`. The ordinary
+preparation methods retain the default 16 entries in each direction.
+A prepared QP can only post receives; `connect()`
 starts the appropriate active or passive handshake and waits for
 `Established`. Cancelling a handshake drops the application endpoint and
 requests forced retirement, including draining any preposted receives.

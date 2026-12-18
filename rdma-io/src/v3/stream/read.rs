@@ -1,0 +1,417 @@
+//! Version-2 read ring. Only the consumed head is fetched by RDMA READ.
+#![forbid(unsafe_code)]
+
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+
+use futures_io::{AsyncRead, AsyncWrite};
+
+use super::ring::{ReadWindow, ReceiveRing, decode_read_token, encode_read_token};
+use super::ring_io::{Notifications, Shared, Status, exchange, flushed, post_error, prepost};
+use crate::v3::{
+    DriverHandle, Listener, PostError, PreparedQueuePair, QueueDepths, QueuePair, RdmaBuf,
+    RegisteredBuf, RegisteredBufRanges, RemoteRegion, SharedRegisteredMemory, Submitted, op,
+};
+use crate::{Error, Result};
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests;
+
+/// Match each outbound pipeline to the peer's inbound pipeline out of band.
+/// The threshold reserves peer bytes in addition to the one-byte gap.
+/// Each pipeline defaults to 43 entries (65,536 / 1,500). Setup requests
+/// one extra send slot for a head READ and one extra receive for the token.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadRingConfig {
+    pub ring_capacity: usize,
+    pub max_message_size: usize,
+    pub min_free_threshold: usize,
+    pub send_pipeline: usize,
+    pub recv_pipeline: usize,
+}
+
+impl Default for ReadRingConfig {
+    fn default() -> Self {
+        Self {
+            ring_capacity: 65536,
+            max_message_size: 1500,
+            min_free_threshold: 128,
+            send_pipeline: 43,
+            recv_pipeline: 43,
+        }
+    }
+}
+
+impl ReadRingConfig {
+    fn validate(self) -> Result<ReceiveRing> {
+        if !(1..=65535).contains(&self.max_message_size)
+            || self.min_free_threshold >= 65535
+            || !(3..i32::MAX as usize).contains(&self.send_pipeline)
+            || !(3..i32::MAX as usize).contains(&self.recv_pipeline)
+        {
+            return Err(Error::InvalidArg("invalid read-ring configuration".into()));
+        }
+        ReceiveRing::read(self.ring_capacity)
+    }
+
+    fn depths(self) -> QueueDepths {
+        // Validation leaves room for the heartbeat READ and the token RECV.
+        QueueDepths {
+            send: self.send_pipeline as u32 + 1,
+            recv: self.recv_pipeline as u32 + 1,
+        }
+    }
+}
+
+struct Sender {
+    window: ReadWindow,
+    remote_head: RemoteRegion,
+    sample: Option<RegisteredBuf>,
+    read: Option<Submitted<op::Read<RegisteredBuf>>>,
+}
+
+impl Sender {
+    // Post immediately on pressure or low water. Progress retries transient
+    // admission contention even if the application cancels the blocked write.
+    fn refresh(&mut self, qp: &QueuePair) -> Result<()> {
+        if !self.window.needs_head_read() || qp.is_closing() {
+            return Ok(());
+        }
+        let sample = self
+            .sample
+            .take()
+            .ok_or(Error::ConnectionFault("missing head READ buffer"))?;
+        match qp.try_submit(op::Read::new(sample, self.remote_head, 0)) {
+            Ok(ticket) => {
+                self.read = Some(ticket);
+                self.window.head_read_posted()
+            }
+            Err(PostError::Rejected(Error::WouldBlock, op)) => {
+                self.sample = Some(op.into_inner());
+                Ok(())
+            }
+            Err(PostError::Rejected(Error::ConnectionFault(_), op)) if qp.is_closing() => {
+                self.sample = Some(op.into_inner());
+                Ok(())
+            }
+            Err(error) => Err(post_error(error)),
+        }
+    }
+}
+
+/// Full-duplex pipelined WRITE_WITH_IMM stream. Drive [`ReadRingProgress`]
+/// independently of application I/O, alongside the core driver.
+///
+/// Requires the Linux DMA assumptions of [`SharedRegisteredMemory`], matching
+/// native byte order and coherent, untorn aligned four-byte remote READs
+/// during CPU updates. Verbs does not advertise the last property. As in
+/// the original protocol, a torn but plausible sample can corrupt the stream.
+pub struct ReadRingStream {
+    shared: Arc<Shared<Sender>>,
+    remote: RemoteRegion,
+    send_ring: RegisteredBufRanges,
+    max_message_size: usize,
+    closing: bool,
+}
+
+/// Collects data and head completions and replenishes notification receives.
+/// Dropping it before completion aborts the connection.
+#[must_use = "drive read-ring progress alongside application I/O"]
+pub struct ReadRingProgress {
+    shared: Arc<Shared<Sender>>,
+    notifications: Notifications,
+    done: bool,
+}
+
+impl ReadRingStream {
+    /// Connect and exchange tokens. Apply the caller's timeout to this future.
+    pub async fn connect(
+        driver: &DriverHandle,
+        addr: SocketAddr,
+        config: ReadRingConfig,
+    ) -> Result<(Self, ReadRingProgress)> {
+        let rx = config.validate()?;
+        let prepared = driver
+            .prepare_connect_with_depths(addr, config.depths())
+            .await?;
+        Self::establish(prepared, config, rx).await
+    }
+
+    /// Accept and exchange tokens. A caller deadline includes the listener wait.
+    pub async fn accept(
+        listener: &Listener,
+        config: ReadRingConfig,
+    ) -> Result<(Self, ReadRingProgress)> {
+        let rx = config.validate()?;
+        let prepared = listener.prepare_accept_with_depths(config.depths()).await?;
+        Self::establish(prepared, config, rx).await
+    }
+
+    async fn establish(
+        prepared: PreparedQueuePair,
+        config: ReadRingConfig,
+        rx: ReceiveRing,
+    ) -> Result<(Self, ReadRingProgress)> {
+        let caps = prepared.capabilities()?;
+        if !caps.immediate_data
+            || config.recv_pipeline >= caps.recv_capacity
+            || config.send_pipeline >= caps.send_capacity
+        {
+            return Err(Error::InvalidArg(
+                "insufficient read-ring QP capabilities".into(),
+            ));
+        }
+        let memory = SharedRegisteredMemory::register(prepared.pd(), config.ring_capacity)?;
+        let sample = RegisteredBuf::register(prepared.pd(), vec![0; 4])?;
+        let (token, receives) = prepost(&prepared, config.recv_pipeline, 32)?;
+        let qp = prepared.connect().await?;
+        if qp.capabilities()?.read_capacity == 0 {
+            return Err(Error::InvalidArg(
+                "read ring requires outbound READ capacity".into(),
+            ));
+        }
+        let grant = qp.publish_shared(memory)?;
+        let head = qp.publish_u32(0)?;
+        let bytes = encode_read_token(grant.descriptor(), head.descriptor())?;
+        let token = exchange(&qp, token, bytes).await?;
+        let (remote, remote_head) = decode_read_token(token.as_slice())?;
+        let tx = Sender {
+            window: ReadWindow::new(
+                remote.capacity(),
+                config.send_pipeline,
+                config.min_free_threshold,
+            )?,
+            remote_head,
+            sample: Some(sample),
+            read: None,
+        };
+        let send_ring = RegisteredBufRanges::new(qp.pd(), remote.capacity())?;
+        let notifications = Notifications::new(&qp, receives);
+        let shared = Shared::new(qp, grant, Some(head), tx, rx, config.send_pipeline);
+        let stream = Self {
+            shared: shared.clone(),
+            remote,
+            send_ring,
+            max_message_size: config.max_message_size,
+            closing: false,
+        };
+        Ok((
+            stream,
+            ReadRingProgress {
+                shared,
+                notifications,
+                done: false,
+            },
+        ))
+    }
+
+    fn poll_send(&self, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        let requested = bufs
+            .iter()
+            .fold(0usize, |n, buf| n.saturating_add(buf.len()))
+            .min(self.max_message_size);
+        if requested == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let shared = &self.shared;
+        shared.writer.register(cx.waker());
+        if self.closing || shared.qp.is_closing() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let (mut tx, writes) = ready!(shared.begin_post(cx))?;
+        let mut attempted = false;
+        let mut posted = false;
+        let mut result = tx.window.try_write(requested, writes, |wr| {
+            attempted = true;
+            let start = wr.offset();
+            let slot = self
+                .send_ring
+                .try_acquire(start..start + wr.payload_len())?;
+            shared.post_write(slot, bufs, self.remote, wr)?;
+            posted = true;
+            Ok(())
+        });
+        let refresh = tx.window.needs_head_read();
+        if refresh
+            && matches!(result, Ok(_) | Err(Error::WouldBlock))
+            && let Err(error) = tx.refresh(&shared.qp)
+        {
+            if let Ok(accepted) = result {
+                // The data WR already owns this prefix. Reporting a failed
+                // write could cause the caller to send the same bytes twice.
+                tracing::error!(%error, accepted, "head READ failed after accepted WRITE");
+                shared.finish(Status::Failed);
+            } else {
+                result = Err(error);
+            }
+        }
+        shared.end_post(cx, tx, attempted, posted || refresh, result)
+    }
+}
+
+impl ReadRingProgress {
+    fn poll_head(&self, cx: &mut Context<'_>) -> Result<bool> {
+        let shared = &self.shared;
+        let mut state = shared.state.lock().unwrap();
+        let Some(tx) = &mut state.tx else {
+            state.waiting_for_tx = true;
+            return Ok(false);
+        };
+        if let Some(ticket) = &mut tx.read {
+            let Poll::Ready((result, sample)) = Pin::new(ticket).poll(cx) else {
+                return Ok(false);
+            };
+            tx.read = None;
+            if !(flushed(&result) && shared.qp.is_closing()) {
+                result?;
+                tx.window
+                    .on_head(sample.as_slice().try_into().expect("four-byte READ"))?;
+            }
+            tx.sample = Some(sample);
+            drop(state);
+            // Unchanged samples also drive heartbeat retries.
+            shared.writer.wake();
+        } else if tx.window.needs_head_read() && !shared.qp.is_closing() {
+            let mut tx = state.tx.take().unwrap();
+            drop(state);
+            let result = tx.refresh(&shared.qp);
+            shared.state.lock().unwrap().tx = Some(tx);
+            result?;
+            cx.waker().wake_by_ref();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let shared = &self.shared;
+        self.notifications.start(shared, cx)?;
+        self.notifications
+            .drain(&shared.qp, cx, |event, reposted| {
+                shared.on_write(event, reposted)?;
+                Ok(true)
+            })?;
+        if self.poll_head(cx)? && self.notifications.drained(shared) {
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Pending
+    }
+}
+
+impl Future for ReadRingProgress {
+    type Output = Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = ready!(self.turn(cx));
+        self.done = true;
+        self.shared.finish(if result.is_ok() {
+            Status::Eof
+        } else {
+            Status::Failed
+        });
+        Poll::Ready(result)
+    }
+}
+
+impl Drop for ReadRingProgress {
+    fn drop(&mut self) {
+        if !self.done {
+            self.shared.finish(Status::Failed);
+        }
+    }
+}
+
+impl Drop for ReadRingStream {
+    fn drop(&mut self) {
+        if !self.shared.qp.is_closing() {
+            self.shared.qp.abort();
+        }
+    }
+}
+
+impl AsyncRead for ReadRingStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.shared.poll_bytes(cx, buf.len(), |n| &mut buf[..n])
+    }
+}
+
+impl AsyncWrite for ReadRingStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_send(cx, &[IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_send(cx, bufs)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shared.poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.closing = true;
+        self.shared.poll_close(cx)
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl tokio::io::AsyncRead for ReadRingStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let n = ready!(
+            self.shared
+                .poll_bytes(cx, buf.remaining(), |n| buf.initialize_unfilled_to(n))
+        )?;
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl tokio::io::AsyncWrite for ReadRingStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(self, cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write_vectored(self, cx, bufs)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(self, cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_close(self, cx)
+    }
+}

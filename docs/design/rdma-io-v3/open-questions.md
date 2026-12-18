@@ -74,7 +74,8 @@ implementation or hardware test results. Each blocker applies to the layer named
   storage. Qualify hardware providers for coherence and DMA retirement.
   RXE writes from the kernel and does not exercise physical RNIC DMA.
 - [ ] Establish which providers and platforms guarantee coherent, untorn
-  four-byte head reads during CPU updates before enabling read ring.
+  four-byte head reads during CPU updates. The [read ring](ring-streams.md#head-publication-and-grant-release)
+  assumes this property; a successful verbs query cannot establish it.
 
 ## Ordering and progress
 
@@ -103,7 +104,8 @@ implementation or hardware test results. Each blocker applies to the layer named
 - [x] Check credit-ring [receive budgets](ring-streams.md#setup-and-receive-budgets)
   with asymmetric depths and message sizes on supported providers. Test
   setup rejection on iWARP without adding fields to the wire format.
-- [ ] Repeat for read ring, including head refresh while data is in flight.
+- [x] Test read-ring progress on RXE, including head refresh while data
+  is in flight, doorbell pressure and a control flush before disconnect.
 
 ## Terminal failure and cancellation
 

@@ -296,6 +296,13 @@ impl Registry {
         self.send.lock().unwrap().read_limit = limit;
     }
 
+    pub(super) fn read_capacity(&self) -> usize {
+        let table = self.send.lock().unwrap();
+        usize::from(table.read_limit)
+            .min(table.slots.len())
+            .min(table.operation_limit)
+    }
+
     /// After admission stops, a posting token (even with an early CQE) still
     /// holds a route. Completed but uncollected tickets do not.
     pub(super) fn drained(&self) -> bool {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
 use crate::v3::op::private::Direction;
-use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+use crate::v3::{CloseReason, CompletionMode, RdmaDriver, RegisteredBuf, TokioReactor};
 use crate::wc::WorkCompletion;
 use futures::{AsyncReadExt, FutureExt};
 use std::task::Waker;

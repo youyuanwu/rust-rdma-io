@@ -72,6 +72,16 @@ pool handle cannot invalidate leases held by the application or driver.
 The slot index identifies storage, not an operation. Reusing a buffer does
 not reuse a live `wr_id`.
 
+## Variable-size local ranges
+
+`RegisteredBufRanges::new(pd, capacity)` allocates one local registration.
+`try_acquire(start..end)` returns an empty `RegisteredBuf` bounded by
+that range, or `WouldBlock` if a live lease overlaps it. Leases may be
+released in any order. Empty ranges can represent padding without an SGE.
+The [read ring](transport-migration.md#read-ring-stream) gathers directly
+into these ranges at the peer's offsets. A peer head advance frees remote
+bytes but cannot release a local lease still held by a WRITE.
+
 ## Copy-only shared buffers
 
 `SharedRegisteredMemory::register(pd, capacity)` allocates a zeroed

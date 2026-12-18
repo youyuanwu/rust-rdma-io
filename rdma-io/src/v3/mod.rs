@@ -47,9 +47,10 @@ pub mod stream;
 mod submitted;
 
 pub use buf::{
-    PoolConfig, RdmaBuf, RdmaBufMut, ReceivedBuf, RegisteredBuf, RegisteredBufPool, RegisteredSlice,
+    PoolConfig, RdmaBuf, RdmaBufMut, ReceivedBuf, RegisteredBuf, RegisteredBufPool,
+    RegisteredBufRanges, RegisteredSlice,
 };
-pub use driver::{CompletionMode, DriverBuilder, DriverHandle, Listener, RdmaDriver};
+pub use driver::{CompletionMode, DriverBuilder, DriverHandle, Listener, QueueDepths, RdmaDriver};
 pub use op::{Operation, RecvEvent};
 pub use post::PostError;
 pub use qp::{CloseReason, PreparedQueuePair, QpCapabilities, QueuePair};
@@ -57,7 +58,7 @@ pub use qp::{CloseReason, PreparedQueuePair, QpCapabilities, QueuePair};
 pub use reactor::TokioReactor;
 pub use reactor::{FdNotifier, Reactor};
 pub use remote::{
-    ExportId, ExportedRegion, PreparedExport, RemoteAccess, RemoteRegion, SharedExport,
+    ExportId, ExportedRegion, ExportedU32, PreparedExport, RemoteAccess, RemoteRegion, SharedExport,
 };
 pub use shared::SharedRegisteredMemory;
 pub use submitted::Submitted;

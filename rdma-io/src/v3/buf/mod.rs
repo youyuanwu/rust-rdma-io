@@ -11,7 +11,7 @@ mod pool;
 mod slots;
 
 use pool::PooledBuf;
-pub use pool::{PoolConfig, RegisteredBufPool};
+pub use pool::{PoolConfig, RegisteredBufPool, RegisteredBufRanges};
 
 mod private {
     use super::OwnedMemoryRegion;
@@ -75,7 +75,7 @@ enum Storage {
     Pooled(PooledBuf),
 }
 
-/// An exclusive lease on one pool slot or a directly registered allocation.
+/// An exclusive lease on a slot, a range or a directly registered allocation.
 pub struct RegisteredBuf {
     storage: Storage,
     len: usize,

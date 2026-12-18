@@ -2,14 +2,16 @@
 
 [v3 overview](README.md) | [Wire contract](transport-migration.md#wire-contract) | [Teardown](teardown.md#remote-access)
 
-**Phase 7.3: [credit-ring stream](transport-migration.md#credit-ring-stream) implemented on Linux, tested on RXE.**
+**Phase 7.4: [credit-ring](transport-migration.md#credit-ring-stream) and
+[read-ring](transport-migration.md#read-ring-stream) streams implemented on Linux, tested on RXE.**
 The read ring needs one additional guarantee: a coherent, untorn
 four-byte head read concurrent with a CPU update. Both streams use the
 same [copy-out boundary](#receive-copy-boundary): remotely writable bytes
 are never borrowed as Rust payloads, even inside the library.
 
-`CreditRingStream` implements the standard byte-stream traits directly in
-`v3::stream`; `ReadRingStream` will follow the same pattern. Share concrete range accounting, not a
+`CreditRingStream` and `ReadRingStream` implement the standard byte-stream
+traits directly in `v3::stream`. They share [ring I/O](../../../rdma-io/src/v3/stream/ring_io.rs)
+and concrete range accounting, not a
 transport trait, dispatch enum or access to private driver state. Preserve
 the existing tokens, immediate words and head encoding exactly. There is
 no extra readiness, FIN or release message.
@@ -69,6 +71,8 @@ The third is a memory-safety obligation even if both queues are empty.
    ID before sending its descriptor. Send exactly one token in each
    direction. The caller [bounds setup](transport-migration.md#credit-ring-stream),
    including the wait for the peer token, with its runtime's timeout.
+   Both token operations race `qp.closed()` so a terminal fault cannot
+   leave setup waiting for a quarantined operation to return its buffer.
 4. Require an ordinary SEND of the exact token size, expected version and
    zero reserved bytes. Check address arithmetic, capacity `1..=65536`
    (`2..=65536` for read ring), and the separate aligned four-byte head.
@@ -239,7 +243,15 @@ stop polling reads under write pressure.
   tickets to bounded protocol state, not unposted operations to a worker.
   Reserve room for each ticket before posting. Progress collects tickets,
   records failures and wakes writers and flush waiters.
-- Progress owns notification reposts, release tracking and control posts.
+- Progress owns notification reposts, credit SENDs and control completions.
+  The [read-ring writer](../../../rdma-io/src/v3/stream/read.rs) posts a
+  required head READ immediately. Progress retries transient contention
+  and applies samples only after the writer restores the ledger. A fatal
+  proactive READ posting error cannot undo a successful data WRITE. Return
+  the accepted byte count, abort the connection and report failure through
+  progress, flush and subsequent writes. The reader
+  publishes released bytes under the same lock as padding release so the
+  head cannot regress across concurrent updates.
   Poll receives, released ranges, send and head READ completions, and
   closure with bounded work per turn. Never await control completion
   to the exclusion of receives. Retain wake registrations across turns.
@@ -252,15 +264,15 @@ stop polling reads under write pressure.
 - Dropping progress aborts the QP and wakes I/O waiters with failure.
   On closure, preserve validated unread data and account for final receive
   tickets. Do not infer EOF merely from `closed()` or one flushed WR.
-  Credit-ring progress waits for `retired()` and drains the ordered tickets
+  Both protocols wait for `retired()` and drain the ordered tickets
   before publishing EOF. Final records without a replacement receive remain
-  readable but never generate new credits. The stream retains the grant
+  readable but never return capacity. The stream retains the grant
   until drop; after retirement the registry releases unclaimed storage.
 - If shutdown closes admission during a write, roll back the rejected
   record and report `BrokenPipe` without discarding unread data. An
-  ambiguous post remains fatal. A flushed credit SEND stops further credit
-  posts but leaves the disconnect classification to the driver, even when
-  the SEND flush precedes all receive flushes and the CM event.
+  ambiguous post remains fatal. A flushed credit SEND or head READ leaves
+  the disconnect classification to the driver, even when the control
+  flush precedes all receive flushes and the CM event.
 
 ## Safety and release gates
 
@@ -352,11 +364,14 @@ completion modes. Hardware qualification remains open.
 
 ### Head publication and grant release
 
-**Head publication.** An aligned `AtomicU32::store(Release)` alone is not
-a portable atomicity contract with an RNIC. Require provider/platform
-evidence for coherent, untorn native-endian reads. Prefix validation detects
-some bad samples, not a torn value that happens to equal a valid boundary.
-Keep read ring disabled on unverified combinations.
+**Head publication.** `qp.publish_u32(0)` registers a separate aligned
+`AtomicU32` for remote READ only. A release store orders local consumption
+before the update but does not establish a portable atomicity contract
+with an RNIC. Like the original read ring, selecting this protocol assumes
+coherent, untorn native-endian reads. There is no verbs capability bit for
+this. Prefix validation detects some bad samples, not a torn value that
+happens to equal a valid boundary. Such a sample could allow premature
+reuse and corrupt data. RXE tests do not qualify a hardware provider.
 
 **Whole-grant release.** The existing wire formats have no final release
 acknowledgement. Neither credits nor a head update retires the peer's key.

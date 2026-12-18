@@ -31,7 +31,8 @@ wire codecs and flow-control state. The Linux
 [credit-ring stream](transport-migration.md#credit-ring-stream) uses
 library-owned heap storage and caller-driven protocol progress.
 It requires immediate data and assumes [coherent external writes](ring-streams.md#receive-copy-boundary).
-The read-ring stream is still pending.
+The [read-ring stream](transport-migration.md#read-ring-stream) adds a
+separate aligned head registration and assumes untorn four-byte RDMA READs.
 
 ## Library boundary
 

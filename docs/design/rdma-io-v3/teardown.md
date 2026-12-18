@@ -217,6 +217,14 @@ outlive the registration. This gate protects local copies only. The registry
 waits for QP retirement before closing a published buffer. Unread bytes can still be copied after
 disconnect until the application requests release.
 
+`qp.publish_u32(initial)` registers just the four bytes of an aligned
+`Arc<AtomicU32>` for remote READ. The registry retains its own allocation
+reference and the PD through deregistration, including when the receipt
+is dropped. `ExportedU32::store` updates the same word without borrowing
+the registration. After reclamation it only updates private memory.
+See [head publication](ring-streams.md#head-publication-and-grant-release)
+for the additional coherence assumption.
+
 The opaque `ExportId` is local, process-unique and distinct from an rkey.
 Match a protocol acknowledgement to that ID; never infer it from a recycled
 hardware key. The core adds no headers, hidden SENDs, receive slots or tasks.
@@ -281,9 +289,10 @@ Software-provider examples:
   This is not a verbs size limit. Write-only grants do not supply READ
   replies. Ring protocols separately require immediate data.
 
-Both [receipts](../../../rdma-io/src/v3/remote.rs) support `reclaim().await`.
-After dropping one, use `qp.reclaim_export(id).await` for a vector or
-`qp.reclaim_shared(id).await` for a copy-only buffer. A shared notification persists
+All [receipts](../../../rdma-io/src/v3/remote.rs) support `reclaim().await`.
+After dropping one, use `qp.reclaim_export(id).await` for a vector,
+`qp.reclaim_shared(id).await` for a copy-only buffer or `qp.reclaim_u32(id).await`
+for a word. A shared notification persists
 across waiter cancellation, even after driver exit. Only after retirement
 does a waiter remove the matching entry. No await or registry lock
 spans local copy drain or [MR deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html).

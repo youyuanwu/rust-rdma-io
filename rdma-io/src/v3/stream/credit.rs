@@ -1,22 +1,19 @@
 //! Version-1 credit-ring byte stream. Hardware progress stays in the v3 driver.
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use futures::future::BoxFuture;
-use futures::task::AtomicWaker;
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::ring::{CreditWindow, ReceiveRing, decode_credit_token, encode_credit_token};
+use super::ring_io::{Notifications, Shared, Status, exchange, flushed, post_error, prepost};
 use crate::v3::{
-    CloseReason, DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueuePair,
-    RdmaBuf, RecvEvent, RegisteredBuf, RegisteredBufPool, RemoteRegion, SharedExport,
-    SharedRegisteredMemory, Submitted, op,
+    DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, RdmaBuf, RecvEvent,
+    RegisteredBufPool, RemoteRegion, SharedRegisteredMemory, Submitted, op,
 };
 use crate::{Error, Result};
 
@@ -56,59 +53,13 @@ impl CreditRingConfig {
     }
 }
 
-type Receive = Submitted<op::Recv<RegisteredBuf>>;
-type Write = Submitted<op::Write<RegisteredBuf>>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
-    Active,
-    Eof,
-    Failed,
-}
-
-struct State {
-    // Taken by the sole writer during synchronous posting. Peer advances
-    // wait for its return, including when only the padding was accepted.
-    tx: Option<CreditWindow>,
-    waiting_for_tx: bool,
-    rx: ReceiveRing,
-    writes: VecDeque<Write>,
-    status: Status,
-}
-
-struct Shared {
-    qp: QueuePair,
-    grant: SharedExport,
-    state: Mutex<State>,
-    reader: AtomicWaker,
-    writer: AtomicWaker,
-    progress: AtomicWaker,
-}
-
-impl Shared {
-    fn finish(&self, status: Status) {
-        let mut state = self.state.lock().unwrap();
-        if state.status != Status::Active {
-            return;
-        }
-        state.status = status;
-        drop(state);
-        if status == Status::Failed {
-            self.qp.abort();
-        }
-        self.reader.wake();
-        self.writer.wake();
-        self.progress.wake();
-    }
-}
-
 /// A full-duplex WRITE_WITH_IMM stream with cumulative SEND_WITH_IMM credits.
 /// Drive the returned [`CreditRingProgress`] independently of application I/O
 /// and keep the core driver running. Close disconnects both directions.
 /// Requires immediate data and the coherent Linux DMA assumptions of
 /// [`SharedRegisteredMemory`]. A doorbell does not freeze the payload.
 pub struct CreditRingStream {
-    shared: Arc<Shared>,
+    shared: Arc<Shared<CreditWindow>>,
     remote: RemoteRegion,
     pool: RegisteredBufPool,
     max_message_size: usize,
@@ -119,21 +70,12 @@ pub struct CreditRingStream {
 /// Dropping this future before completion aborts the connection.
 #[must_use = "drive credit-ring progress alongside application I/O"]
 pub struct CreditRingProgress {
-    shared: Arc<Shared>,
-    receives: VecDeque<Receive>,
-    repost: Option<(RecvEvent, RegisteredBuf)>,
+    shared: Arc<Shared<CreditWindow>>,
+    notifications: Notifications,
     deferred: Option<RecvEvent>,
     credit: Option<Submitted<op::Send<()>>>,
     advertised: u32,
-    retirement: BoxFuture<'static, Result<()>>,
-    retired: bool,
     done: bool,
-}
-
-fn post_error<T>(error: PostError<T>) -> Error {
-    match error {
-        PostError::Rejected(error, _) | PostError::Fault(error) => error,
-    }
 }
 
 impl CreditRingStream {
@@ -184,53 +126,15 @@ impl CreditRingStream {
                 buffer_count: config.send_window,
             },
         )?;
-        let slots = RegisteredBufPool::new(
-            pd,
-            PoolConfig {
-                buffer_size: 1,
-                buffer_count: depth,
-            },
-        )?;
-        let token = RegisteredBuf::register(pd, vec![0; 20])?;
-        let token = prepared
-            .try_submit(op::Recv::new(token))
-            .map_err(post_error)?;
-        let mut receives = VecDeque::with_capacity(depth);
-        for _ in 0..depth {
-            receives.push_back(
-                prepared
-                    .try_submit(op::Recv::new(slots.try_acquire()?))
-                    .map_err(post_error)?,
-            );
-        }
+        let (token, receives) = prepost(&prepared, depth, 20)?;
         let qp = prepared.connect().await?;
         let grant = qp.publish_shared(memory)?;
         let bytes = encode_credit_token(grant.descriptor())?;
-        let send = RegisteredBuf::register(qp.pd(), bytes.to_vec())?;
-        qp.send(send).await.0?;
-        let (event, token) = token.await;
-        if event? != (RecvEvent::Message { len: 20, imm: None }) {
-            return Err(Error::ConnectionFault(
-                "expected plain credit-ring token SEND",
-            ));
-        }
+        let token = exchange(&qp, token, bytes).await?;
         let remote = decode_credit_token(token.as_slice())?;
         let tx = CreditWindow::new(remote.capacity(), config.send_window)?;
-        let observer = qp.clone();
-        let shared = Arc::new(Shared {
-            qp,
-            grant,
-            state: Mutex::new(State {
-                tx: Some(tx),
-                waiting_for_tx: false,
-                rx,
-                writes: VecDeque::with_capacity(config.send_window),
-                status: Status::Active,
-            }),
-            reader: AtomicWaker::new(),
-            writer: AtomicWaker::new(),
-            progress: AtomicWaker::new(),
-        });
+        let notifications = Notifications::new(&qp, receives);
+        let shared = Shared::new(qp, grant, None, tx, rx, config.send_window);
         let stream = Self {
             shared: shared.clone(),
             remote,
@@ -240,20 +144,10 @@ impl CreditRingStream {
         };
         let progress = CreditRingProgress {
             shared,
-            receives,
-            repost: None,
+            notifications,
             deferred: None,
             credit: None,
             advertised: 0,
-            retirement: Box::pin(async move {
-                match observer.closed().await {
-                    CloseReason::PeerDisconnected | CloseReason::LocalClose => {
-                        observer.retired().await
-                    }
-                    _ => Err(Error::ConnectionFault("credit-ring connection failed")),
-                }
-            }),
-            retired: false,
             done: false,
         };
         Ok((stream, progress))
@@ -282,96 +176,16 @@ impl CreditRingStream {
         requested: usize,
     ) -> Poll<io::Result<usize>> {
         let shared = &self.shared;
-        let mut tx = {
-            let mut state = shared.state.lock().unwrap();
-            if state.status != Status::Active {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
-            state.tx.take().expect("single credit-ring writer")
-        };
+        let (mut tx, _) = ready!(shared.begin_post(cx))?;
         let mut attempted = false;
         let mut posted = false;
         let result = tx.try_write(requested, |wr| {
             attempted = true;
-            let mut slot = self.pool.try_acquire()?;
-            super::gather(&mut slot, bufs, wr.payload_len())?;
-            let op = op::Write::with_imm(slot, self.remote, wr.offset(), wr.immediate());
-            let ticket = match shared.qp.try_submit(op) {
-                Ok(ticket) => ticket,
-                Err(PostError::Rejected(Error::ConnectionFault(_), _))
-                    if shared.qp.is_closing() =>
-                {
-                    // Roll back only this unposted record. Earlier padding
-                    // stays charged and the receive side still drains.
-                    return Err(Error::WouldBlock);
-                }
-                Err(error) => return Err(post_error(error)),
-            };
-            shared.state.lock().unwrap().writes.push_back(ticket);
+            shared.post_write(self.pool.try_acquire()?, bufs, self.remote, wr)?;
             posted = true;
             Ok(())
         });
-        let mut state = shared.state.lock().unwrap();
-        state.tx = Some(tx);
-        let pending = !state.writes.is_empty();
-        let resume = std::mem::take(&mut state.waiting_for_tx);
-        drop(state);
-        if posted || resume {
-            shared.progress.wake();
-        }
-        match result {
-            Ok(n) => Poll::Ready(Ok(n)),
-            Err(Error::WouldBlock) if shared.qp.is_closing() => {
-                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
-            }
-            Err(Error::WouldBlock) => {
-                if attempted && !pending {
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Pending
-            }
-            Err(error) => {
-                shared.finish(Status::Failed);
-                Poll::Ready(Err(io::Error::other(error)))
-            }
-        }
-    }
-
-    fn poll_bytes<'a>(
-        &self,
-        cx: &mut Context<'_>,
-        capacity: usize,
-        destination: impl FnOnce(usize) -> &'a mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        if capacity == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let shared = &self.shared;
-        shared.reader.register(cx.waker());
-        let mut state = shared.state.lock().unwrap();
-        if state.status == Status::Failed {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
-        }
-        let credits = state.rx.credits();
-        match state.rx.read_prefix(capacity, |offset, n| {
-            shared.grant.read_into(offset, destination(n))
-        }) {
-            Ok(n) => {
-                let released = state.rx.credits() != credits;
-                drop(state);
-                if released {
-                    shared.progress.wake();
-                }
-                Poll::Ready(Ok(n))
-            }
-            Err(Error::WouldBlock) if state.status == Status::Eof => Poll::Ready(Ok(0)),
-            Err(Error::WouldBlock) => Poll::Pending,
-            Err(error) => {
-                drop(state);
-                shared.finish(Status::Failed);
-                Poll::Ready(Err(io::Error::other(error)))
-            }
-        }
+        shared.end_post(cx, tx, attempted, posted, result)
     }
 }
 
@@ -381,7 +195,7 @@ impl AsyncRead for CreditRingStream {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_bytes(cx, buf.len(), |n| &mut buf[..n])
+        self.shared.poll_bytes(cx, buf.len(), |n| &mut buf[..n])
     }
 }
 
@@ -403,30 +217,12 @@ impl AsyncWrite for CreditRingStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shared.writer.register(cx.waker());
-        let state = self.shared.state.lock().unwrap();
-        if state.status == Status::Failed {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if state.writes.is_empty() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
+        self.shared.poll_flush(cx)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.closing = true;
-        ready!(self.as_mut().poll_flush(cx))?;
-        let shared = &self.shared;
-        if !shared.qp.is_closing() {
-            shared.qp.request_close();
-        }
-        match shared.state.lock().unwrap().status {
-            Status::Active => Poll::Pending,
-            Status::Failed => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Status::Eof => Poll::Ready(Ok(())),
-        }
+        self.shared.poll_close(cx)
     }
 }
 
@@ -439,106 +235,32 @@ impl Drop for CreditRingStream {
 }
 
 impl CreditRingProgress {
-    fn collect_writes(&self, cx: &mut Context<'_>) -> Result<()> {
-        let mut state = self.shared.state.lock().unwrap();
-        let before = state.writes.len();
-        while let Some(ticket) = state.writes.front_mut() {
-            let Poll::Ready((result, _)) = Pin::new(ticket).poll(cx) else {
-                break;
-            };
-            result?;
-            state.writes.pop_front();
-        }
-        if state.writes.len() != before {
-            drop(state);
-            self.shared.writer.wake();
-        }
-        Ok(())
-    }
-
-    fn apply_credit(&mut self, event: RecvEvent) -> Result<bool> {
-        let mut state = self.shared.state.lock().unwrap();
-        let Some(tx) = &mut state.tx else {
-            state.waiting_for_tx = true;
-            self.deferred = Some(event);
-            return Ok(false);
-        };
-        tx.on_credit(event)?;
-        drop(state);
-        self.shared.writer.wake();
-        Ok(true)
-    }
-
     fn notifications(&mut self, cx: &mut Context<'_>) -> Result<()> {
-        if let Some(event) = self.deferred.take()
-            && !self.apply_credit(event)?
+        let shared = &self.shared;
+        let deferred = self.deferred.take();
+        let mut apply = |event, reposted| {
+            match event {
+                RecvEvent::RemoteWrite { .. } => shared.on_write(event, reposted)?,
+                RecvEvent::Message { .. } => {
+                    let mut state = shared.state.lock().unwrap();
+                    let Some(tx) = &mut state.tx else {
+                        state.waiting_for_tx = true;
+                        self.deferred = Some(event);
+                        return Ok(false);
+                    };
+                    tx.on_credit(event)?;
+                    drop(state);
+                    shared.writer.wake();
+                }
+            }
+            Ok(true)
+        };
+        if let Some(event) = deferred
+            && !apply(event, false)?
         {
             return Ok(());
         }
-        // At most one RQ's worth of completions per turn. Repost before
-        // spending a peer credit or publishing a released payload range.
-        let budget = self.receives.len() + usize::from(self.repost.is_some());
-        for _ in 0..budget {
-            let (event, slot) = if let Some(pending) = self.repost.take() {
-                pending
-            } else {
-                let ticket = self.receives.front_mut().unwrap();
-                let Poll::Ready((result, slot)) = Pin::new(ticket).poll(cx) else {
-                    return Ok(());
-                };
-                self.receives.pop_front();
-                if matches!(
-                    result,
-                    Err(Error::WorkCompletion {
-                        status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
-                        ..
-                    })
-                ) {
-                    continue;
-                }
-                (result?, slot)
-            };
-            let qp = &self.shared.qp;
-            let reposted = if qp.is_closing() {
-                false
-            } else {
-                match qp.try_submit(op::Recv::new(slot)) {
-                    Ok(ticket) => {
-                        self.receives.push_back(ticket);
-                        true
-                    }
-                    Err(PostError::Rejected(Error::WouldBlock, op)) => {
-                        self.repost = Some((event, op.into_inner()));
-                        cx.waker().wake_by_ref();
-                        return Ok(());
-                    }
-                    Err(PostError::Rejected(Error::ConnectionFault(_), _)) if qp.is_closing() => {
-                        false
-                    }
-                    Err(error) => return Err(post_error(error)),
-                }
-            };
-            match event {
-                RecvEvent::RemoteWrite { .. } => {
-                    let mut state = self.shared.state.lock().unwrap();
-                    let id = state.rx.on_write(event)?;
-                    if reposted {
-                        state.rx.reposted(id)?;
-                    }
-                    drop(state);
-                    self.shared.reader.wake();
-                }
-                RecvEvent::Message { .. } => {
-                    if !self.apply_credit(event)? {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        if !self.receives.is_empty() {
-            cx.waker().wake_by_ref();
-        }
-        Ok(())
+        self.notifications.drain(&shared.qp, cx, apply)
     }
 
     fn return_credits(&mut self, cx: &mut Context<'_>) -> Result<()> {
@@ -548,13 +270,10 @@ impl CreditRingProgress {
                 return Ok(());
             };
             self.credit = None;
-            match result {
-                Err(Error::WorkCompletion {
-                    status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
-                    ..
-                }) if qp.is_closing() => return Ok(()),
-                result => result?,
+            if flushed(&result) && qp.is_closing() {
+                return Ok(());
             }
+            result?;
         }
         let count = self.shared.state.lock().unwrap().rx.credits();
         if count != self.advertised && !qp.is_closing() {
@@ -576,28 +295,14 @@ impl CreditRingProgress {
     }
 
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.shared.progress.register(cx.waker());
-        if !self.retired
-            && let Poll::Ready(result) = self.retirement.as_mut().poll(cx)
-        {
-            result?;
-            self.retired = true;
-        }
-        self.collect_writes(cx)?;
+        self.notifications.start(&self.shared, cx)?;
         self.notifications(cx)?;
         self.return_credits(cx)?;
-        if self.retired
-            && self.receives.is_empty()
-            && self.repost.is_none()
-            && self.deferred.is_none()
+        if self.deferred.is_none()
             && self.credit.is_none()
+            && self.notifications.drained(&self.shared)
         {
-            let mut state = self.shared.state.lock().unwrap();
-            if state.tx.is_none() {
-                state.waiting_for_tx = true;
-            } else if state.writes.is_empty() {
-                return Poll::Ready(Ok(()));
-            }
+            return Poll::Ready(Ok(()));
         }
         Poll::Pending
     }
@@ -633,7 +338,10 @@ impl tokio::io::AsyncRead for CreditRingStream {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let n = ready!(self.poll_bytes(cx, buf.remaining(), |n| buf.initialize_unfilled_to(n)))?;
+        let n = ready!(
+            self.shared
+                .poll_bytes(cx, buf.remaining(), |n| buf.initialize_unfilled_to(n))
+        )?;
         buf.advance(n);
         Poll::Ready(Ok(()))
     }

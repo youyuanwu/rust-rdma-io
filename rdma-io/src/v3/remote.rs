@@ -5,7 +5,7 @@
 //! Verbs state queries alone cannot prove either property.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::channel::oneshot;
@@ -159,10 +159,76 @@ impl PreparedExport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExportId(u64);
 
+struct RegisteredWord {
+    mr: *mut rdma_io_sys::ibv_mr,
+    pd: Arc<ProtectionDomain>,
+    word: Arc<AtomicU32>,
+}
+
+// SAFETY: only the exclusive registration owner can deregister the MR.
+// CPU accesses to its stable, remote-read-only allocation are atomic.
+unsafe impl Send for RegisteredWord {}
+
+impl RegisteredWord {
+    fn deregister(&mut self) -> Result<()> {
+        let mr = std::mem::replace(&mut self.mr, std::ptr::null_mut());
+        // SAFETY: the registration and its owners are live, with no prior destroy.
+        let ret = unsafe { rdma_io_sys::ibv_dereg_mr(mr) };
+        if ret != 0 {
+            std::mem::forget(self.pd.clone());
+            std::mem::forget(self.word.clone());
+            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RegisteredWord {
+    fn drop(&mut self) {
+        if !self.mr.is_null()
+            && let Err(error) = self.deregister()
+        {
+            tracing::error!(%error, "ibv_dereg_mr failed; retaining registered word and PD");
+        }
+    }
+}
+
+/// An aligned, native-endian word readable by the peer. Atomic CPU stores
+/// do not guarantee untorn RDMA READs: that requires a coherent platform
+/// and a provider that samples an aligned four-byte word as a unit.
+#[must_use = "retain the receipt for publication or record its ID for release"]
+pub struct ExportedU32 {
+    life: Arc<Lifecycle>,
+    id: ExportId,
+    descriptor: RemoteRegion,
+    word: Arc<AtomicU32>,
+}
+
+impl ExportedU32 {
+    pub fn id(&self) -> ExportId {
+        self.id
+    }
+
+    pub fn descriptor(&self) -> RemoteRegion {
+        self.descriptor
+    }
+
+    /// Release-store locally. After reclamation this only updates private memory.
+    pub fn store(&self, value: u32) {
+        self.word.store(value, Ordering::Release);
+    }
+
+    /// Await retirement after close or abort, then deregister exactly once.
+    pub async fn reclaim(&self) -> Result<()> {
+        self.life.reclaim_u32(self.id).await
+    }
+}
+
 #[derive(Default)]
 struct Grants {
     owned: HashMap<ExportId, OwnedMemoryRegion>,
     shared: HashMap<ExportId, Arc<SharedRegisteredMemory>>,
+    words: HashMap<ExportId, RegisteredWord>,
     sender: Option<oneshot::Sender<bool>>,
     retired: bool,
 }
@@ -186,6 +252,56 @@ impl Default for Exports {
 }
 
 impl Lifecycle {
+    pub(super) fn publish_u32(
+        self: &Arc<Self>,
+        pd: &Arc<ProtectionDomain>,
+        initial: u32,
+    ) -> Result<ExportedU32> {
+        terminal_state(pd)?;
+        let word = Arc::new(AtomicU32::new(initial));
+        // SAFETY: register only the aligned word, not the Arc header. Both
+        // the allocation and PD remain owned until successful deregistration.
+        let mr = crate::error::from_ptr(unsafe {
+            rdma_io_sys::ibv_reg_mr(
+                pd.as_raw(),
+                word.as_ptr().cast(),
+                size_of::<u32>(),
+                AccessFlags::REMOTE_READ.bits() as i32,
+            )
+        })?;
+        let registration = RegisteredWord {
+            mr,
+            pd: pd.clone(),
+            word: word.clone(),
+        };
+        // SAFETY: registration owns this live MR.
+        let key = unsafe { (*mr).rkey };
+        let descriptor = RemoteRegion::new(word.as_ptr() as u64, key, 4, RemoteAccess::Read)?;
+        let id = self.insert(|grants, id| {
+            grants.words.insert(id, registration);
+        })?;
+        Ok(ExportedU32 {
+            life: self.clone(),
+            id,
+            descriptor,
+            word,
+        })
+    }
+
+    pub(super) async fn reclaim_u32(&self, id: ExportId) -> Result<()> {
+        self.wait_for_drain(id, |grants| grants.words.contains_key(&id))
+            .await?;
+        let mut registration = self
+            .exports
+            .grants
+            .lock()
+            .unwrap()
+            .words
+            .remove(&id)
+            .ok_or_else(|| unknown_export(id))?;
+        registration.deregister()
+    }
+
     fn publish(
         self: &Arc<Self>,
         pd: &Arc<ProtectionDomain>,
@@ -305,7 +421,7 @@ fn unknown_export(id: ExportId) -> Error {
 impl Exports {
     pub(super) fn len(&self) -> usize {
         let grants = self.grants.lock().unwrap();
-        grants.owned.len() + grants.shared.len()
+        grants.owned.len() + grants.shared.len() + grants.words.len()
     }
 
     pub(super) async fn retired(&self) -> Result<()> {
@@ -335,13 +451,16 @@ impl Drop for Exports {
         if grants.retired {
             return;
         }
-        let count = grants.owned.len() + grants.shared.len();
+        let count = grants.owned.len() + grants.shared.len() + grants.words.len();
         if count != 0 {
             for (_, mr) in grants.owned.drain() {
                 mr.quarantine();
             }
             for (_, memory) in grants.shared.drain() {
                 std::mem::forget(memory);
+            }
+            for (_, word) in grants.words.drain() {
+                std::mem::forget(word);
             }
             tracing::error!(
                 count,

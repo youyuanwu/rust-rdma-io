@@ -13,8 +13,9 @@ use super::post::Submitter;
 use super::receive::Managed;
 use super::remote::Exports;
 use super::{
-    ExportId, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut, ReceivedBuf,
-    RecvEvent, RemoteAccess, RemoteRegion, SharedExport, SharedRegisteredMemory, Submitted, op,
+    ExportId, ExportedU32, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut,
+    ReceivedBuf, RecvEvent, RemoteAccess, RemoteRegion, SharedExport, SharedRegisteredMemory,
+    Submitted, op,
 };
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -120,6 +121,8 @@ pub struct QueuePair(Arc<Endpoint>);
 pub struct QpCapabilities {
     pub send_capacity: usize,
     pub recv_capacity: usize,
+    /// Concurrent outbound READs. Zero until the CM handshake completes.
+    pub read_capacity: usize,
     pub immediate_data: bool,
 }
 
@@ -132,6 +135,7 @@ impl Endpoint {
         Ok(QpCapabilities {
             send_capacity: qp.registry.capacity(Direction::Send),
             recv_capacity: qp.registry.capacity(Direction::Recv),
+            read_capacity: qp.registry.read_capacity(),
             immediate_data: self.pd.context().transport_type()
                 == Some(rdma_io_sys::IBV_TRANSPORT_IB),
         })
@@ -228,6 +232,18 @@ impl QueuePair {
     pub fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
         self.0.check_export_open()?;
         self.0.life.publish_shared(&self.0.pd, memory)
+    }
+
+    /// Publish an aligned native-endian word for remote READs only.
+    /// See [`ExportedU32`] for the limits of concurrent publication.
+    pub fn publish_u32(&self, initial: u32) -> Result<ExportedU32> {
+        self.0.check_export_open()?;
+        self.0.life.publish_u32(&self.0.pd, initial)
+    }
+
+    /// Deregister a published word by ID after close or abort.
+    pub async fn reclaim_u32(&self, id: ExportId) -> Result<()> {
+        self.0.life.reclaim_u32(id).await
     }
 
     /// Number of grants still awaiting release, including detached ones.

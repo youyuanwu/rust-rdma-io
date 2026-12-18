@@ -160,7 +160,42 @@ const GRACEFUL: u8 = 1;
 pub(super) const ABORT: u8 = 2;
 const SETUP_BUDGET: usize = 32;
 
+/// Requested RC work queue depths. Each direction reserves the same number
+/// of completion entries and operation slots for the lifetime of the QP.
+#[derive(Clone, Copy, Debug)]
+pub struct QueueDepths {
+    pub send: u32,
+    pub recv: u32,
+}
+
+impl Default for QueueDepths {
+    fn default() -> Self {
+        let attr = QpInitAttr::default();
+        Self {
+            send: attr.max_send_wr,
+            recv: attr.max_recv_wr,
+        }
+    }
+}
+
+impl QueueDepths {
+    fn attributes(self) -> Result<QpInitAttr> {
+        if [self.send, self.recv]
+            .iter()
+            .any(|&n| n == 0 || n > i32::MAX as u32)
+        {
+            return Err(Error::InvalidArg("invalid queue depth".into()));
+        }
+        Ok(QpInitAttr {
+            max_send_wr: self.send,
+            max_recv_wr: self.recv,
+            ..Default::default()
+        })
+    }
+}
+
 struct Setup {
+    attr: QpInitAttr,
     owner: mpsc::UnboundedSender<Control>,
     reply: oneshot::Sender<Result<Endpoint>>,
 }
@@ -169,7 +204,6 @@ enum Control {
     #[cfg(test)]
     Create {
         pd: Arc<ProtectionDomain>,
-        attr: QpInitAttr,
         setup: Setup,
     },
     Listen {
@@ -203,7 +237,16 @@ impl Listener {
 
     /// Wait for a request and create its QP without starting the handshake.
     pub async fn prepare_accept(&self) -> Result<PreparedQueuePair> {
-        let (setup, rx) = self.driver.setup()?;
+        self.prepare_accept_with_depths(QueueDepths::default())
+            .await
+    }
+
+    /// Accept with per-connection send and receive queue reservations.
+    pub async fn prepare_accept_with_depths(
+        &self,
+        depths: QueueDepths,
+    ) -> Result<PreparedQueuePair> {
+        let (setup, rx) = self.driver.setup(depths.attributes()?)?;
         self.accepts
             .unbounded_send(setup)
             .map_err(|_| Error::ConnectionFault("listener closed"))?;
@@ -255,13 +298,14 @@ impl DriverHandle {
         }
     }
 
-    fn setup(&self) -> Result<(Setup, oneshot::Receiver<Result<Endpoint>>)> {
+    fn setup(&self, attr: QpInitAttr) -> Result<(Setup, oneshot::Receiver<Result<Endpoint>>)> {
         if self.shutdown.load(Ordering::Acquire) != RUNNING {
             return Err(SHUTDOWN);
         }
         let (reply, rx) = oneshot::channel();
         Ok((
             Setup {
+                attr,
                 owner: self.tx.clone(),
                 reply,
             },
@@ -293,7 +337,17 @@ impl DriverHandle {
 
     /// Resolve the peer and create an RC QP ready for preposted receives.
     pub async fn prepare_connect(&self, addr: SocketAddr) -> Result<PreparedQueuePair> {
-        let (setup, rx) = self.setup()?;
+        self.prepare_connect_with_depths(addr, QueueDepths::default())
+            .await
+    }
+
+    /// Resolve and prepare a QP with per-connection queue reservations.
+    pub async fn prepare_connect_with_depths(
+        &self,
+        addr: SocketAddr,
+        depths: QueueDepths,
+    ) -> Result<PreparedQueuePair> {
+        let (setup, rx) = self.setup(depths.attributes()?)?;
         self.tx
             .unbounded_send(Control::Resolve(addr, setup))
             .map_err(|_| EXITED)?;
@@ -324,9 +378,9 @@ impl DriverHandle {
         pd: Arc<ProtectionDomain>,
         attr: QpInitAttr,
     ) -> Result<Endpoint> {
-        let (setup, rx) = self.setup()?;
+        let (setup, rx) = self.setup(attr)?;
         self.tx
-            .unbounded_send(Control::Create { pd, attr, setup })
+            .unbounded_send(Control::Create { pd, setup })
             .map_err(|_| EXITED)?;
         rx.await.map_err(|_| EXITED)?
     }
@@ -593,9 +647,11 @@ impl<R: Reactor> Progress<R> {
         let running = self.shutdown.load(Ordering::Acquire) == RUNNING;
         match message {
             #[cfg(test)]
-            Control::Create { pd, attr, setup } => {
+            Control::Create { pd, setup } => {
                 if !setup.reply.is_canceled() {
-                    let _ = setup.reply.send(self.create(pd, attr, setup.owner, None));
+                    let _ = setup
+                        .reply
+                        .send(self.create(pd, setup.attr, setup.owner, None));
                 }
             }
             Control::Listen {
@@ -724,12 +780,7 @@ impl<R: Reactor> Progress<R> {
         for (setup, connection) in ready {
             if !setup.reply.is_canceled() {
                 let result = connection.and_then(|cm| {
-                    self.create(
-                        self.ctx.alloc_pd()?,
-                        QpInitAttr::default(),
-                        setup.owner,
-                        Some(cm),
-                    )
+                    self.create(self.ctx.alloc_pd()?, setup.attr, setup.owner, Some(cm))
                 });
                 // Cancellation after creation drops the endpoint and forces retirement.
                 let _ = setup.reply.send(result);
