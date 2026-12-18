@@ -14,6 +14,7 @@ pub(super) mod private {
     pub struct Prepared {
         pub(in crate::v3) sge: Option<Sge>,
         pub(in crate::v3) remote: Option<(u64, u32)>,
+        pub(in crate::v3) imm: Option<u32>,
     }
 
     impl Prepared {
@@ -25,13 +26,24 @@ pub(super) mod private {
             Ok(Self {
                 sge: (len != 0).then(|| Sge::new(addr, len, lkey)),
                 remote: None,
+                imm: None,
             })
         }
 
-        pub(super) fn source(buf: &impl RdmaBuf, pd: &ProtectionDomain) -> Result<Self> {
-            let lkey = buf::local_key(buf, pd)?;
-            let payload = buf.as_slice();
-            Self::new(payload.as_ptr() as u64, payload.len(), lkey)
+        pub(super) fn source(
+            buf: &impl Payload,
+            pd: &ProtectionDomain,
+            imm: Option<u32>,
+        ) -> Result<Self> {
+            if imm.is_some() && pd.context().transport_type() != Some(rdma_io_sys::IBV_TRANSPORT_IB)
+            {
+                return Err(Error::InvalidArg(
+                    "immediate data requires InfiniBand or RoCE".into(),
+                ));
+            }
+            let mut prepared = buf.prepare_source(pd)?;
+            prepared.imm = imm;
+            Ok(prepared)
         }
 
         pub(super) fn destination(
@@ -59,19 +71,55 @@ pub(super) mod private {
         }
     }
 
+    pub trait Source {
+        fn prepare_source(&self, pd: &ProtectionDomain) -> Result<Prepared>;
+    }
+
+    impl<B: RdmaBuf> Source for B {
+        fn prepare_source(&self, pd: &ProtectionDomain) -> Result<Prepared> {
+            let lkey = buf::local_key(self, pd)?;
+            let payload = self.as_slice();
+            Prepared::new(payload.as_ptr() as u64, payload.len(), lkey)
+        }
+    }
+
+    impl Source for () {
+        fn prepare_source(&self, _: &ProtectionDomain) -> Result<Prepared> {
+            Prepared::new(0, 0, 0)
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Direction {
         Send,
         Recv,
     }
 
+    pub enum Kind {
+        Send,
+        Recv,
+        Read,
+        Write,
+    }
+
+    impl Kind {
+        pub(in crate::v3) fn send_opcode(self, imm: Option<u32>) -> Option<WrOpcode> {
+            match self {
+                Self::Send => Some(imm.map_or(WrOpcode::Send, WrOpcode::SendWithImm)),
+                Self::Write => Some(imm.map_or(WrOpcode::RdmaWrite, WrOpcode::RdmaWriteWithImm)),
+                Self::Read => Some(WrOpcode::RdmaRead),
+                Self::Recv => None,
+            }
+        }
+    }
+
     pub trait Sealed<Output> {
-        const SEND_OPCODE: Option<WrOpcode>;
-        const DIRECTION: Direction = match Self::SEND_OPCODE {
-            Some(_) => Direction::Send,
-            None => Direction::Recv,
+        const KIND: Kind;
+        const DIRECTION: Direction = match Self::KIND {
+            Kind::Recv => Direction::Recv,
+            _ => Direction::Send,
         };
-        const IS_READ: bool = matches!(Self::SEND_OPCODE, Some(WrOpcode::RdmaRead));
+        const IS_READ: bool = matches!(Self::KIND, Kind::Read);
 
         fn prepare(&mut self, pd: &ProtectionDomain) -> Result<Prepared>;
 
@@ -85,29 +133,48 @@ pub trait Operation: private::Sealed<Self::Output> + std::marker::Send + 'static
     type Output: std::marker::Send;
 }
 
-/// Send the readable payload of an owned registered buffer.
-pub struct Send<B>(B);
+/// A registered [`RdmaBuf`] or `()` for a payload-free immediate operation.
+pub trait Payload: private::Source + std::marker::Send {}
+
+impl<B: RdmaBuf> Payload for B {}
+impl Payload for () {}
+
+/// Send a message, optionally with raw immediate data.
+pub struct Send<B> {
+    buf: B,
+    imm: Option<u32>,
+}
 
 impl<B: RdmaBuf> Send<B> {
     pub fn new(buf: B) -> Self {
-        Self(buf)
+        Self { buf, imm: None }
+    }
+}
+
+impl<B: Payload> Send<B> {
+    /// SEND_WITH_IMM. Pass `()` to send only the immediate word.
+    pub fn with_imm(buf: B, imm: u32) -> Self {
+        Self {
+            buf,
+            imm: Some(imm),
+        }
     }
 
     /// Recover the buffer from an unposted operation.
     pub fn into_inner(self) -> B {
-        self.0
+        self.buf
     }
 }
 
-impl<B: RdmaBuf + 'static> Operation for Send<B> {
+impl<B: Payload + 'static> Operation for Send<B> {
     type Output = (Result<()>, B);
 }
 
-impl<B: RdmaBuf> private::Sealed<(Result<()>, B)> for Send<B> {
-    const SEND_OPCODE: Option<WrOpcode> = Some(WrOpcode::Send);
+impl<B: Payload> private::Sealed<(Result<()>, B)> for Send<B> {
+    const KIND: private::Kind = private::Kind::Send;
 
     fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
-        private::Prepared::source(&self.0, pd)
+        private::Prepared::source(&self.buf, pd, self.imm)
     }
 
     fn finish(self, completion: private::Terminal) -> (Result<()>, B) {
@@ -115,7 +182,7 @@ impl<B: RdmaBuf> private::Sealed<(Result<()>, B)> for Send<B> {
             WcOpcode::Send => Ok(()),
             _ => Err(Error::ConnectionFault("unexpected SEND completion opcode")),
         });
-        (result, self.0)
+        (result, self.buf)
     }
 }
 
@@ -146,7 +213,7 @@ impl<B: RdmaBufMut + 'static> Operation for Read<B> {
 }
 
 impl<B: RdmaBufMut> private::Sealed<(Result<()>, B)> for Read<B> {
-    const SEND_OPCODE: Option<WrOpcode> = Some(WrOpcode::RdmaRead);
+    const KIND: private::Kind = private::Kind::Read;
 
     fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
         private::Prepared::destination(&mut self.buf, pd)?.with_remote(
@@ -172,6 +239,7 @@ pub struct Write<B> {
     buf: B,
     remote: RemoteRegion,
     offset: usize,
+    imm: Option<u32>,
 }
 
 impl<B: RdmaBuf> Write<B> {
@@ -180,6 +248,19 @@ impl<B: RdmaBuf> Write<B> {
             buf,
             remote,
             offset,
+            imm: None,
+        }
+    }
+}
+
+impl<B: Payload> Write<B> {
+    /// WRITE_WITH_IMM. Pass `()` for a zero-byte remote-write notification.
+    pub fn with_imm(buf: B, remote: RemoteRegion, offset: usize, imm: u32) -> Self {
+        Self {
+            buf,
+            remote,
+            offset,
+            imm: Some(imm),
         }
     }
 
@@ -189,15 +270,15 @@ impl<B: RdmaBuf> Write<B> {
     }
 }
 
-impl<B: RdmaBuf + 'static> Operation for Write<B> {
+impl<B: Payload + 'static> Operation for Write<B> {
     type Output = (Result<()>, B);
 }
 
-impl<B: RdmaBuf> private::Sealed<(Result<()>, B)> for Write<B> {
-    const SEND_OPCODE: Option<WrOpcode> = Some(WrOpcode::RdmaWrite);
+impl<B: Payload> private::Sealed<(Result<()>, B)> for Write<B> {
+    const KIND: private::Kind = private::Kind::Write;
 
     fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
-        private::Prepared::source(&self.buf, pd)?.with_remote(
+        private::Prepared::source(&self.buf, pd, self.imm)?.with_remote(
             self.remote,
             self.offset,
             RemoteAccess::Write,
@@ -255,7 +336,7 @@ impl<B: RdmaBufMut + 'static> Operation for Recv<B> {
 }
 
 impl<B: RdmaBufMut> private::Sealed<(Result<RecvEvent>, B)> for Recv<B> {
-    const SEND_OPCODE: Option<WrOpcode> = None;
+    const KIND: private::Kind = private::Kind::Recv;
 
     fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
         private::Prepared::destination(&mut self.0, pd)
@@ -285,7 +366,7 @@ pub(super) mod tests {
     }
 
     impl private::Sealed<(Result<u32>, Arc<()>)> for Probe {
-        const SEND_OPCODE: Option<WrOpcode> = Some(WrOpcode::Send);
+        const KIND: private::Kind = private::Kind::Send;
 
         fn prepare(&mut self, _: &ProtectionDomain) -> Result<private::Prepared> {
             private::Prepared::new(0, 0, 0)

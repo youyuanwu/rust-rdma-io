@@ -46,8 +46,7 @@ pub enum Error {
     #[error("connection fault: {0}")]
     ConnectionFault(&'static str),
 
-    /// A setup/handshake phase exceeded its deadline (e.g. a peer that
-    /// established CM but never sent its token).
+    /// A setup, handshake or forced drain exceeded its deadline.
     #[error("timed out: {0}")]
     Timeout(&'static str),
 }

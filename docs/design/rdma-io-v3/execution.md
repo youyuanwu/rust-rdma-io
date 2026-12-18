@@ -48,8 +48,8 @@ control work and yields to the runtime so application tasks can run.
 
 ## FD readiness and runtime adapters
 
-Abstract **fd registration and readiness**, not the whole runtime. The
-application still owns task spawning, timers and thread placement. The
+Abstract **fd registration, readiness and the forced-drain timer**, not the
+whole runtime. The application owns task spawning, grace periods and thread placement. The
 reactor tells the driver when a descriptor may be readable; the RDMA code
 owns event retrieval, acknowledgement and CQ arming.
 
@@ -67,6 +67,9 @@ The [reactor contract](../../../rdma-io/src/v3/reactor.rs) requires no
 runtime feature. `Reactor::register` takes a nonblocking `BorrowedFd` and
 returns an `FdNotifier`. The channel retains its fd; the adapter owns its
 registration and any duplicate descriptor, never the original.
+`Reactor::sleep` supplies a cancellable timer future for the driver-wide
+abort deadline. It is created only if forced draining still has work after
+the first pass. Enable both I/O and time on a custom Tokio runtime.
 
 `FdNotifier::poll_read` takes a task context and a nonblocking event-read
 callback. A successful read leaves readiness intact for other queued events.
@@ -218,7 +221,8 @@ for individual completions.
    including requests whose futures were dropped. If the application deadline
    expires, [call `handle.abort()`](teardown.md#shutdown-api) to escalate.
    Do not call `progress.abort()`: that cancels the driver task itself.
-3. Await the join handle before stopping the runtime. Check both the runtime
+3. After escalation the driver [bounds its final drain](teardown.md#controlled-shutdown).
+   Await the join handle before stopping the runtime. Check both the runtime
    join result and the driver's own result. Aborting the task is not a
    substitute for draining it.
 

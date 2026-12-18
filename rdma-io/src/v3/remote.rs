@@ -1,7 +1,11 @@
 //! Dedicated direct-MR exports and peer-supplied descriptors.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
+use super::driver::Endpoint;
+use super::qp::Lifecycle;
 use crate::mr::{AccessFlags, OwnedMemoryRegion};
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -78,35 +82,117 @@ impl RemoteRegion {
     }
 }
 
-/// Exclusive owner of a dedicated registration created by [`super::QueuePair::export`].
-///
-/// No local slices or I/O buffers are available while exported. Dropping
-/// without proof of peer quiescence leaves the key, allocation and PD live
-/// until process exit, even if the connection or driver has already stopped.
-#[must_use = "dropping an export without reclaiming it quarantines the registration"]
+/// Staged bytes with no remote access. Dropping them needs no peer handshake.
+#[must_use = "call publish to grant remote access"]
+pub struct PreparedExport {
+    pub(super) endpoint: Weak<Endpoint>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) access: RemoteAccess,
+}
+
+impl PreparedExport {
+    /// Cancel preparation and recover the original allocation.
+    pub fn into_inner(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Register the allocation and transfer ownership to this QP's export
+    /// registry before the key can escape. Treat it as published from now on,
+    /// even if sending the descriptor is subsequently cancelled.
+    pub fn publish(self) -> Result<ExportedRegion> {
+        let endpoint = self
+            .endpoint
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired"))?;
+        endpoint.check_export_open()?;
+        endpoint.life.publish(&endpoint.pd, self.bytes, self.access)
+    }
+}
+
+/// Local identifier for matching a protocol release to a particular grant.
+/// Unlike a hardware key, an ID is never reused within this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExportId(u64);
+
+#[derive(Default)]
+pub(super) struct Exports(Mutex<HashMap<ExportId, OwnedMemoryRegion>>);
+
+impl Lifecycle {
+    fn publish(
+        self: &Arc<Self>,
+        pd: &Arc<ProtectionDomain>,
+        bytes: Vec<u8>,
+        access: RemoteAccess,
+    ) -> Result<ExportedRegion> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let capacity = bytes.len();
+        let mr = pd.reg_mr_owned(bytes, access.flags())?;
+        let descriptor = RemoteRegion::new(mr.addr(), mr.rkey(), capacity, access)?;
+        let id = ExportId(
+            NEXT_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| Error::ConnectionFault("export IDs exhausted"))?,
+        );
+        let mut exports = self.exports.0.lock().unwrap();
+        if self.request.load(Ordering::Acquire) != super::driver::RUNNING {
+            return Err(Error::ConnectionFault("QP closing during publication"));
+        }
+        exports.insert(id, mr);
+        Ok(ExportedRegion {
+            life: self.clone(),
+            id,
+            descriptor,
+        })
+    }
+}
+
+impl Exports {
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    pub(super) unsafe fn reclaim(&self, id: ExportId) -> Result<Vec<u8>> {
+        let mr = self
+            .0
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .ok_or_else(|| Error::InvalidArg("unknown or already released export".into()))?;
+        // Deregistration can block. Never hold the registry lock across verbs.
+        mr.into_vec()
+    }
+}
+
+impl Drop for Exports {
+    fn drop(&mut self) {
+        let exports = self.0.get_mut().unwrap_or_else(|err| err.into_inner());
+        let count = exports.len();
+        if count != 0 {
+            for (_, mr) in exports.drain() {
+                mr.quarantine();
+            }
+            tracing::error!(
+                count,
+                "quarantined exports without proof of peer quiescence"
+            );
+        }
+    }
+}
+
+/// Receipt for a published registration. The driver and application QP
+/// share its registry. Drop detaches this receipt, not the registration.
+#[must_use = "retain the receipt or record its ID for the release handshake"]
 pub struct ExportedRegion {
-    mr: Option<OwnedMemoryRegion>,
+    life: Arc<Lifecycle>,
+    id: ExportId,
     descriptor: RemoteRegion,
 }
 
 impl ExportedRegion {
-    pub(super) fn register(
-        pd: &Arc<ProtectionDomain>,
-        bytes: Vec<u8>,
-        access: RemoteAccess,
-    ) -> Result<Self> {
-        let capacity = bytes.len();
-        if capacity == 0 {
-            return Err(Error::InvalidArg(
-                "cannot export an empty allocation".into(),
-            ));
-        }
-        let mr = pd.reg_mr_owned(bytes, access.flags())?;
-        let descriptor = RemoteRegion::new(mr.addr(), mr.rkey(), capacity, access)?;
-        Ok(Self {
-            mr: Some(mr),
-            descriptor,
-        })
+    /// Record this local ID before sharing the descriptor so the protocol can
+    /// finish release through [`super::QueuePair::reclaim_export_after_quiescence`].
+    pub fn id(&self) -> ExportId {
+        self.id
     }
 
     /// Share only with the intended peer, for the agreed access period.
@@ -122,17 +208,9 @@ impl ExportedRegion {
     /// no further accesses can be issued through any QP in the PD, including
     /// via stale descriptor copies. A local completion, timeout, disconnect
     /// or QP destruction alone does not establish this.
-    pub unsafe fn reclaim_after_quiescence(mut self) -> Result<Vec<u8>> {
-        self.mr.take().expect("live export").into_vec()
-    }
-}
-
-impl Drop for ExportedRegion {
-    fn drop(&mut self) {
-        if let Some(mr) = self.mr.take() {
-            std::mem::forget(mr);
-            tracing::error!("quarantined remote export without proof of peer quiescence");
-        }
+    pub unsafe fn reclaim_after_quiescence(self) -> Result<Vec<u8>> {
+        // SAFETY: the caller guarantees quiescence for this grant.
+        unsafe { self.life.exports.reclaim(self.id) }
     }
 }
 
@@ -140,6 +218,43 @@ impl Drop for ExportedRegion {
 mod tests {
     use super::RemoteAccess::*;
     use super::*;
+
+    #[test_log::test]
+    fn unresolved_and_failed_exports_retain_the_registration_without_retry() {
+        use crate::mr::release_test::fail_release;
+
+        let ctx = require_rdma_device!();
+        for reclaim in [false, true] {
+            let pd = ctx.alloc_pd().unwrap();
+            let weak = Arc::downgrade(&pd);
+            let life = Arc::new(Lifecycle::new());
+            let export = life.publish(&pd, b"held".to_vec(), Write).unwrap();
+            let descriptor = export.descriptor();
+            let raw = life.exports.0.lock().unwrap()[&export.id()].as_raw();
+            drop(pd);
+            let (attempts, mr) = fail_release(raw, || {
+                if reclaim {
+                    // SAFETY: no QP was created and no descriptor was shared.
+                    let Err(Error::Verbs(error)) = (unsafe { export.reclaim_after_quiescence() })
+                    else {
+                        panic!("failed deregistration must not return the allocation");
+                    };
+                    assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
+                } else {
+                    drop(export);
+                    assert_eq!(life.exports.len(), 1);
+                }
+                drop(life);
+            });
+            assert_eq!(attempts, usize::from(reclaim));
+            assert_eq!(mr.as_raw(), raw);
+            assert_eq!(mr.as_slice().as_ptr() as u64, descriptor.addr());
+            assert_eq!(mr.as_slice(), b"held");
+            assert!(weak.upgrade().is_some());
+            drop(mr);
+            assert!(weak.upgrade().is_none());
+        }
+    }
 
     #[test]
     fn remote_ranges_cannot_wrap_or_exceed_the_advertised_extent() {

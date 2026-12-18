@@ -300,6 +300,20 @@ impl Registry {
         })
     }
 
+    pub(super) fn unresolved(&self) -> usize {
+        [&self.send, &self.recv]
+            .into_iter()
+            .map(|queue| {
+                let state = queue.lock().unwrap();
+                state
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.entry.is_some())
+                    .count()
+            })
+            .sum()
+    }
+
     /// After quiescing and requesting flush, a provider may never complete a
     /// WR whose acceptance it did not confirm. Never count such a WR as drained.
     pub(super) fn only_uncertain(&self) -> bool {

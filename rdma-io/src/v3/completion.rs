@@ -224,11 +224,16 @@ impl<C, Q> Drop for CompletionDriver<C, Q> {
     fn drop(&mut self) {
         self.stop();
         for (qp_num, qp) in self.routes.drain() {
-            if !qp.registry.drained() {
+            let unresolved = qp.registry.unresolved();
+            if unresolved != 0 {
                 // A posting call or DMA may still be active. The QP retains
                 // its PD and both CQs; the registry retains the buffers.
                 std::mem::forget(qp);
-                tracing::error!(qp_num, "quarantined QP with unresolved work on driver drop");
+                tracing::error!(
+                    qp_num,
+                    unresolved,
+                    "quarantined QP with unresolved work on driver drop"
+                );
             }
         }
     }

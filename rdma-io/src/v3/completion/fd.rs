@@ -117,6 +117,10 @@ pub(crate) mod tests {
     impl Reactor for TestReactor {
         type Notifier = TestNotifier;
 
+        fn sleep(&self, _: std::time::Duration) -> impl Future<Output = ()> + Send + 'static {
+            std::future::ready(())
+        }
+
         fn register(&self, _: BorrowedFd<'_>) -> io::Result<TestNotifier> {
             Ok(TestNotifier {
                 waker: None,

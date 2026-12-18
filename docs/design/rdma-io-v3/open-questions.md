@@ -51,23 +51,30 @@ implementation or hardware test results. Each blocker applies to the layer named
 
 ## Remote memory ownership
 
-- [x] **Direct MR exports.** A dedicated `ExportedRegion` owns the allocation
-  and registration. No local borrows while exported. `RemoteRegion` describes
+- [x] **Direct MR exports.** Preparation grants no access. Publication transfers
+  the dedicated MR to a per-QP registry; dropping a receipt detaches it.
+  No local borrows while exported. `RemoteRegion` describes
   a range and permissions, not a live grant. Only an
   [unsafe quiescence guarantee followed by successful deregistration](teardown.md#remote-access)
   permits reclaiming the bytes.
+- [x] **Direct MR failure paths.** [Regression tests](teardown.md#verification-before-enabling-safe-reclamation)
+  cover a READ after deregistration, an interrupted acknowledgement and
+  retention after a failed release. These do not prove safe automatic reuse.
 - [ ] Before enabling safe reuse, establish a verifiable peer drain and
-  revocation protocol. Test stale descriptors and interrupted handshakes.
+  revocation protocol, including how to prevent reuse of stale keys.
   A future `BoundWindow` must also account for cancelled binds and invalidations.
 - [ ] Define how a ring consumer can read a subrange without a concurrent
   peer overwrite. An arrival notification alone cannot authorize a borrow.
 
 ## Ordering and progress
 
-- [ ] Document the RC guarantees needed for WRITE followed by notification
-  and READ followed by dependent work. Identify
-  where to await completion or use fencing. Test concurrent submitters rather
-  than inferring order from future creation.
+- [x] **Single submitter.** Await a successful READ before using its buffer
+  for a dependent SEND. Post a WRITE and subsequent WRITE_WITH_IMM in
+  sequence on the same RC QP. The RXE immediate-data test checks overlapping
+  writes in that order in both completion modes.
+- [ ] Establish ordering for concurrent submitters and any future fenced
+  operations. Do not infer posting order from future creation or treat
+  notification as proof of exclusive access to the announced bytes.
 - [ ] Start with fixed per-QP CQ reservations. Size operation slots and
   inboxes for worst-case flushes. With tiny queues, a stalled collector and
   a saturated QP, demonstrate that unrelated QPs still progress. Revisit

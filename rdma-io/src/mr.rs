@@ -6,6 +6,13 @@ use rdma_io_sys::*;
 
 use crate::pd::ProtectionDomain;
 
+#[cfg(not(test))]
+use {rdma_io_sys::ibv_dereg_mr as deregister_owned, std::mem::forget as quarantine};
+#[cfg(test)]
+pub(crate) mod release_test;
+#[cfg(test)]
+use release_test::{deregister_owned, quarantine};
+
 bitflags::bitflags! {
     /// Memory access flags for memory registration.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,14 +107,22 @@ impl Drop for OwnedMemoryRegion {
 }
 
 impl OwnedMemoryRegion {
+    pub(crate) fn quarantine(self) {
+        quarantine(self);
+    }
+
     fn deregister(&mut self) -> crate::Result<()> {
         // Never retry a failed destroy from Drop.
         let mr = std::mem::replace(&mut self.inner, std::ptr::null_mut());
-        let ret = unsafe { ibv_dereg_mr(mr) };
+        let ret = unsafe { deregister_owned(mr) };
         if ret != 0 {
-            std::mem::forget(std::mem::take(&mut self._buf));
-            std::mem::forget(Arc::clone(&self._pd));
-            return Err(std::io::Error::from_raw_os_error(ret.abs()).into());
+            Self {
+                inner: mr,
+                _pd: Arc::clone(&self._pd),
+                _buf: std::mem::take(&mut self._buf),
+            }
+            .quarantine();
+            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
         }
         Ok(())
     }

@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
@@ -51,6 +52,7 @@ impl RdmaDriver {
         DriverBuilder {
             reactor: (),
             mode: CompletionMode::default(),
+            abort_timeout: Duration::from_secs(5),
         }
     }
 
@@ -64,6 +66,7 @@ impl RdmaDriver {
 pub struct DriverBuilder<R> {
     reactor: R,
     mode: CompletionMode,
+    abort_timeout: Duration,
 }
 
 impl<R> DriverBuilder<R> {
@@ -71,11 +74,19 @@ impl<R> DriverBuilder<R> {
         DriverBuilder {
             reactor,
             mode: self.mode,
+            abort_timeout: self.abort_timeout,
         }
     }
 
     pub fn completion_mode(mut self, mode: CompletionMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Bound driver-wide forced draining after [`DriverHandle::abort`].
+    /// Defaults to five seconds. Expiry never authorizes buffer reuse.
+    pub fn abort_timeout(mut self, timeout: Duration) -> Self {
+        self.abort_timeout = timeout;
         self
     }
 }
@@ -121,6 +132,9 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
             resolving: Vec::new(),
             routes: HashMap::new(),
             quarantined: false,
+            abort_timeout: self.abort_timeout,
+            abort_timer: None,
+            expired: false,
             rx,
             shutdown,
         };
@@ -380,6 +394,9 @@ struct Progress<R: Reactor> {
     resolving: Vec<(Resolving<R::Notifier>, Setup)>,
     routes: HashMap<u32, Route<R::Notifier>>,
     quarantined: bool,
+    abort_timeout: Duration,
+    abort_timer: Option<futures::future::BoxFuture<'static, ()>>,
+    expired: bool,
     rx: mpsc::UnboundedReceiver<Control>,
     shutdown: Arc<AtomicU8>,
 }
@@ -403,6 +420,9 @@ impl<N> Route<N> {
     }
 
     fn quiesce(&self, cx: &mut Context<'_>, graceful: bool) -> Result<bool> {
+        self.life
+            .request
+            .fetch_max(if graceful { GRACEFUL } else { ABORT }, Ordering::AcqRel);
         let registry = &self.submitter.registry;
         let sends = registry.quiesce(Direction::Send, cx, graceful)?;
         if graceful && !sends {
@@ -725,14 +745,14 @@ impl<R: Reactor> Progress<R> {
             )));
         }
         if let Some(driver) = &mut self.shared {
-            driver
+            let reaped = driver
                 .sweep_with(|number, error| {
                     let route = self.routes.get(&number).ok_or(error)?;
                     route.terminate(CloseReason::QpFailure);
                     Ok(())
                 })
                 .inspect_err(|_| self.fail_all(CloseReason::CqFailure))?;
-            more = true;
+            more |= reaped != 0;
         }
         let mut retired = Vec::new();
         let mut closing = Vec::new();
@@ -863,7 +883,10 @@ impl<R: Reactor> Progress<R> {
         for number in retired {
             self.routes.remove(&number);
         }
-        if shutdown != RUNNING && self.routes.len() == uncertain {
+        if shutdown != RUNNING
+            && self.routes.len() == uncertain
+            && (uncertain == 0 || shutdown == GRACEFUL || self.expired)
+        {
             if self.quarantined || uncertain != 0 {
                 return Poll::Ready(Err(Error::ConnectionFault(
                     "unresolved operations quarantined during shutdown",
@@ -871,7 +894,29 @@ impl<R: Reactor> Progress<R> {
             }
             return Poll::Ready(Ok(()));
         }
-        if more {
+        if shutdown == ABORT {
+            // Recheck even parked FDs at expiry. Keep taking bounded turns
+            // while draining already available batches or starting flushes.
+            if self.expired && !more {
+                return Poll::Ready(Err(Error::Timeout("driver abort drain")));
+            }
+            if !self.expired {
+                let timer = self
+                    .abort_timer
+                    .get_or_insert_with(|| Box::pin(self.reactor.sleep(self.abort_timeout)));
+                self.expired = timer.as_mut().poll(cx).is_ready();
+            }
+            if self.expired {
+                for route in self.routes.values_mut() {
+                    if let Some(fd) = &mut route.fd {
+                        fd.recheck();
+                    }
+                }
+                more = true;
+            }
+        }
+        // Busy polling self-wakes even when the final sweep found no work.
+        if more || self.shared.is_some() {
             cx.waker().wake_by_ref();
         }
         Poll::Pending
@@ -939,6 +984,56 @@ mod tests {
             assert_eq!(Arc::strong_count(&input), 2);
             // No DMA was issued for this probe. Resolve the simulated post
             // before dropping the driver so the test need not leak a real QP.
+            qp.dispatch(Direction::Send, wc).unwrap();
+            assert_eq!(Arc::strong_count(&input), 1);
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn abort_deadline_wakes_a_stalled_drain_without_releasing_the_input() {
+        use crate::v3::{TokioReactor, op::tests::Probe};
+        use crate::wc::WorkCompletion;
+
+        let ctx = require_rdma_device!(rxe);
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            let timeout = Duration::from_millis(10);
+            let (handle, mut state) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .abort_timeout(timeout)
+                .build_progress(ctx.clone())
+                .unwrap();
+            let endpoint = state
+                .create(
+                    ctx.alloc_pd().unwrap(),
+                    QpInitAttr::default(),
+                    handle.tx.clone(),
+                    None,
+                )
+                .unwrap();
+            let qp = endpoint.submitter.upgrade().unwrap();
+            let VerbsQp::Raw(raw) = &qp.qp else {
+                panic!("expected raw QP")
+            };
+            raw.to_init(1, 0, 0).unwrap();
+            let input = Arc::new(());
+            let posting = qp.registry.try_register(Probe(input.clone())).unwrap();
+            let mut wc = WorkCompletion::default();
+            wc.inner.qp_num = qp.registry.qp_num();
+            wc.inner.wr_id = posting.wr_id();
+            drop(posting.posted().unwrap());
+
+            handle.abort();
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| state.poll(cx)))
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(Error::Timeout("driver abort drain"))));
+            assert!(start.elapsed() >= timeout);
+            assert_eq!(qp.registry.unresolved(), 1);
+            assert_eq!(Arc::strong_count(&input), 2);
+            // No real WR was issued. Retire the probe before dropping the real QP.
             qp.dispatch(Direction::Send, wc).unwrap();
             assert_eq!(Arc::strong_count(&input), 1);
         }

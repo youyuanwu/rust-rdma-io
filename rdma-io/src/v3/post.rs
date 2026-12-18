@@ -145,7 +145,7 @@ impl<Q: Target> Submitter<Q> {
             .as_mut()
             .map_or(ptr::null_mut(), |sge| &mut sge.inner);
         let num_sge = i32::from(!sg_list.is_null());
-        let (ret, rejected) = match Op::SEND_OPCODE {
+        let (ret, rejected) = match Op::KIND.send_opcode(prepared.imm) {
             Some(opcode) => {
                 let mut request = SendWr::new(id, opcode).flags(SendFlags::SIGNALED);
                 if let Some((addr, rkey)) = prepared.remote {

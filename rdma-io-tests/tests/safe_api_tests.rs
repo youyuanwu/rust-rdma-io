@@ -440,11 +440,9 @@ async fn explicit_pair(handle: &DriverHandle) -> (QueuePair, QueuePair) {
     tokio::try_join!(handle.connect(addr), listener.accept()).unwrap()
 }
 
-#[test_log::test(tokio::test(flavor = "current_thread"))]
-async fn safe_v3_one_sided_views_and_read_credit() {
-    use rdma_io::Error;
-    use rdma_io::v3::{PostError, RemoteAccess, RemoteRegion, op};
-
+async fn run_v3_modes(
+    case: impl AsyncFn(DriverHandle, tokio::task::JoinHandle<rdma_io::Result<()>>),
+) {
     require_software_rdma!();
     let ctx = software_cm_context();
     for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
@@ -454,139 +452,453 @@ async fn safe_v3_one_sided_views_and_read_credit() {
                 .completion_mode(mode)
                 .build(ctx.clone())
                 .unwrap();
-            let progress = tokio::spawn(driver.run());
-            let (client, server) = explicit_pair(&handle).await;
-            let export = server
-                .export(b"abcdefgh".to_vec(), RemoteAccess::ReadWrite)
-                .unwrap();
-            let remote = export.descriptor();
-            let read_only =
-                RemoteRegion::new(remote.addr(), remote.rkey(), 8, RemoteAccess::Read).unwrap();
-            let mut src = RegisteredBuf::register(client.pd(), b"-1234-".to_vec())
-                .unwrap()
-                .slice(1..);
-            src.set_len(4).unwrap();
-            let Err(PostError::Rejected(Error::InvalidArg(_), op)) =
-                client.try_submit(op::Write::new(src, read_only, 2))
-            else {
-                panic!("write to read-only descriptor was not rejected");
-            };
-            let (result, src) = client.write(op.into_inner(), remote, 5).await;
-            assert!(matches!(result, Err(Error::InvalidArg(_))));
-            assert_eq!(src.as_slice(), b"1234");
-            let (result, src) = client.write(src, remote, 2).await;
-            result.unwrap();
-            assert_eq!(src.into_inner().as_slice(), b"-1234-");
-
-            let wrong = RegisteredBuf::register(server.pd(), vec![7; 4]).unwrap();
-            let (result, wrong) = client.read(wrong, remote, 2).await;
-            assert!(matches!(result, Err(Error::InvalidArg(_))));
-            assert_eq!(wrong.as_slice(), &[7; 4]);
-            let empty = RegisteredBuf::register(client.pd(), vec![0])
-                .unwrap()
-                .slice(..0);
-            assert!(matches!(
-                client.try_submit(op::Read::new(empty, remote, 0)),
-                Err(PostError::Rejected(Error::InvalidArg(_), _))
-            ));
-            let mut dst = RegisteredBuf::register(client.pd(), vec![0; 6])
-                .unwrap()
-                .slice(1..5);
-            dst.set_len(0).unwrap();
-            let (result, dst) = client.read(dst, remote, 5).await;
-            assert!(matches!(result, Err(Error::InvalidArg(_))));
-            assert!(dst.is_empty());
-            let next = RegisteredBuf::register(client.pd(), vec![0; 8]).unwrap();
-            // No driver turn between these calls: the first READ still owns the credit.
-            let first = client.try_submit(op::Read::new(dst, read_only, 2)).unwrap();
-            let Err(PostError::Rejected(Error::WouldBlock, second)) =
-                client.try_submit(op::Read::new(next, remote, 0))
-            else {
-                panic!("second READ must wait for the single negotiated credit");
-            };
-            // Completion, not collection of the first ticket, returns the credit.
-            let (result, all) = client.read(second.into_inner(), remote, 0).await;
-            result.unwrap();
-            assert_eq!(all.as_slice(), b"ab1234gh");
-            let (result, dst) = first.await;
-            result.unwrap();
-            assert_eq!(dst.as_slice(), b"1234");
-            assert_eq!(dst.into_inner().as_slice(), b"\x001234\x00");
-
-            // SAFETY: This test controls the only initiator. All its operations
-            // completed successfully and it will not use the descriptor again.
-            let bytes = unsafe { export.reclaim_after_quiescence() }.unwrap();
-            assert_eq!(bytes, b"ab1234gh");
-            client.close().await.unwrap();
-            server.closed().await;
-            handle.shutdown();
-            progress.await.unwrap().unwrap();
+            case(handle, tokio::spawn(driver.run())).await;
         })
         .await
-        .unwrap_or_else(|_| panic!("{mode:?} one-sided transfer timed out"));
+        .unwrap_or_else(|_| panic!("{mode:?} test timed out"));
     }
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_immediate_messages_and_doorbells() {
+    use rdma_io::Error;
+    use rdma_io::v3::{PostError, RecvEvent, RemoteAccess, op};
+    use rdma_io_tests::test_helpers::connect_addr_for;
+
+    run_v3_modes(async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let pool = PoolConfig {
+            buffer_size: 8,
+            buffer_count: 1,
+        };
+        let (client, server) = tokio::try_join!(
+            handle.connect(addr),
+            listener.accept_with_receive_pool(pool)
+        )
+        .unwrap();
+        drop(listener);
+        let export = client
+            .export(b"data....".to_vec(), RemoteAccess::ReadWrite)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let remote = export.descriptor();
+        let data = RegisteredBuf::register(server.pd(), vec![0; 4]).unwrap();
+        let (read, data) = server.read(data, remote, 0).await;
+        read.unwrap();
+        let dst = RegisteredBuf::register(client.pd(), vec![0; 8]).unwrap();
+        let receive = client.try_submit(op::Recv::new(dst)).unwrap();
+        let message = op::Send::with_imm(data, 0x80ab_1200);
+        let expected = if client
+            .pd()
+            .context()
+            .device_name()
+            .unwrap()
+            .starts_with("siw")
+        {
+            let Err(PostError::Rejected(Error::InvalidArg(_), message)) =
+                server.try_submit(message)
+            else {
+                panic!("SIW must reject SEND_WITH_IMM before posting");
+            };
+            let (result, ()) = server.write_with_imm((), remote, 0, 0).await;
+            assert!(matches!(result, Err(Error::InvalidArg(_))));
+            // Rejections must leave the QP and the posted receive usable.
+            server.send(message.into_inner()).await.0.unwrap();
+            let (event, dst) = receive.await;
+            assert_eq!(event.unwrap(), RecvEvent::Message { len: 4, imm: None });
+            assert_eq!(dst.as_slice(), b"data");
+            b"data...."
+        } else {
+            let (sent, data) = server.try_submit(message).unwrap().await;
+            sent.unwrap();
+            let (event, dst) = receive.await;
+            assert_eq!(
+                event.unwrap(),
+                RecvEvent::Message {
+                    len: 4,
+                    imm: Some(0x80ab_1200)
+                }
+            );
+            assert_eq!(dst.as_slice(), b"data");
+
+            let (sent, ()) = client.send_with_imm((), 0).await;
+            sent.unwrap();
+            let control = server.recv().await.unwrap();
+            assert!(control.is_empty());
+            assert_eq!(control.imm(), Some(0));
+            drop(control);
+
+            let (result, ()) = server.write_with_imm((), remote, 9, 1).await;
+            assert!(matches!(result, Err(Error::InvalidArg(_))));
+            // The doorbell receive is smaller than the write and must stay untouched.
+            let receive = client.try_submit(op::Recv::new(dst.slice(4..5))).unwrap();
+            // Post overlapping writes in order, without waiting between them.
+            let prefix = RegisteredBuf::register(server.pd(), b"abXX".to_vec()).unwrap();
+            let first = server
+                .try_submit(op::Write::new(prefix, remote, 0))
+                .unwrap();
+            let write = op::Write::with_imm(data, remote, 2, 0x0002_0004);
+            let (written, data) = server.try_submit(write).unwrap().await;
+            written.unwrap();
+            first.await.0.unwrap();
+            assert_eq!(data.as_slice(), b"data");
+            let (event, dst) = receive.await;
+            assert_eq!(
+                event.unwrap(),
+                RecvEvent::RemoteWrite {
+                    len: 4,
+                    imm: 0x0002_0004
+                }
+            );
+            assert_eq!(dst.as_slice(), &[0]);
+
+            let receive = client.try_submit(op::Recv::new(dst)).unwrap();
+            let (written, ()) = server.write_with_imm((), remote, 6, 0).await;
+            written.unwrap();
+            let (event, dst) = receive.await;
+            assert_eq!(event.unwrap(), RecvEvent::RemoteWrite { len: 0, imm: 0 });
+            assert_eq!(dst.into_inner().as_slice(), b"data");
+            b"abdata.."
+        };
+        // SAFETY: the sole initiator completed all accesses and is done with the key.
+        assert_eq!(
+            unsafe { export.reclaim_after_quiescence() }.unwrap(),
+            expected
+        );
+        server.close().await.unwrap();
+        client.closed().await;
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_one_sided_views_and_read_credit() {
+    use rdma_io::Error;
+    use rdma_io::v3::{PostError, RemoteAccess, RemoteRegion, op};
+
+    run_v3_modes(async |handle, progress| {
+        let (client, server) = explicit_pair(&handle).await;
+        let export = server
+            .export(b"abcdefgh".to_vec(), RemoteAccess::ReadWrite)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let remote = export.descriptor();
+        let read_only =
+            RemoteRegion::new(remote.addr(), remote.rkey(), 8, RemoteAccess::Read).unwrap();
+        let mut src = RegisteredBuf::register(client.pd(), b"-1234-".to_vec())
+            .unwrap()
+            .slice(1..);
+        src.set_len(4).unwrap();
+        let Err(PostError::Rejected(Error::InvalidArg(_), op)) =
+            client.try_submit(op::Write::new(src, read_only, 2))
+        else {
+            panic!("write to read-only descriptor was not rejected");
+        };
+        let (result, src) = client.write(op.into_inner(), remote, 5).await;
+        assert!(matches!(result, Err(Error::InvalidArg(_))));
+        assert_eq!(src.as_slice(), b"1234");
+        let (result, src) = client.write(src, remote, 2).await;
+        result.unwrap();
+        assert_eq!(src.into_inner().as_slice(), b"-1234-");
+
+        let wrong = RegisteredBuf::register(server.pd(), vec![7; 4]).unwrap();
+        let (result, wrong) = client.read(wrong, remote, 2).await;
+        assert!(matches!(result, Err(Error::InvalidArg(_))));
+        assert_eq!(wrong.as_slice(), &[7; 4]);
+        let empty = RegisteredBuf::register(client.pd(), vec![0])
+            .unwrap()
+            .slice(..0);
+        assert!(matches!(
+            client.try_submit(op::Read::new(empty, remote, 0)),
+            Err(PostError::Rejected(Error::InvalidArg(_), _))
+        ));
+        let mut dst = RegisteredBuf::register(client.pd(), vec![0; 6])
+            .unwrap()
+            .slice(1..5);
+        dst.set_len(0).unwrap();
+        let (result, dst) = client.read(dst, remote, 5).await;
+        assert!(matches!(result, Err(Error::InvalidArg(_))));
+        assert!(dst.is_empty());
+        let next = RegisteredBuf::register(client.pd(), vec![0; 8]).unwrap();
+        // No driver turn between these calls: the first READ still owns the credit.
+        let first = client.try_submit(op::Read::new(dst, read_only, 2)).unwrap();
+        let Err(PostError::Rejected(Error::WouldBlock, second)) =
+            client.try_submit(op::Read::new(next, remote, 0))
+        else {
+            panic!("second READ must wait for the single negotiated credit");
+        };
+        // Completion, not collection of the first ticket, returns the credit.
+        let (result, all) = client.read(second.into_inner(), remote, 0).await;
+        result.unwrap();
+        assert_eq!(all.as_slice(), b"ab1234gh");
+        let (result, dst) = first.await;
+        result.unwrap();
+        assert_eq!(dst.as_slice(), b"1234");
+        assert_eq!(dst.into_inner().as_slice(), b"\x001234\x00");
+
+        // SAFETY: This test controls the only initiator. All its operations
+        // completed successfully and it will not use the descriptor again.
+        let bytes = unsafe { export.reclaim_after_quiescence() }.unwrap();
+        assert_eq!(bytes, b"ab1234gh");
+        client.close().await.unwrap();
+        server.closed().await;
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_revoked_registration_fails_only_its_connection() {
+    use rdma_io::v3::{RemoteAccess, RemoteRegion, op};
+
+    run_v3_modes(async |handle, progress| {
+        let (reader, owner) = explicit_pair(&handle).await;
+        let (other, peer) = explicit_pair(&handle).await;
+
+        // Keep the test bytes allocated and never re-register in this PD.
+        // A v3 export's unsafe reclaim contract forbids stale submissions.
+        let mut bytes = b"data".to_vec();
+        let registration = owner
+            .pd()
+            .reg_mr(&mut bytes, AccessFlags::REMOTE_READ)
+            .unwrap();
+        let remote = RemoteRegion::new(
+            registration.addr() as u64,
+            registration.rkey(),
+            registration.length(),
+            RemoteAccess::Read,
+        )
+        .unwrap();
+        let dst = RegisteredBuf::register(reader.pd(), vec![0; 4]).unwrap();
+        let (result, mut dst) = reader.read(dst, remote, 0).await;
+        result.unwrap();
+        assert_eq!(dst.as_slice(), b"data");
+        drop(registration);
+        dst.set_len(0).unwrap();
+        let (result, dst) = reader
+            .try_submit(op::Read::new(dst, remote, 0))
+            .unwrap()
+            .await;
+        let Err(rdma_io::Error::WorkCompletion { status, .. }) = result else {
+            panic!("expected a failed READ completion after revocation: {result:?}");
+        };
+        // SIW can terminate the connection and flush the READ instead
+        // of delivering a remote-access error to the requester.
+        assert!(
+            status == rdma_io_sys::IBV_WC_REM_ACCESS_ERR
+                || (reader
+                    .pd()
+                    .context()
+                    .device_name()
+                    .unwrap()
+                    .starts_with("siw")
+                    && status == rdma_io_sys::IBV_WC_WR_FLUSH_ERR),
+            "unexpected revoked READ status: {status}"
+        );
+        assert!(dst.is_empty());
+        assert_eq!(bytes, b"data");
+        reader.abort();
+        owner.abort();
+
+        let msg = RegisteredBuf::register(other.pd(), b"ok".to_vec()).unwrap();
+        let dst = RegisteredBuf::register(peer.pd(), vec![0; 2]).unwrap();
+        let receive = peer.try_submit(op::Recv::new(dst)).unwrap();
+        other.send(msg).await.0.unwrap();
+        let (result, dst) = receive.await;
+        result.unwrap();
+        assert_eq!(dst.as_slice(), b"ok");
+        other.close().await.unwrap();
+        peer.closed().await;
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_detached_export_released_by_peer_ack() {
+    use rdma_io::Error;
+    use rdma_io::v3::{RemoteAccess, op};
+
+    run_v3_modes(async |handle, progress| {
+        let (reader, owner) = explicit_pair(&handle).await;
+        let bytes = b"data".to_vec();
+        let ptr = bytes.as_ptr();
+        let staged = owner.export(bytes, RemoteAccess::Read).unwrap();
+        assert_eq!(owner.outstanding_exports(), 0);
+        let grant = staged.publish().unwrap();
+        let id = grant.id();
+        let remote = grant.descriptor();
+        drop(grant);
+        assert_eq!(owner.outstanding_exports(), 1);
+        let unrelated = reader
+            .export(vec![9], RemoteAccess::Read)
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_ne!(id, unrelated.id());
+
+        // This protocol has a single grant and one release message.
+        let ack = RegisteredBuf::register(owner.pd(), vec![0; 4]).unwrap();
+        let ack = owner.try_submit(op::Recv::new(ack)).unwrap();
+        let dst = RegisteredBuf::register(reader.pd(), vec![0; 4]).unwrap();
+        let (read, dst) = reader.read(dst, remote, 0).await;
+        read.unwrap();
+        assert_eq!(dst.as_slice(), b"data");
+        let done = RegisteredBuf::register(reader.pd(), b"done".to_vec()).unwrap();
+        reader.send(done).await.0.unwrap();
+        let (received, ack) = ack.await;
+        received.unwrap();
+        assert_eq!(ack.as_slice(), b"done");
+
+        // SAFETY: the sole peer drained its READ and retired the descriptor
+        // before acknowledging. The unrelated descriptor was never shared.
+        unsafe {
+            assert!(matches!(
+                reader.reclaim_export_after_quiescence(id),
+                Err(Error::InvalidArg(_))
+            ));
+            let bytes = owner.reclaim_export_after_quiescence(id).unwrap();
+            assert_eq!(bytes.as_ptr(), ptr);
+            assert_eq!(bytes, b"data");
+            assert!(matches!(
+                owner.reclaim_export_after_quiescence(id),
+                Err(Error::InvalidArg(_))
+            ));
+            assert_eq!(unrelated.reclaim_after_quiescence().unwrap(), [9]);
+        }
+        assert_eq!(owner.outstanding_exports(), 0);
+        reader.close().await.unwrap();
+        owner.closed().await;
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_abort_during_export_drain() {
+    use futures_util::FutureExt;
+    use rdma_io::v3::{RemoteAccess, op};
+
+    run_v3_modes(async |handle, progress| {
+        let (reader, owner) = explicit_pair(&handle).await;
+        let pd = Arc::downgrade(owner.pd());
+        let export = owner
+            .export(b"data".to_vec(), RemoteAccess::Read)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let remote = export.descriptor();
+        let acks = RegisteredBufPool::new(
+            owner.pd(),
+            PoolConfig {
+                buffer_count: 1,
+                buffer_size: 1,
+            },
+        )
+        .unwrap();
+        // Detach the wait for a peer acknowledgement that never comes.
+        drop(
+            owner
+                .try_submit(op::Recv::new(acks.try_acquire().unwrap()))
+                .unwrap(),
+        );
+
+        let buf = RegisteredBuf::register(reader.pd(), vec![0; 4]).unwrap();
+        let first = reader.try_submit(op::Read::new(buf, remote, 0)).unwrap();
+        let next = RegisteredBuf::register(reader.pd(), vec![7; 4]).unwrap();
+        let mut waiting = Box::pin(reader.read(next, remote, 0));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let (result, first) = first.await;
+        result.unwrap();
+        assert_eq!(first.as_slice(), b"data");
+
+        // The credit is now available, but the waiter has not polled again.
+        reader.abort();
+        owner.abort();
+        assert_eq!(acks.available(), 0);
+        let (result, next) = waiting.await;
+        assert!(matches!(result, Err(rdma_io::Error::ConnectionFault(_))));
+        assert_eq!(next.as_slice(), &[7; 4]);
+        handle.abort();
+        progress.await.unwrap().unwrap();
+        assert_eq!(acks.available(), 1);
+        drop((acks, owner, reader));
+        assert!(pd.upgrade().is_some());
+        // SAFETY: independent of the missing acknowledgement, we control
+        // the sole reader. Its only admitted READ completed successfully.
+        let bytes = unsafe { export.reclaim_after_quiescence() }.unwrap();
+        assert_eq!(bytes, b"data");
+        assert!(pd.upgrade().is_none());
+    })
+    .await;
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_export_outlives_connection_and_driver() {
     use rdma_io::v3::{RemoteAccess, RemoteRegion};
 
-    require_software_rdma!();
-    let ctx = software_cm_context();
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let (handle, driver) = RdmaDriver::builder()
-                .reactor(TokioReactor)
-                .completion_mode(mode)
-                .build(ctx.clone())
-                .unwrap();
-            let progress = tokio::spawn(driver.run());
-            let (client, server) = explicit_pair(&handle).await;
-            let pd = Arc::downgrade(server.pd());
-            assert!(matches!(
-                server.export(Vec::new(), RemoteAccess::Read),
-                Err(rdma_io::Error::InvalidArg(_))
-            ));
+    run_v3_modes(async |handle, progress| {
+        let (client, server) = explicit_pair(&handle).await;
+        let pd = Arc::downgrade(server.pd());
+        assert!(matches!(
+            server.export(Vec::new(), RemoteAccess::Read),
+            Err(rdma_io::Error::InvalidArg(_))
+        ));
 
-            let mut exports = Vec::new();
-            for access in [
-                RemoteAccess::Read,
-                RemoteAccess::Write,
-                RemoteAccess::ReadWrite,
-            ] {
-                let mut bytes = Vec::with_capacity(64);
-                bytes.extend_from_slice(b"data");
-                let addr = bytes.as_ptr() as u64;
-                let export = server.export(bytes, access).unwrap();
-                let descriptor = export.descriptor();
-                assert_eq!(
-                    descriptor,
-                    RemoteRegion::new(addr, descriptor.rkey(), 4, access).unwrap()
-                );
-                exports.push((export, addr));
-            }
+        let pending = server.export(vec![1], RemoteAccess::Read).unwrap();
+        let cancelled = server.export(vec![2], RemoteAccess::Write).unwrap();
+        assert_eq!(cancelled.into_inner(), [2]);
+        assert_eq!(server.outstanding_exports(), 0);
+        let mut exports = Vec::new();
+        for access in [
+            RemoteAccess::Read,
+            RemoteAccess::Write,
+            RemoteAccess::ReadWrite,
+        ] {
+            let mut bytes = Vec::with_capacity(64);
+            bytes.extend_from_slice(b"data");
+            let addr = bytes.as_ptr() as u64;
+            let export = server.export(bytes, access).unwrap().publish().unwrap();
+            let descriptor = export.descriptor();
+            assert_eq!(
+                descriptor,
+                RemoteRegion::new(addr, descriptor.rkey(), 4, access).unwrap()
+            );
+            exports.push((export, addr));
+        }
 
-            server.close().await.unwrap();
-            client.closed().await;
-            assert!(matches!(
-                server.export(vec![0], RemoteAccess::Write),
-                Err(rdma_io::Error::ConnectionFault(_))
-            ));
-            drop((client, server));
-            handle.shutdown();
-            progress.await.unwrap().unwrap();
-            assert!(pd.upgrade().is_some());
-            for (export, addr) in exports {
-                // SAFETY: The only peer never received a descriptor or issued any RDMA.
-                let bytes = unsafe { export.reclaim_after_quiescence() }.unwrap();
-                assert_eq!(bytes.as_ptr() as u64, addr);
-                assert_eq!(bytes, b"data");
-            }
-            assert!(pd.upgrade().is_none());
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{mode:?} export teardown timed out"));
-    }
+        server.close().await.unwrap();
+        client.closed().await;
+        assert!(matches!(
+            pending.publish(),
+            Err(rdma_io::Error::ConnectionFault(_))
+        ));
+        assert_eq!(server.outstanding_exports(), 3);
+        assert!(matches!(
+            server.export(vec![0], RemoteAccess::Write),
+            Err(rdma_io::Error::ConnectionFault(_))
+        ));
+        drop((client, server));
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+        assert!(pd.upgrade().is_some());
+        for (export, addr) in exports {
+            // SAFETY: The only peer never received a descriptor or issued any RDMA.
+            let bytes = unsafe { export.reclaim_after_quiescence() }.unwrap();
+            assert_eq!(bytes.as_ptr() as u64, addr);
+            assert_eq!(bytes, b"data");
+        }
+        assert!(pd.upgrade().is_none());
+    })
+    .await;
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]

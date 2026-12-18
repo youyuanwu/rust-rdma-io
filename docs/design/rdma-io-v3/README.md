@@ -18,10 +18,13 @@ shutdown and abort. Only the Tokio adapter requires the `tokio` feature.
 [CM setup](../../../rdma-io/src/v3/cm.rs) and the public
 [QP API](../../../rdma-io/src/v3/qp.rs) support standalone RC SEND and
 explicit RECV (`recv_into`) or [managed receive pools](registered-buffers.md#provided-receive-buffers)
-with `recv()` and `receives()`. `qp.export(bytes, access)` creates a
-[dedicated remote registration](teardown.md#remote-access). `qp.read` and
+with `recv()` and `receives()`. `qp.export(bytes, access)?.publish()?` creates a
+[managed remote registration](teardown.md#remote-access). Dropping an
+unpublished export frees it normally. `qp.read` and
 `qp.write` use a peer's `RemoteRegion` and a byte offset, without consuming
-a peer receive. Immediate-data submission and transport rewrites are pending.
+a peer receive. On InfiniBand/RoCE, `qp.send_with_imm` and
+`qp.write_with_imm` deliver [immediate data](operations.md#immediate-data)
+through a peer receive. Transport rewrites are pending.
 
 ## Library boundary
 
@@ -239,6 +242,10 @@ after forwarding. The export test checks registration lifetime across driver
 shutdown and recovery of the original allocation when no peer used the key.
 The one-sided test writes a bounded payload, reads it back through a slice,
 and waits for a second READ before collecting the first ticket.
+The immediate-data test checks messages, doorbells and zero-byte operations
+on RXE. On SIW it checks pre-post rejection and continued ordinary I/O.
+The [revocation tests](teardown.md#verification-before-enabling-safe-reclamation)
+cover a stale READ, interrupted peer acknowledgement and failed deregistration.
 Device-dependent tests
 log `SKIPPED` and return when the required device is absent; failures on
 a selected device fail the test.

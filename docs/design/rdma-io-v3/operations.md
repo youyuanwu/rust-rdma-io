@@ -6,7 +6,7 @@
 
 Operations take `&self`, so callers can keep multiple futures in flight on
 one QP. `B` is an owned registered buffer, lease or bounded view, not an
-arbitrary borrowed slice.
+arbitrary borrowed slice. Immediate operations also accept `()` for no payload.
 
 **Decision: Option A, [Compio-style buffer results](https://docs.rs/compio-buf/latest/compio_buf/struct.BufResult.html).**
 A buffer-taking operation resolves to `(Result<T>, B)`, including on a
@@ -27,8 +27,23 @@ independently and let the application stop waiting.
 | `qp.write_with_imm(buf, remote, offset, imm)` | `(Result<()>, B)` | WRITE with a remote receive notification, including zero-byte padding. |
 | `qp.bind_mw(region, range, access)` (provisional) | `Result<BoundWindow>` | A Type-2 window now grants the requested access to the range. |
 
-The immediate-data operations allow an empty payload without a dummy
-registration. Both consume a peer receive WR; plain RDMA WRITE does not.
+## Immediate data
+
+On InfiniBand/RoCE, pass a registered payload or `()` to post without an
+SGE or dummy registration. The latter still checks remote write permission
+and offset for WRITE_WITH_IMM. Both operations consume a peer receive WR;
+plain RDMA WRITE does not. On iWARP the exact QP context determines rejection
+before posting (`Error::InvalidArg`), regardless of other devices on the host.
+
+```rust
+let (sent, ()) = qp.send_with_imm((), credits).await;
+sent?;
+let ticket = qp.try_submit(op::Write::with_imm(buf, remote, offset, word))?;
+let (written, buf) = ticket.await;
+written?;
+```
+
+`op::Send::with_imm(buf, word)` is the corresponding typed SEND descriptor.
 Distinguish events by successful completion opcode and flags, not by
 length or a nonzero immediate:
 
@@ -40,10 +55,15 @@ enum RecvEvent {
 ```
 
 Only `Message` describes bytes in the returned receive buffer. `RemoteWrite`
-reports the transfer into a separately exposed region. A zero immediate is
-valid. The core passes through the raw 32-bit immediate value. Its encoding
+reports the transfer into a separately exposed region and leaves the
+receive buffer's payload length unchanged. Use explicit receives for these
+notifications. Managed receives accept SEND_WITH_IMM and expose its word
+through `ReceivedBuf::imm()`, including `Some(0)`. The core passes through
+the raw 32-bit immediate value without byte swapping. Its encoding
 and meaning, including [ring padding](transport-migration.md#wire-contract),
 belong to the protocol.
+
+## One-sided transfers
 
 `read` and `write` take a `RemoteRegion` and a byte offset. READ fills
 the entire writable view and sets the payload length to capacity only on

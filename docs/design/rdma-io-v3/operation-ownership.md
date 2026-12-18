@@ -76,10 +76,11 @@ to preserve the QP and other dependencies during [teardown](teardown.md).
   The [io_uring backend](https://docs.rs/compio-driver/0.12.5/src/compio_driver/sys/driver/iour/mod.rs.html#343-380)
   can stage entries in the submission ring. Pushing an entry is distinct
   from flushing it to the kernel.
-- On [driver drop](https://docs.rs/compio-driver/0.12.5/src/compio_driver/sys/driver/iour/mod.rs.html#492-522),
-  Compio drains completed entries and closes the ring before releasing its
-  remaining in-flight keys. Closing an RDMA notification fd is **not** an
-  equivalent teardown mechanism.
+- On [driver shutdown](https://github.com/compio-rs/compio/blob/8877a044ddbfe6571ac8314dd3df14a6e09fc8e2/compio-driver/src/sys/driver/mod.rs#L56-L101),
+  upstream Compio reaps completed entries, requests cancellation, drains
+  until a deadline and rechecks. It deliberately retains unresolved keys.
+  Do not rely on the older 0.12.5 assumption that ring closure alone is a
+  sufficient barrier.
 
 Borrow the separation of **result ownership** from **in-flight lifetime**,
 not Compio's thread-local reference counting. In v3, `try_submit` succeeds

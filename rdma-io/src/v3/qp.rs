@@ -11,9 +11,10 @@ use super::driver::{Endpoint, RUNNING};
 use super::op::private::{Direction, Terminal};
 use super::post::Submitter;
 use super::receive::Managed;
+use super::remote::Exports;
 use super::{
-    ExportedRegion, Operation, PoolConfig, PostError, RdmaBuf, RdmaBufMut, ReceivedBuf, RecvEvent,
-    RemoteAccess, RemoteRegion, Submitted, op,
+    ExportId, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut, ReceivedBuf,
+    RecvEvent, RemoteAccess, RemoteRegion, Submitted, op,
 };
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -33,6 +34,7 @@ pub enum CloseReason {
 
 pub(super) struct Lifecycle {
     pub(super) request: AtomicU8,
+    pub(super) exports: Exports,
     reason: OnceLock<CloseReason>,
     sender: Mutex<Option<oneshot::Sender<CloseReason>>>,
     closed: Shared<oneshot::Receiver<CloseReason>>,
@@ -43,6 +45,7 @@ impl Lifecycle {
         let (sender, receiver) = oneshot::channel();
         Self {
             request: AtomicU8::new(RUNNING),
+            exports: Exports::default(),
             reason: OnceLock::new(),
             sender: Mutex::new(Some(sender)),
             closed: receiver.shared(),
@@ -101,6 +104,17 @@ impl PreparedQueuePair {
 pub struct QueuePair(Arc<Endpoint>);
 
 impl Endpoint {
+    pub(super) fn check_export_open(&self) -> Result<()> {
+        let qp = self
+            .submitter
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired"))?;
+        if qp.registry.send_closed() {
+            return Err(Error::ConnectionFault("queue admission closed"));
+        }
+        Ok(())
+    }
+
     fn check_policy<Op: Operation>(&self) -> Result<()> {
         if Op::DIRECTION == Direction::Recv && self.inbox.is_some() {
             return Err(Error::InvalidArg(
@@ -137,21 +151,41 @@ impl QueuePair {
         &self.0.pd
     }
 
-    /// Register the initialized bytes of a dedicated allocation for peer access.
+    /// Stage a dedicated allocation. No registration or key exists until
+    /// [`PreparedExport::publish`] succeeds.
     ///
     /// The key grants access through this connection's **PD**, not just this QP.
     /// Do not share the PD with unrelated QPs. Closing the connection does not
-    /// reclaim the export. See [`ExportedRegion::reclaim_after_quiescence`].
-    pub fn export(&self, bytes: Vec<u8>, access: RemoteAccess) -> Result<ExportedRegion> {
-        let qp = self
-            .0
-            .submitter
-            .upgrade()
-            .ok_or(Error::ConnectionFault("QP retired"))?;
-        if qp.registry.send_closed() {
-            return Err(Error::ConnectionFault("queue admission closed"));
+    /// reclaim published exports.
+    pub fn export(&self, bytes: Vec<u8>, access: RemoteAccess) -> Result<PreparedExport> {
+        self.0.check_export_open()?;
+        if bytes.is_empty() {
+            return Err(Error::InvalidArg(
+                "cannot export an empty allocation".into(),
+            ));
         }
-        ExportedRegion::register(self.pd(), bytes, access)
+        Ok(PreparedExport {
+            endpoint: Arc::downgrade(&self.0),
+            bytes,
+            access,
+        })
+    }
+
+    /// Number of grants still awaiting verified release, including detached ones.
+    pub fn outstanding_exports(&self) -> usize {
+        self.0.life.exports.len()
+    }
+
+    /// Complete an application-level peer release, even after the receipt
+    /// was dropped or the connection closed. Reject stale or foreign IDs.
+    ///
+    /// # Safety
+    /// All previous accesses to this grant must have finished and all future
+    /// accesses must be excluded, including through other QPs and descriptor
+    /// copies. A disconnect or a timeout is not proof of either condition.
+    pub unsafe fn reclaim_export_after_quiescence(&self, id: ExportId) -> Result<Vec<u8>> {
+        // SAFETY: the caller guarantees quiescence for this grant.
+        unsafe { self.0.life.exports.reclaim(id) }
     }
 
     /// Post immediately, returning the input on a confirmed rejection.
@@ -184,6 +218,16 @@ impl QueuePair {
         self.submit(op::Send::new(buf)).await
     }
 
+    /// Send a message with raw immediate bits on InfiniBand/RoCE.
+    /// Pass `()` instead of a buffer for a control-only message.
+    pub async fn send_with_imm<B: op::Payload + 'static>(
+        &self,
+        buf: B,
+        imm: u32,
+    ) -> (Result<()>, B) {
+        self.submit(op::Send::with_imm(buf, imm)).await
+    }
+
     /// Read `buf.capacity()` bytes at a byte offset within the remote region.
     /// Success sets the payload length to capacity. Empty destinations are rejected.
     pub async fn read<B: RdmaBufMut + 'static>(
@@ -204,6 +248,19 @@ impl QueuePair {
         offset: usize,
     ) -> (Result<()>, B) {
         self.submit(op::Write::new(buf, remote, offset)).await
+    }
+
+    /// Write and consume one explicit peer receive for a [`RecvEvent::RemoteWrite`]
+    /// notification on InfiniBand/RoCE. Pass `()` for a zero-byte write.
+    pub async fn write_with_imm<B: op::Payload + 'static>(
+        &self,
+        buf: B,
+        remote: RemoteRegion,
+        offset: usize,
+        imm: u32,
+    ) -> (Result<()>, B) {
+        self.submit(op::Write::with_imm(buf, remote, offset, imm))
+            .await
     }
 
     /// Receive into the full writable capacity of the supplied buffer.

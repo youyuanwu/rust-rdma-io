@@ -3,6 +3,7 @@
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use crate::Result;
 
@@ -14,6 +15,10 @@ pub trait Reactor: Send + Sync {
     /// Register a nonblocking descriptor. The notifier must own any duplicate
     /// it needs and deregister it on drop.
     fn register(&self, fd: BorrowedFd<'_>) -> io::Result<Self::Notifier>;
+
+    /// Wake the progress task at the forced-drain deadline, even if no CQ
+    /// generates another event. Dropping the future cancels the timer.
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static;
 }
 
 /// Read readiness for one event source, polled by a single progress task.
@@ -46,6 +51,10 @@ impl Reactor for TokioReactor {
         use std::os::fd::AsRawFd;
 
         Self::Notifier::new(fd.as_raw_fd())
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
+        tokio::time::sleep(duration)
     }
 }
 

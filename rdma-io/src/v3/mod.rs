@@ -54,5 +54,5 @@ pub use qp::{CloseReason, PreparedQueuePair, QueuePair};
 #[cfg(feature = "tokio")]
 pub use reactor::TokioReactor;
 pub use reactor::{FdNotifier, Reactor};
-pub use remote::{ExportedRegion, RemoteAccess, RemoteRegion};
+pub use remote::{ExportId, ExportedRegion, PreparedExport, RemoteAccess, RemoteRegion};
 pub use submitted::Submitted;

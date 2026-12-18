@@ -6,25 +6,27 @@
 receive queues and separately exported memory. Evidence below is from the
 Linux verbs manuals, rdma-core and Linux v6.18 source, not hardware tests.
 
-**Decision: follow [Compio's io_uring teardown order](https://docs.rs/compio-driver/0.12.5/src/compio_driver/sys/driver/iour/mod.rs.html#492-522)**
-in both fd and busy-poll modes:
-collect known completions, stop backend access, then release outstanding
-references. If access cannot be ruled out, report failure and retain the
-affected resources. Neither closing a notification fd nor destroying a QP
-is a portable substitute for closing Compio's ring.
+**Decision: follow [Compio's bounded shutdown](https://github.com/compio-rs/compio/blob/8877a044ddbfe6571ac8314dd3df14a6e09fc8e2/compio-driver/src/sys/driver/mod.rs#L56-L101)**
+in both FD and busy-poll modes. Reap, request cancellation, drain until a
+deadline, then recheck before retaining unresolved operations. The older
+assumption that ring closure alone was sufficient was superseded after
+[a heap corruption report](https://github.com/compio-rs/compio/issues/1102).
+Neither closing a notification fd nor destroying a QP proves DMA has stopped.
+The v3 progress task drives the drain, not a blocking destructor.
 
 ## Shutdown API
 
 **Decision: asynchronous graceful close, synchronous abort requests.**
 All requests use shared references so any application handle can initiate
-shutdown. Only the driver reclaims resources.
+shutdown. The driver retires local WRs; [remote grants](#remote-access)
+have a separate release protocol.
 
 | API | Contract |
 |---|---|
 | `QueuePair::close(&self) -> impl Future<Output = Result<()>>` | On first poll, stop new application sends. Await the drain of accepted sends and disconnect. |
 | `QueuePair::abort(&self)` | Request forced teardown of this QP and return without waiting for reclamation. |
 | `DriverHandle::shutdown(&self)` | Stop new connections and request graceful close of all managed QPs, even if handles remain. |
-| `DriverHandle::abort(&self)` | Request forced teardown of all managed QPs. Keep the progress task running. |
+| `DriverHandle::abort(&self)` | Request forced teardown of all managed QPs. Keep the progress task running. `DriverBuilder::abort_timeout` bounds forced draining (default five seconds). |
 | `RdmaDriver::run(self) -> impl Future<Output = Result<()>>` | Drive progress through resource retirement. Report failure if safe reclamation cannot be established. |
 
 Requests are idempotent. Concurrent `close()` callers share the same
@@ -78,9 +80,19 @@ and quarantine rather than waiting for a nonexistent second completion.
 
 An error without a matching `bad_wr` leaves acceptance **unconfirmed**.
 The driver requests ERR and continues routing late completions while
-confirmed work drains. At shutdown, if only unconfirmed posts remain
-after the flush recheck, it returns an error and quarantines the unresolved
-resources. This is not a timeout or permission to recycle any buffer.
+confirmed work drains. During graceful shutdown, if only unconfirmed posts
+remain after the flush recheck, it reports failure rather than waiting
+indefinitely for potentially nonexistent WRs.
+
+On driver-wide abort, one reactor timer covers all remaining routes,
+including confirmed WRs missing a terminal CQE. Expiry forces another
+sweep even on parked FDs. Continue bounded sweeps while completions are
+available or a flush was just requested; a busy-poll self-wake is not
+progress. If work remains, the driver returns an error and quarantines
+unresolved routes and their dependencies, logging the WR count per QP.
+The deadline bounds waiting, not synchronous provider calls. It does not
+apply to a single QP abort or the application's grace period. It never
+permits recycling a live buffer.
 Ordinary CQ loss retains the QP and its CM ID; [device removal](#driver-loss-or-unusable-cq)
 requires separate cleanup.
 
@@ -146,20 +158,39 @@ Quarantining a QP number protects completion routing, not buffer memory.
 
 ## Remote access
 
-`qp.export(bytes, access)` moves a nonempty `Vec<u8>` into a
-[dedicated MR](../../../rdma-io/src/v3/remote.rs). Only initialized bytes
-are registered, never spare capacity or a pool containing other leases.
+`qp.export(bytes, access)` stages a nonempty `Vec<u8>` in a `PreparedExport`.
+There is no MR, key or strong QP reference yet. Drop frees the allocation
+normally; `into_inner()` recovers it. `publish()` rechecks admission and
+registers a [dedicated MR](../../../rdma-io/src/v3/remote.rs). Only initialized
+bytes are registered, never spare capacity or a pool containing other leases.
 `RemoteAccess::{Read, Write, ReadWrite}` selects the peer's rights; writes
 also require local write permission. A direct key is **PD-scoped**. Each
 v3 connection gets its own PD; creating additional QPs in that PD extends
 the set of access paths the application must account for.
 
-`ExportedRegion` owns the MR, allocation and PD independently of the driver.
-It exposes neither local slices nor an `RdmaBuf`. `descriptor()` returns a
-copyable `RemoteRegion`. The protocol conveys the address, key, extent and
-agreed permissions to the intended peer. `RemoteRegion::new` rejects empty
-or wrapping ranges. `checked_addr` checks advertised rights and bounds,
-not the key's validity, authenticity or lifetime.
+Before the descriptor escapes, publication transfers the MR, allocation
+and PD into a per-QP registry shared by the driver's route, application
+endpoint and `ExportedRegion` receipts. Receipts do not pin the verbs QP,
+CM ID or driver. `qp.outstanding_exports()` counts active grants, including
+detached ones. There is no local slice or `RdmaBuf` view while published.
+Even if descriptor delivery is cancelled, treat the grant as published.
+
+```rust
+let grant = qp.export(bytes, RemoteAccess::Read)?.publish()?;
+let id = grant.id(); // Keep in the protocol's local release state.
+let remote = grant.descriptor();
+drop(grant); // Optional: the registry still owns the MR.
+// Convey remote to the peer. Wait for a verified release for this grant.
+// SAFETY: the protocol excluded further use and drained every earlier access.
+let bytes = unsafe { qp.reclaim_export_after_quiescence(id) }?;
+```
+
+The opaque `ExportId` is local, process-unique and distinct from an rkey.
+Match a protocol acknowledgement to that ID; never infer it from a recycled
+hardware key. The core adds no headers, hidden SENDs, receive slots or tasks.
+`descriptor()` returns copyable metadata. `RemoteRegion::new` rejects empty
+or wrapping ranges. `checked_addr` checks advertised rights and bounds, not
+the key's validity, authenticity or lifetime.
 
 **Reclamation requires two separate steps:**
 
@@ -168,15 +199,25 @@ not the key's validity, authenticity or lifetime.
    can stop submissions, drain outstanding operations, retire all descriptor
    copies and acknowledge quiescence. Draining local WRs, disconnect, timeout
    and QP destruction are not substitutes for that evidence.
-2. Only then may the application call unsafe `reclaim_after_quiescence()`.
-   It consumes the export and returns the original vector only after
+2. Only then may the application call unsafe `reclaim_after_quiescence()`
+   on the receipt or `reclaim_export_after_quiescence(id)` on the QP.
+   Both remove the same entry exactly once, reject stale or wrong-QP IDs
+   and return the original vector only after
    [MR deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html)
    succeeds. On error it reports failure and retains the allocation and PD.
 
-If quiescence is unknown, including after cancellation or driver loss,
-dropping the export logs a fault and retains the entire registration until
-process exit. **Drop does not revoke the key.** There is no safe automatic
-reuse or protection against a peer retaining stale descriptors.
+**Drop does not revoke the key.** An application can complete a verified
+release after driver shutdown through a surviving receipt or QP. When the
+last registry owner goes away, any grants still missing proof are counted,
+logged and quarantined until process exit. Driver success reports local
+WR draining, not remote release. An expired timer is never a release.
+
+This borrows the [owner-side map and release messages](https://github.com/datenlord/async-rdma/blob/9480131f671eb97ded1ccfd5bb8d7bdc75be66fa/src/rmr_manager.rs#L51-L99)
+from async-rdma, but not timer-based reuse. UCX distinguishes
+[invalidation completion](https://github.com/openucx/ucx/blob/f9708adbe93b8cb9d4437fc9511dc2de170c7711/src/uct/api/v2/uct_v2.h#L364-L392)
+from ordinary deregistration and requires explicit provider and key support.
+The direct verbs path has no such verified invalidation primitive. The
+peer protocol is therefore still an unsafe trust boundary.
 
 Future [Type-2 memory windows](https://man7.org/linux/man-pages/man3/ibv_alloc_mw.3.html)
 must retain the registration independently of the bind ticket. Post and
@@ -216,6 +257,39 @@ waiting immediately. Dropping the waiter does not release quarantined memory.
 Provider-specific recovery still requires evidence that DMA stopped.
 
 ## Verification before enabling safe reclamation
+
+The [public tests](../../../rdma-io-tests/tests/safe_api_tests.rs) exercise
+release and failure in FD and busy-poll modes:
+
+- **Detached release.** A peer completes a READ and acknowledges via SEND
+  after the receipt has been dropped. The owner recovers the original
+  allocation by ID. A different QP and a duplicate acknowledgement cannot
+  release it.
+- **Revoked key.** A READ succeeds, the owner deregisters a scoped MR, and
+  the same descriptor no longer works. This uses a borrowed registration
+  with storage kept alive and no re-registration in that PD. It does not
+  violate the stronger no-future-use contract of `reclaim_after_quiescence`.
+  RXE reported `IBV_WC_REM_ACCESS_ERR`; SIW terminated the connection and
+  reported `IBV_WC_WR_FLUSH_ERR`. A second connection still exchanged data.
+- **Interrupted acknowledgement.** Abort after an admitted READ completes
+  but before a waiting READ can use its credit. The waiting operation returns
+  its untouched buffer. A detached acknowledgement receive retains its slot
+  through abort until flushed. The export still owns its PD after driver
+  exit. The test can reclaim only because it controls the sole initiator
+  and independently knows the outcome of every access.
+
+The [export unit test](../../../rdma-io/src/v3/remote.rs) uses a
+[test-only release hook](../../../rdma-io/src/mr/release_test.rs) to inject
+`EBUSY` for one registration on the calling thread. No probe is stored in
+the registration. Failed reclamation attempts deregistration once;
+dropping the last registry owner with an unresolved export makes no attempt.
+Both retain the original
+registration, allocation and PD. Only the test recovers the quarantined
+owner for cleanup, with no peer connected.
+
+These results used Linux `7.0.0-1020-azure` with `rdma-core` and
+`ibverbs-providers` `50.0-2ubuntu0.2`. They do not cover key recycling,
+physical device removal or hardware providers.
 
 Test both completion modes. Race close with direct posting and ticket drop;
 exercise a peer with no receives, pending RECV, failed bind and driver abort.
