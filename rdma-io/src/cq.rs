@@ -14,6 +14,7 @@ use crate::wc::WorkCompletion;
 pub struct CompletionQueue {
     pub(crate) inner: *mut ibv_cq,
     _ctx: Arc<Context>,
+    _channel: Option<Arc<CompletionChannel>>,
 }
 
 // Safety: ibv_cq is thread-safe (polling serialized by caller or lock).
@@ -35,19 +36,7 @@ impl Drop for CompletionQueue {
 impl CompletionQueue {
     /// Create a new CQ with `cqe` entries.
     pub fn new(ctx: Arc<Context>, cqe: i32) -> Result<Arc<Self>> {
-        let cq = from_ptr(unsafe {
-            ibv_create_cq(
-                ctx.inner,
-                cqe,
-                std::ptr::null_mut(), // cq_context
-                std::ptr::null_mut(), // comp_channel
-                0,                    // comp_vector
-            )
-        })?;
-        Ok(Arc::new(Self {
-            inner: cq,
-            _ctx: ctx,
-        }))
+        Ok(Arc::new(Self::create(ctx, cqe, None)?))
     }
 
     /// Poll up to `wc_buf.len()` completions.
@@ -83,19 +72,36 @@ impl CompletionQueue {
         cqe: i32,
         channel: &CompletionChannel,
     ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self::create(ctx, cqe, Some(channel))?))
+    }
+
+    /// A QP can outlive the polling task. Keep the channel alive as long as
+    /// the QP holds its CQs, including during quarantine.
+    pub(crate) fn with_shared_channel(
+        ctx: Arc<Context>,
+        cqe: i32,
+        channel: Arc<CompletionChannel>,
+    ) -> Result<Arc<Self>> {
+        let mut cq = Self::create(ctx, cqe, Some(&channel))?;
+        cq._channel = Some(channel);
+        Ok(Arc::new(cq))
+    }
+
+    fn create(ctx: Arc<Context>, cqe: i32, channel: Option<&CompletionChannel>) -> Result<Self> {
         let cq = from_ptr(unsafe {
             ibv_create_cq(
                 ctx.inner,
                 cqe,
                 std::ptr::null_mut(), // cq_context
-                channel.as_raw(),     // comp_channel
-                0,                    // comp_vector
+                channel.map_or(std::ptr::null_mut(), CompletionChannel::as_raw),
+                0, // comp_vector
             )
         })?;
-        Ok(Arc::new(Self {
+        Ok(Self {
             inner: cq,
             _ctx: ctx,
-        }))
+            _channel: None,
+        })
     }
 }
 

@@ -200,6 +200,12 @@ impl Context {
         self.inner
     }
 
+    /// Transport of this exact context, independent of other devices on the host.
+    pub fn transport_type(&self) -> Option<ibv_transport_type> {
+        let device = unsafe { (*self.inner).device };
+        (!device.is_null()).then(|| unsafe { (*device).transport_type })
+    }
+
     /// Kernel device name associated with this exact context.
     pub fn device_name(&self) -> Option<&str> {
         let device = unsafe { (*self.inner).device };

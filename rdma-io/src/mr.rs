@@ -6,6 +6,13 @@ use rdma_io_sys::*;
 
 use crate::pd::ProtectionDomain;
 
+#[cfg(not(test))]
+use {rdma_io_sys::ibv_dereg_mr as deregister_owned, std::mem::forget as quarantine};
+#[cfg(test)]
+pub(crate) mod release_test;
+#[cfg(test)]
+use release_test::{deregister_owned, quarantine};
+
 bitflags::bitflags! {
     /// Memory access flags for memory registration.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +84,12 @@ impl MemoryRegion<'_> {
 
 /// An owned memory region.
 ///
-/// The buffer is owned by this struct and deregistered + freed on drop.
+/// Drop deregisters the buffer before freeing it. If deregistration fails,
+/// retain the allocation and its protection domain rather than risk reuse.
 pub struct OwnedMemoryRegion {
     pub(crate) inner: *mut ibv_mr,
     pub(crate) _pd: Arc<ProtectionDomain>,
-    pub(crate) _buf: Box<[u8]>,
+    pub(crate) _buf: Vec<u8>,
 }
 
 // Safety: ibv_mr is thread-safe once registered.
@@ -90,18 +98,40 @@ unsafe impl Sync for OwnedMemoryRegion {}
 
 impl Drop for OwnedMemoryRegion {
     fn drop(&mut self) {
-        // Deregister MR first, then buffer is freed when _buf drops.
-        let ret = unsafe { ibv_dereg_mr(self.inner) };
-        if ret != 0 {
-            tracing::error!(
-                "ibv_dereg_mr failed: {}",
-                std::io::Error::from_raw_os_error(-ret)
-            );
+        if !self.inner.is_null()
+            && let Err(error) = self.deregister()
+        {
+            tracing::error!(%error, "ibv_dereg_mr failed; retaining owned memory and PD");
         }
     }
 }
 
 impl OwnedMemoryRegion {
+    pub(crate) fn quarantine(self) {
+        quarantine(self);
+    }
+
+    fn deregister(&mut self) -> crate::Result<()> {
+        // Never retry a failed destroy from Drop.
+        let mr = std::mem::replace(&mut self.inner, std::ptr::null_mut());
+        let ret = unsafe { deregister_owned(mr) };
+        if ret != 0 {
+            Self {
+                inner: mr,
+                _pd: Arc::clone(&self._pd),
+                _buf: std::mem::take(&mut self._buf),
+            }
+            .quarantine();
+            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_vec(mut self) -> crate::Result<Vec<u8>> {
+        self.deregister()?;
+        Ok(std::mem::take(&mut self._buf))
+    }
+
     /// The local key.
     pub fn lkey(&self) -> u32 {
         unsafe { (*self.inner).lkey }

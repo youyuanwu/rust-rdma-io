@@ -37,6 +37,29 @@ impl TokioCqNotifier {
     }
 }
 
+impl crate::v3::FdNotifier for TokioCqNotifier {
+    fn poll_read<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut read: impl FnMut() -> crate::Result<T>,
+    ) -> Poll<crate::Result<T>> {
+        loop {
+            let mut guard = std::task::ready!(self.async_fd.poll_read_ready(cx))?;
+            match read() {
+                Err(crate::Error::WouldBlock) => {}
+                Err(crate::Error::Verbs(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                result => return Poll::Ready(result),
+            }
+            if guard.ready().is_read_closed() {
+                return Poll::Ready(Err(crate::Error::ConnectionFault(
+                    "event descriptor closed",
+                )));
+            }
+            guard.clear_ready();
+        }
+    }
+}
+
 impl CqNotifier for TokioCqNotifier {
     fn readable(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async {

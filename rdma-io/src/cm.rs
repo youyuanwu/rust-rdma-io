@@ -361,6 +361,7 @@ impl CmId {
         send_cq: Option<&Arc<CompletionQueue>>,
         recv_cq: Option<&Arc<CompletionQueue>>,
     ) -> Result<CmQueuePair> {
+        pd.check_qp_creation()?;
         let mut raw_attr = ibv_qp_init_attr {
             send_cq: send_cq.map_or(std::ptr::null_mut(), |cq| cq.inner),
             recv_cq: recv_cq.map_or(std::ptr::null_mut(), |cq| cq.inner),
@@ -544,9 +545,9 @@ impl CmId {
 pub struct CmQueuePair {
     qp: *mut ibv_qp,
     cm_id_raw: Option<NonNull<rdma_cm_id>>,
-    _pd: Arc<ProtectionDomain>,
-    _send_cq: Option<Arc<CompletionQueue>>,
-    _recv_cq: Option<Arc<CompletionQueue>>,
+    pub(crate) _pd: Arc<ProtectionDomain>,
+    pub(crate) _send_cq: Option<Arc<CompletionQueue>>,
+    pub(crate) _recv_cq: Option<Arc<CompletionQueue>>,
 }
 
 // Safety: ibv_qp is thread-safe (protected by internal locking in libibverbs).
@@ -566,8 +567,7 @@ impl CmQueuePair {
         };
         // Safety: QP was created by rdma_create_qp on this CM ID. The retained
         // PD/CQ Arcs and the caller's owning CmId remain alive for this call.
-        // rdma_destroy_qp synchronously consumes that QP. Once it returns, no
-        // HCA work owned by this QP can access its formerly posted MRs.
+        // This is not a substitute for draining outstanding work requests.
         unsafe { rdma_destroy_qp(cm_id_raw.as_ptr()) };
     }
 
@@ -583,12 +583,9 @@ impl CmQueuePair {
 
     /// Transition the QP to the ERROR state (`IBV_QPS_ERR`).
     ///
-    /// Legal from any state. Forces every outstanding send/recv work request to
-    /// complete (as success or `IBV_WC_WR_FLUSH_ERR`), so a completion-draining
-    /// teardown barrier is guaranteed to terminate rather than waiting on WRs
-    /// that would otherwise never complete. Idempotent: a best-effort no-op if
-    /// the QP is already in ERROR (e.g. an RDMA-CM disconnect already moved it
-    /// there).
+    /// Request flushing of outstanding work. This is not proof of completion:
+    /// a removed device or an unconfirmed post may never produce a CQE.
+    /// No-op if the QP is already in ERROR.
     pub fn to_error(&self) -> Result<()> {
         if unsafe { (*self.qp).state } == IBV_QPS_ERR {
             return Ok(());

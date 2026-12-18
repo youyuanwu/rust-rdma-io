@@ -37,13 +37,16 @@ pub enum Error {
     #[error("operation would block")]
     WouldBlock,
 
+    /// All operation slots in this direction are held by completed tickets.
+    #[error("operation budget exhausted; collect or drop completed tickets before retrying")]
+    UncollectedResults,
+
     /// A busy-poll connection hit a terminal, per-connection fault (inbox
     /// overflow, shared-CQ poll failure, …) and must be torn down.
     #[error("connection fault: {0}")]
     ConnectionFault(&'static str),
 
-    /// A setup/handshake phase exceeded its deadline (e.g. a peer that
-    /// established CM but never sent its token).
+    /// A setup, handshake or forced drain exceeded its deadline.
     #[error("timed out: {0}")]
     Timeout(&'static str),
 }

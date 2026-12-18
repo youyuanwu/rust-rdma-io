@@ -6,7 +6,7 @@
 //! CQ notification.
 
 use std::io;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::Arc;
 
 use rdma_io_sys::*;
@@ -31,16 +31,12 @@ unsafe impl Sync for CompletionChannel {}
 impl CompletionChannel {
     /// Create a new completion channel with non-blocking fd.
     pub fn new(ctx: &Arc<Context>) -> Result<Self> {
-        let ch = from_ptr(unsafe { ibv_create_comp_channel(ctx.inner) })?;
-
-        // Set non-blocking for async use
-        let fd = unsafe { (*ch).fd };
-        set_nonblocking(fd)?;
-
-        Ok(Self {
-            inner: ch,
+        let channel = Self {
+            inner: from_ptr(unsafe { ibv_create_comp_channel(ctx.inner) })?,
             _ctx: Arc::clone(ctx),
-        })
+        };
+        set_nonblocking(channel.fd())?;
+        Ok(channel)
     }
 
     /// Raw file descriptor (for async reactor registration).
@@ -77,6 +73,13 @@ impl AsRawFd for CompletionChannel {
     }
 }
 
+impl AsFd for CompletionChannel {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: the channel owns the descriptor until destruction.
+        unsafe { BorrowedFd::borrow_raw(self.fd()) }
+    }
+}
+
 impl Drop for CompletionChannel {
     fn drop(&mut self) {
         let ret = unsafe { ibv_destroy_comp_channel(self.inner) };
@@ -91,7 +94,7 @@ impl Drop for CompletionChannel {
 }
 
 /// Set a file descriptor to non-blocking mode.
-fn set_nonblocking(fd: RawFd) -> Result<()> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(crate::Error::Verbs(io::Error::last_os_error()));

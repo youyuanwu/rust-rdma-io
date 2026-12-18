@@ -1,0 +1,1533 @@
+//! Explicitly driven completion progress. Only lifecycle requests cross the
+//! control channel; work requests go directly from application tasks to verbs.
+
+use std::collections::HashMap;
+use std::future::poll_fn;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::channel::{mpsc, oneshot};
+use futures::future::BoxFuture;
+
+use super::cm::{Connection, Resolving, Source, VerbsQp};
+use super::completion::{
+    CompletionDriver,
+    fd::{FdCompletion, FdProgress},
+};
+use super::events::{DeviceEvents, Watch};
+use super::op::private::Direction;
+use super::post::Submitter;
+use super::qp::Lifecycle;
+use super::receive::{Inbox, Managed};
+use super::registry::Limits;
+use super::{CloseReason, PoolConfig, PreparedQueuePair, QueuePair, Reactor};
+use crate::device;
+use crate::pd::ProtectionDomain;
+use crate::qp::QpInitAttr;
+use crate::wr::QpType;
+use crate::{Error, Result};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompletionMode {
+    /// Dedicated queues per QP. Park on completion notifications when idle.
+    #[default]
+    Fd,
+    /// Shared queues. Poll one bounded batch per direction and yield.
+    BusyPoll,
+}
+
+/// The application must spawn or otherwise drive [`Self::run`] independently
+/// of operation futures. Construction starts no tasks or threads.
+#[must_use = "the application must drive RdmaDriver::run"]
+pub struct RdmaDriver {
+    progress: Pin<Box<dyn Future<Output = Result<()>> + Send>>,
+}
+
+impl RdmaDriver {
+    pub fn builder() -> DriverBuilder<()> {
+        DriverBuilder {
+            reactor: (),
+            mode: CompletionMode::default(),
+            disconnect_timeout: Duration::from_secs(5),
+            abort_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Run until shutdown and drain, or report a driver failure.
+    pub async fn run(self) -> Result<()> {
+        self.progress.await
+    }
+}
+
+/// Select a reactor and completion mode before building the progress task.
+pub struct DriverBuilder<R> {
+    reactor: R,
+    mode: CompletionMode,
+    disconnect_timeout: Duration,
+    abort_timeout: Duration,
+}
+
+impl<R> DriverBuilder<R> {
+    pub fn reactor<T: Reactor>(self, reactor: T) -> DriverBuilder<T> {
+        DriverBuilder {
+            reactor,
+            mode: self.mode,
+            disconnect_timeout: self.disconnect_timeout,
+            abort_timeout: self.abort_timeout,
+        }
+    }
+
+    pub fn completion_mode(mut self, mode: CompletionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Bound the per-QP wait for a CM event after a local disconnect or
+    /// unexpected work request flush. Defaults to five seconds. This
+    /// does not bound graceful send draining or authorize DMA buffer reuse.
+    pub fn disconnect_timeout(mut self, timeout: Duration) -> Self {
+        self.disconnect_timeout = timeout;
+        self
+    }
+
+    /// Bound driver-wide forced draining after [`DriverHandle::abort`].
+    /// Defaults to five seconds. Expiry never authorizes buffer reuse.
+    pub fn abort_timeout(mut self, timeout: Duration) -> Self {
+        self.abort_timeout = timeout;
+        self
+    }
+}
+
+impl<R: Reactor + 'static> DriverBuilder<R> {
+    /// Build an unspawned driver. Once running, v3 owns consumption of this
+    /// context's asynchronous device events and sets its async fd nonblocking.
+    /// Drivers sharing a context coordinate automatically. Do not concurrently
+    /// retrieve events from that context outside v3. For CM connections use
+    /// [`crate::cm::RdmaCmDeviceList::context_by_name`], not a separately
+    /// opened verbs context, even for the same device.
+    pub fn build(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, RdmaDriver)> {
+        let (handle, mut state) = self.build_progress(ctx)?;
+        let progress = Box::pin(poll_fn(move |cx| state.poll(cx)));
+        Ok((handle, RdmaDriver { progress }))
+    }
+
+    fn build_progress(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, Progress<R>)> {
+        let events = DeviceEvents::new(&ctx);
+        let shared = match self.mode {
+            CompletionMode::Fd => None,
+            CompletionMode::BusyPoll => {
+                let depth = ctx.query_device()?.max_cqe.min(1024);
+                Some(Box::new(CompletionDriver::new(
+                    ctx.create_cq(depth)?,
+                    ctx.create_cq(depth)?,
+                )?))
+            }
+        };
+        let (tx, rx) = mpsc::unbounded();
+        let shutdown = Arc::new(AtomicU8::new(RUNNING));
+        let handle = DriverHandle {
+            tx,
+            shutdown: shutdown.clone(),
+        };
+        let state = Progress {
+            shared_faults: shared.as_ref().map(|pair| events.watch_cqs(pair.cqs())),
+            events,
+            ctx,
+            reactor: self.reactor,
+            shared,
+            listeners: Vec::new(),
+            resolving: Vec::new(),
+            routes: HashMap::new(),
+            quarantined: false,
+            disconnect_timeout: self.disconnect_timeout,
+            abort_timeout: self.abort_timeout,
+            abort_timer: None,
+            expired: false,
+            rx,
+            shutdown,
+        };
+        Ok((handle, state))
+    }
+}
+
+pub(super) const RUNNING: u8 = 0;
+const GRACEFUL: u8 = 1;
+pub(super) const ABORT: u8 = 2;
+const SETUP_BUDGET: usize = 32;
+
+/// Requested RC work queue depths. Each direction reserves the same number
+/// of completion entries and operation slots for the lifetime of the QP.
+#[derive(Clone, Copy, Debug)]
+pub struct QueueDepths {
+    pub send: u32,
+    pub recv: u32,
+}
+
+impl Default for QueueDepths {
+    fn default() -> Self {
+        let attr = QpInitAttr::default();
+        Self {
+            send: attr.max_send_wr,
+            recv: attr.max_recv_wr,
+        }
+    }
+}
+
+impl QueueDepths {
+    fn attributes(self) -> Result<QpInitAttr> {
+        if [self.send, self.recv]
+            .iter()
+            .any(|&n| n == 0 || n > i32::MAX as u32)
+        {
+            return Err(Error::InvalidArg("invalid queue depth".into()));
+        }
+        Ok(QpInitAttr {
+            max_send_wr: self.send,
+            max_recv_wr: self.recv,
+            ..Default::default()
+        })
+    }
+}
+
+struct Setup {
+    attr: QpInitAttr,
+    owner: mpsc::UnboundedSender<Control>,
+    reply: oneshot::Sender<Result<Endpoint>>,
+}
+
+enum Control {
+    #[cfg(test)]
+    Create {
+        pd: Arc<ProtectionDomain>,
+        setup: Setup,
+    },
+    Listen {
+        addr: SocketAddr,
+        accepts: mpsc::UnboundedReceiver<Setup>,
+        reply: oneshot::Sender<Result<SocketAddr>>,
+    },
+    Resolve(SocketAddr, Setup),
+    Establish {
+        qp: Weak<Submitter<VerbsQp>>,
+        receives: Option<Box<Managed>>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Wake,
+}
+
+const EXITED: Error = Error::ConnectionFault("driver exited");
+const SHUTDOWN: Error = Error::ConnectionFault("driver shutting down");
+
+/// A bound RC listener. Dropping it does not affect previously accepted QPs.
+pub struct Listener {
+    addr: SocketAddr,
+    driver: DriverHandle,
+    accepts: mpsc::UnboundedSender<Setup>,
+}
+
+impl Listener {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Wait for a request and create its QP without starting the handshake.
+    pub async fn prepare_accept(&self) -> Result<PreparedQueuePair> {
+        self.prepare_accept_with_depths(QueueDepths::default())
+            .await
+    }
+
+    /// Accept with per-connection send and receive queue reservations.
+    pub async fn prepare_accept_with_depths(
+        &self,
+        depths: QueueDepths,
+    ) -> Result<PreparedQueuePair> {
+        let (setup, rx) = self.driver.setup(depths.attributes()?)?;
+        self.accepts
+            .unbounded_send(setup)
+            .map_err(|_| Error::ConnectionFault("listener closed"))?;
+        rx.await
+            .map_err(|_| self.driver.setup_error())?
+            .map(PreparedQueuePair)
+    }
+
+    pub async fn accept(&self) -> Result<QueuePair> {
+        self.prepare_accept().await?.connect().await
+    }
+
+    /// Prepost managed message buffers before accepting the connection.
+    pub async fn accept_with_receive_pool(&self, config: PoolConfig) -> Result<QueuePair> {
+        self.prepare_accept().await?.connect_managed(config).await
+    }
+}
+
+/// Cloneable control handle. Requests are idempotent; abort overrides shutdown.
+#[derive(Clone)]
+pub struct DriverHandle {
+    tx: mpsc::UnboundedSender<Control>,
+    shutdown: Arc<AtomicU8>,
+}
+
+impl DriverHandle {
+    /// Request graceful shutdown. Await the progress task for completion.
+    pub fn shutdown(&self) {
+        self.request(GRACEFUL);
+    }
+
+    /// Request forced teardown without cancelling the progress task.
+    pub fn abort(&self) {
+        self.request(ABORT);
+    }
+
+    fn request(&self, level: u8) {
+        if self.shutdown.fetch_max(level, Ordering::AcqRel) < level {
+            // A disconnected receiver means the progress task already exited.
+            let _ = self.tx.unbounded_send(Control::Wake);
+        }
+    }
+
+    fn setup_error(&self) -> Error {
+        if self.shutdown.load(Ordering::Acquire) == RUNNING {
+            EXITED
+        } else {
+            SHUTDOWN
+        }
+    }
+
+    fn setup(&self, attr: QpInitAttr) -> Result<(Setup, oneshot::Receiver<Result<Endpoint>>)> {
+        if self.shutdown.load(Ordering::Acquire) != RUNNING {
+            return Err(SHUTDOWN);
+        }
+        let (reply, rx) = oneshot::channel();
+        Ok((
+            Setup {
+                attr,
+                owner: self.tx.clone(),
+                reply,
+            },
+            rx,
+        ))
+    }
+
+    /// Bind an RC listener. Port zero requests an ephemeral CM port.
+    pub async fn listen(&self, addr: SocketAddr) -> Result<Listener> {
+        if self.shutdown.load(Ordering::Acquire) != RUNNING {
+            return Err(SHUTDOWN);
+        }
+        let (tx, accepts) = mpsc::unbounded();
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .unbounded_send(Control::Listen {
+                addr,
+                accepts,
+                reply,
+            })
+            .map_err(|_| EXITED)?;
+        let addr = rx.await.map_err(|_| self.setup_error())??;
+        Ok(Listener {
+            addr,
+            driver: self.clone(),
+            accepts: tx,
+        })
+    }
+
+    /// Resolve the peer and create an RC QP ready for preposted receives.
+    pub async fn prepare_connect(&self, addr: SocketAddr) -> Result<PreparedQueuePair> {
+        self.prepare_connect_with_depths(addr, QueueDepths::default())
+            .await
+    }
+
+    /// Resolve and prepare a QP with per-connection queue reservations.
+    pub async fn prepare_connect_with_depths(
+        &self,
+        addr: SocketAddr,
+        depths: QueueDepths,
+    ) -> Result<PreparedQueuePair> {
+        let (setup, rx) = self.setup(depths.attributes()?)?;
+        self.tx
+            .unbounded_send(Control::Resolve(addr, setup))
+            .map_err(|_| EXITED)?;
+        rx.await
+            .map_err(|_| self.setup_error())?
+            .map(PreparedQueuePair)
+    }
+
+    pub async fn connect(&self, addr: SocketAddr) -> Result<QueuePair> {
+        self.prepare_connect(addr).await?.connect().await
+    }
+
+    /// Prepost managed message buffers before initiating the handshake.
+    pub async fn connect_with_receive_pool(
+        &self,
+        addr: SocketAddr,
+        config: PoolConfig,
+    ) -> Result<QueuePair> {
+        self.prepare_connect(addr)
+            .await?
+            .connect_managed(config)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn create_qp(
+        &self,
+        pd: Arc<ProtectionDomain>,
+        attr: QpInitAttr,
+    ) -> Result<Endpoint> {
+        let (setup, rx) = self.setup(attr)?;
+        self.tx
+            .unbounded_send(Control::Create { pd, setup })
+            .map_err(|_| EXITED)?;
+        rx.await.map_err(|_| EXITED)?
+    }
+}
+
+/// The application-side owner, distinct from the driver's route and tickets.
+pub(super) struct Endpoint {
+    pub(super) submitter: Weak<Submitter<VerbsQp>>,
+    pub(super) pd: Arc<ProtectionDomain>,
+    pub(super) life: Arc<Lifecycle>,
+    pub(super) inbox: Option<Inbox>,
+    owner: mpsc::UnboundedSender<Control>,
+}
+
+impl Endpoint {
+    pub(super) async fn establish(&self, receives: Option<Box<Managed>>) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.owner
+            .unbounded_send(Control::Establish {
+                qp: self.submitter.clone(),
+                receives,
+                reply,
+            })
+            .map_err(|_| EXITED)?;
+        rx.await.map_err(|_| EXITED)??;
+        let qp = self
+            .submitter
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired during establishment"))?;
+        match qp.qp.read_limit() {
+            Ok(limit) => qp.registry.set_read_limit(limit),
+            Err(error) => tracing::warn!(%error, "cannot determine QP READ depth; disabling READ"),
+        }
+        Ok(())
+    }
+
+    fn request(&self, level: u8) {
+        if self.life.request.fetch_max(level, Ordering::AcqRel) < level {
+            let _ = self.owner.unbounded_send(Control::Wake);
+        }
+    }
+
+    pub(super) fn request_close(&self) {
+        if let Some(qp) = self.submitter.upgrade() {
+            qp.registry.stop_admission(Direction::Send);
+        }
+        self.request(GRACEFUL);
+    }
+
+    pub(super) fn abort_with(&self, reason: CloseReason) {
+        if let Some(qp) = self.submitter.upgrade() {
+            qp.stop();
+        }
+        self.life.finish(reason);
+        self.request(ABORT);
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.abort_with(CloseReason::LocalAbort);
+    }
+}
+
+struct Listening<N> {
+    source: Source<N>,
+    accepts: mpsc::UnboundedReceiver<Setup>,
+    pending: Option<Setup>,
+}
+
+struct Progress<R: Reactor> {
+    events: DeviceEvents<R::Notifier>,
+    shared_faults: Option<[Watch; 2]>,
+    ctx: Arc<device::Context>,
+    reactor: R,
+    shared: Option<Box<CompletionDriver>>,
+    listeners: Vec<Listening<R::Notifier>>,
+    resolving: Vec<(Resolving<R::Notifier>, Setup)>,
+    routes: HashMap<u32, Route<R::Notifier>>,
+    quarantined: bool,
+    disconnect_timeout: Duration,
+    abort_timeout: Duration,
+    abort_timer: Option<BoxFuture<'static, ()>>,
+    expired: bool,
+    rx: mpsc::UnboundedReceiver<Control>,
+    shutdown: Arc<AtomicU8>,
+}
+
+struct Route<N> {
+    qp_fault: Watch,
+    cq_faults: Option<[Watch; 2]>,
+    submitter: Arc<Submitter<VerbsQp>>,
+    fd: Option<Box<FdCompletion<N>>>,
+    cm: Option<Connection<N>>,
+    receives: Option<Box<Managed>>,
+    life: Arc<Lifecycle>,
+    phase: RoutePhase,
+}
+
+enum RoutePhase {
+    Active,
+    AwaitingCm {
+        deadline: BoxFuture<'static, ()>,
+        on_timeout: CloseReason,
+    },
+    // Defer publication until this turn's CQ and device faults are known.
+    CmEnded(CloseReason),
+    Draining,
+}
+
+impl<N> Route<N> {
+    fn poll_request(&mut self, cx: &mut Context<'_>, shutdown: &AtomicU8) -> Poll<u8> {
+        let local = self.life.request.load(Ordering::Acquire);
+        if local == ABORT {
+            return Poll::Ready(ABORT);
+        }
+        let request = shutdown.load(Ordering::Acquire).max(local);
+        let reason = match &mut self.phase {
+            _ if request == ABORT => CloseReason::LocalAbort,
+            RoutePhase::Active | RoutePhase::Draining => return Poll::Ready(request),
+            RoutePhase::CmEnded(reason) => *reason,
+            RoutePhase::AwaitingCm {
+                deadline,
+                on_timeout,
+            } => {
+                std::task::ready!(deadline.as_mut().poll(cx));
+                tracing::error!(
+                    number = self.submitter.registry.qp_num(),
+                    reason = ?on_timeout,
+                    "timed out waiting for CM disconnect"
+                );
+                *on_timeout
+            }
+        };
+        self.terminate(reason);
+        Poll::Ready(ABORT)
+    }
+
+    fn terminate(&self, reason: CloseReason) {
+        self.submitter.stop();
+        self.life.request.store(ABORT, Ordering::Release);
+        self.life.finish(reason);
+    }
+
+    fn quiesce(&self, cx: &mut Context<'_>, graceful: bool) -> Result<bool> {
+        self.life
+            .request
+            .fetch_max(if graceful { GRACEFUL } else { ABORT }, Ordering::AcqRel);
+        let registry = &self.submitter.registry;
+        let sends = registry.quiesce(Direction::Send, cx, graceful)?;
+        if graceful && !sends {
+            return Ok(false);
+        }
+        let receives = registry.quiesce(Direction::Recv, cx, false)?;
+        Ok(sends && receives)
+    }
+}
+
+impl<N> Drop for Route<N> {
+    fn drop(&mut self) {
+        self.terminate(CloseReason::DriverExited);
+        if !matches!(&self.submitter.qp, VerbsQp::Managed { retired, .. } if retired.get().is_some())
+        {
+            self.life.exports.fail_drain();
+        }
+    }
+}
+
+impl<R: Reactor> Drop for Progress<R> {
+    fn drop(&mut self) {
+        if self.events.lost_device() {
+            self.fail_all(CloseReason::DeviceFailure);
+            if let Some(shared) = &mut self.shared {
+                shared.device_removed();
+            }
+            for route in self.routes.values_mut() {
+                if let Some(fd) = &mut route.fd {
+                    fd.driver.device_removed();
+                }
+            }
+        }
+    }
+}
+
+impl<R: Reactor> Progress<R> {
+    fn create(
+        &mut self,
+        pd: Arc<ProtectionDomain>,
+        attr: QpInitAttr,
+        owner: mpsc::UnboundedSender<Control>,
+        cm: Option<Connection<R::Notifier>>,
+    ) -> Result<Endpoint> {
+        if self.shutdown.load(Ordering::Acquire) != RUNNING {
+            return Err(Error::ConnectionFault("driver shutting down"));
+        }
+        if !self.ctx.ptr_eq(pd.context()) || attr.qp_type != QpType::Rc {
+            return Err(Error::InvalidArg(
+                "expected an RC QP on the driver's context".into(),
+            ));
+        }
+        let depth = |n| {
+            i32::try_from(n)
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| Error::InvalidArg("invalid queue depth".into()))
+        };
+        let send_depth = depth(attr.max_send_wr)?;
+        let recv_depth = depth(attr.max_recv_wr)?;
+        let mut fd = None;
+        let mut cq_faults = None;
+        let driver = match &mut self.shared {
+            Some(driver) => driver.as_mut(),
+            None => {
+                let pair =
+                    FdCompletion::new(self.ctx.clone(), send_depth, recv_depth, &self.reactor)?;
+                cq_faults = Some(self.events.watch_cqs(pair.driver.cqs()));
+                &mut fd.insert(Box::new(pair)).driver
+            }
+        };
+        let (send, recv) = driver.cqs();
+        let qp = match &cm {
+            Some(cm) => {
+                let qp = cm.create_qp(&pd, &attr, send, recv)?;
+                pd.seal_qp_creation();
+                qp
+            }
+            None => VerbsQp::Raw(pd.create_qp(send, recv, &attr)?),
+        };
+        let qp_fault = self.events.watch_qp(&qp);
+        let number = qp.qp_num();
+        if self.routes.contains_key(&number) {
+            return Err(Error::ConnectionFault("duplicate QP number"));
+        }
+        let limits = |depth| Limits {
+            depth,
+            operations: depth as usize,
+        };
+        let submitter = driver.attach(qp, limits(attr.max_send_wr), limits(attr.max_recv_wr))?;
+        let life = Arc::new(Lifecycle::new());
+        let endpoint = Endpoint {
+            submitter: Arc::downgrade(&submitter),
+            pd,
+            life: life.clone(),
+            inbox: None,
+            owner,
+        };
+        self.routes.insert(
+            number,
+            Route {
+                qp_fault,
+                cq_faults,
+                submitter,
+                fd,
+                cm,
+                receives: None,
+                life,
+                phase: RoutePhase::Active,
+            },
+        );
+        Ok(endpoint)
+    }
+
+    fn control(&mut self, cx: &mut Context<'_>, message: Control) {
+        let running = self.shutdown.load(Ordering::Acquire) == RUNNING;
+        match message {
+            #[cfg(test)]
+            Control::Create { pd, setup } => {
+                if !setup.reply.is_canceled() {
+                    let _ = setup
+                        .reply
+                        .send(self.create(pd, setup.attr, setup.owner, None));
+                }
+            }
+            Control::Listen {
+                addr,
+                accepts,
+                reply,
+            } => {
+                if !running {
+                    let _ = reply.send(Err(SHUTDOWN));
+                } else if !reply.is_canceled() {
+                    let result = Source::listen(&self.reactor, addr).map(|(source, addr)| {
+                        self.listeners.push(Listening {
+                            source,
+                            accepts,
+                            pending: None,
+                        });
+                        addr
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+            Control::Resolve(addr, setup) => {
+                if !running {
+                    let _ = setup.reply.send(Err(SHUTDOWN));
+                } else if !setup.reply.is_canceled() {
+                    match Resolving::new(&self.reactor, addr) {
+                        Ok(resolve) => self.resolving.push((resolve, setup)),
+                        Err(error) => {
+                            let _ = setup.reply.send(Err(error));
+                        }
+                    }
+                }
+            }
+            Control::Establish {
+                qp,
+                mut receives,
+                reply,
+            } => {
+                let route = qp.upgrade().and_then(|qp| {
+                    self.routes
+                        .get_mut(&qp.registry.qp_num())
+                        .filter(|route| Arc::ptr_eq(&route.submitter, &qp))
+                });
+                if !running {
+                    let _ = reply.send(Err(SHUTDOWN));
+                } else if let Some(route) = route
+                    && route.life.request.load(Ordering::Acquire) == RUNNING
+                    && let Some(cm) = &mut route.cm
+                {
+                    if reply.is_canceled() {
+                        return;
+                    }
+                    if let Some(pool) = &mut receives
+                        && let Err(error) = pool.refill(cx, &route.submitter)
+                    {
+                        route.terminate(CloseReason::QpFailure);
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                    route.receives = receives;
+                    if cm.establish(reply).is_err() {
+                        route.terminate(CloseReason::CmFailure);
+                    }
+                } else {
+                    let _ = reply.send(Err(Error::ConnectionFault("QP closed during setup")));
+                }
+            }
+            Control::Wake => {}
+        }
+    }
+
+    fn poll_setup(&mut self, cx: &mut Context<'_>) {
+        let mut ready = Vec::new();
+        let mut index = 0;
+        while index < self.resolving.len() && ready.len() < SETUP_BUDGET {
+            let (resolve, setup) = &mut self.resolving[index];
+            if setup.reply.poll_canceled(cx).is_ready() {
+                self.resolving.swap_remove(index);
+                continue;
+            }
+            match resolve.poll(cx, &self.ctx) {
+                Poll::Pending => index += 1,
+                Poll::Ready(result) => {
+                    let (resolve, setup) = self.resolving.swap_remove(index);
+                    ready.push((setup, result.map(|()| resolve.into_connection())));
+                }
+            }
+        }
+        self.listeners.retain_mut(|listener| {
+            if ready.len() == SETUP_BUDGET {
+                return true;
+            }
+            if listener.pending.is_none() {
+                match listener.accepts.poll_next_unpin(cx) {
+                    Poll::Pending => return true,
+                    Poll::Ready(None) => return false,
+                    Poll::Ready(setup) => listener.pending = setup,
+                }
+            }
+            let setup = listener.pending.as_mut().expect("queued accept");
+            if setup.reply.poll_canceled(cx).is_ready() {
+                listener.pending = None;
+            } else {
+                let Poll::Ready(result) = listener.source.poll_request(cx, &self.reactor) else {
+                    return true;
+                };
+                let setup = listener.pending.take().unwrap();
+                match result {
+                    Ok(None) => {
+                        let _ = setup
+                            .reply
+                            .send(Err(Error::ConnectionFault("listener device removed")));
+                        return false;
+                    }
+                    Ok(Some(cm)) => ready.push((setup, Ok(cm))),
+                    Err(error) => ready.push((setup, Err(error))),
+                }
+            }
+            // One request per listener per turn. Register for the next waiter.
+            cx.waker().wake_by_ref();
+            true
+        });
+        if ready.len() == SETUP_BUDGET {
+            cx.waker().wake_by_ref();
+        }
+        for (setup, connection) in ready {
+            if !setup.reply.is_canceled() {
+                let result = connection.and_then(|cm| {
+                    self.create(self.ctx.alloc_pd()?, setup.attr, setup.owner, Some(cm))
+                });
+                // Cancellation after creation drops the endpoint and forces retirement.
+                let _ = setup.reply.send(result);
+            }
+        }
+    }
+
+    fn fail_all(&self, reason: CloseReason) {
+        for route in self.routes.values() {
+            route.terminate(reason);
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.events
+            .poll(cx, &self.ctx, &self.reactor)
+            .inspect_err(|_| self.fail_all(CloseReason::DeviceFailure))?;
+        // Register the control waker before checking the shutdown flag. Limit
+        // setup work so a burst of connections cannot starve completion polling.
+        let mut more = true;
+        for _ in 0..SETUP_BUDGET {
+            match self.rx.poll_next_unpin(cx) {
+                Poll::Ready(Some(message)) => self.control(cx, message),
+                Poll::Ready(None) => {
+                    self.shutdown.fetch_max(GRACEFUL, Ordering::AcqRel);
+                    more = false;
+                    break;
+                }
+                Poll::Pending => {
+                    more = false;
+                    break;
+                }
+            }
+        }
+        let shutdown = self.shutdown.load(Ordering::Acquire);
+        if shutdown == RUNNING {
+            self.poll_setup(cx);
+        } else {
+            self.listeners.clear();
+            self.resolving.clear();
+        }
+        // Process removal before touching a possibly dead CQ. All routes on
+        // this driver use the same pinned verbs context.
+        for route in self.routes.values_mut() {
+            if let Some(cm) = &mut route.cm
+                && let Some(reason) = cm.poll(cx)
+            {
+                if reason == CloseReason::DeviceFailure {
+                    self.events.device_removed();
+                    return Poll::Ready(Err(Error::ConnectionFault("CM device removed")));
+                }
+                if !matches!(route.phase, RoutePhase::Draining) {
+                    route.submitter.stop();
+                    route.phase = RoutePhase::CmEnded(reason);
+                }
+                if let Some(fd) = &mut route.fd {
+                    fd.recheck();
+                }
+            }
+        }
+        if self
+            .shared_faults
+            .as_ref()
+            .is_some_and(|cqs| cqs.iter().any(Watch::failed))
+        {
+            self.fail_all(CloseReason::CqFailure);
+            return Poll::Ready(Err(Error::ConnectionFault(
+                "shared completion queue failed",
+            )));
+        }
+        if let Some(driver) = &mut self.shared {
+            let reaped = driver
+                .sweep_with(|number, error| {
+                    let route = self.routes.get(&number).ok_or(error)?;
+                    route.terminate(CloseReason::QpFailure);
+                    Ok(())
+                })
+                .inspect_err(|_| self.fail_all(CloseReason::CqFailure))?;
+            more |= reaped != 0;
+        }
+        let mut retired = Vec::new();
+        let mut closing = Vec::new();
+        for (&number, route) in &mut self.routes {
+            let mut cq_failed = route
+                .cq_faults
+                .as_ref()
+                .is_some_and(|cqs| cqs.iter().any(Watch::failed));
+            if route.qp_fault.failed() {
+                route.terminate(CloseReason::QpFailure);
+                if let Some(fd) = &mut route.fd {
+                    fd.recheck();
+                }
+            }
+            if !cq_failed
+                && let Some(fd) = &mut route.fd
+                && let Poll::Ready(result) = fd.poll_progress(cx)
+            {
+                match result {
+                    Ok(FdProgress::Work) => {}
+                    Ok(FdProgress::QpFault) => route.terminate(CloseReason::QpFailure),
+                    Err(error) => {
+                        tracing::error!(number, %error, "dedicated CQ progress failed");
+                        cq_failed = true;
+                    }
+                }
+                more = true;
+            }
+            if cq_failed {
+                // A dedicated CQ is unusable. Dropping its driver quarantines
+                // unresolved work without taking down other FD routes.
+                route.terminate(CloseReason::CqFailure);
+                self.quarantined |= !route.submitter.registry.drained();
+                retired.push(number);
+                continue;
+            }
+            if let Some(pool) = &mut route.receives
+                && let Err(error) = pool.collect()
+            {
+                tracing::error!(number, %error, "managed receive failed");
+                pool.fail(error);
+                route.receives = None;
+                route.terminate(CloseReason::QpFailure);
+            }
+            if route.submitter.flushed() && matches!(route.phase, RoutePhase::Active) {
+                // Dispatch stopped admission. Wait for CM regardless of which CQ flushed first.
+                if route.cm.as_ref().is_some_and(Connection::established) {
+                    route.phase = RoutePhase::AwaitingCm {
+                        deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
+                        on_timeout: CloseReason::QpFailure,
+                    };
+                } else {
+                    route.terminate(CloseReason::QpFailure);
+                }
+            }
+            let Poll::Ready(request) = route.poll_request(cx, &self.shutdown) else {
+                continue;
+            };
+            let graceful = request == GRACEFUL;
+            let draining = matches!(route.phase, RoutePhase::Draining);
+            let quiesced = if request == RUNNING || draining {
+                false
+            } else {
+                match route.quiesce(cx, graceful) {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        tracing::error!(number, %error, "quarantining disputed QP");
+                        route.terminate(CloseReason::QpFailure);
+                        self.quarantined = true;
+                        retired.push(number);
+                        continue;
+                    }
+                }
+            };
+            // The peer may need another receive before it can make progress
+            // on our accepted sends. Keep reposting until the send drain ends.
+            let replenish = request == RUNNING || (graceful && !quiesced && !draining);
+            if replenish
+                && let Some(pool) = &mut route.receives
+                && let Err(error) = pool.refill(cx, &route.submitter)
+            {
+                tracing::error!(number, %error, "managed receive repost failed");
+                pool.fail(error);
+                route.receives = None;
+                route.terminate(CloseReason::QpFailure);
+                more = true;
+                continue;
+            }
+            if quiesced || draining {
+                closing.push((number, route, graceful));
+            }
+        }
+
+        // Finish this turn's reposts before disconnecting any local peer.
+        // SIW can flush the peer RQ during disconnect, then accept a late
+        // userspace repost that will never receive a flush completion.
+        let mut uncertain = 0;
+        for (number, route, graceful) in closing {
+            let registry = &route.submitter.registry;
+            let draining = matches!(route.phase, RoutePhase::Draining);
+            if !draining {
+                // Keep managed tickets through retirement. A successful
+                // receive can still be behind another QP's batch on the CQ.
+                if let Some(cm) = &mut route.cm {
+                    match cm.disconnect(graceful) {
+                        Ok(true) => {
+                            route.phase = RoutePhase::AwaitingCm {
+                                deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
+                                on_timeout: CloseReason::CmFailure,
+                            };
+                            more = true;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(number, %error, "CM disconnect failed");
+                            route.terminate(CloseReason::CmFailure);
+                        }
+                    }
+                }
+                route.life.finish(CloseReason::LocalClose);
+            }
+            if registry.drained() {
+                let driver = match &mut route.fd {
+                    Some(fd) => &mut fd.driver,
+                    None => self.shared.as_deref_mut().expect("missing shared CQ pair"),
+                };
+                driver.retire(number)?;
+                if let Err(error) = route.life.retire_exports(&route.submitter.qp) {
+                    tracing::error!(number, %error, "cannot stop remote access");
+                    self.quarantined = true;
+                }
+                retired.push(number);
+            } else if draining && shutdown != RUNNING && registry.only_uncertain() {
+                // ERR cannot flush a WR the provider never accepted. Continue
+                // routing late completions while other QPs finish draining.
+                uncertain += 1;
+            } else if !draining {
+                if let Err(error) = route.submitter.qp.to_error() {
+                    tracing::error!(number, %error, "quarantining QP after failed ERR transition");
+                    route.terminate(CloseReason::QpFailure);
+                    self.quarantined = true;
+                    retired.push(number);
+                    continue;
+                }
+                route.phase = RoutePhase::Draining;
+                if let Some(fd) = &mut route.fd {
+                    fd.recheck();
+                }
+                more = true;
+            }
+        }
+        for number in retired {
+            self.routes.remove(&number);
+        }
+        if shutdown != RUNNING
+            && self.routes.len() == uncertain
+            && (uncertain == 0 || shutdown == GRACEFUL || self.expired)
+        {
+            if self.quarantined || uncertain != 0 {
+                return Poll::Ready(Err(Error::ConnectionFault(
+                    "unresolved operations quarantined during shutdown",
+                )));
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if shutdown == ABORT {
+            // Recheck even parked FDs at expiry. Keep taking bounded turns
+            // while draining already available batches or starting flushes.
+            if self.expired && !more {
+                return Poll::Ready(Err(Error::Timeout("driver abort drain")));
+            }
+            if !self.expired {
+                let timer = self
+                    .abort_timer
+                    .get_or_insert_with(|| Box::pin(self.reactor.sleep(self.abort_timeout)));
+                self.expired = timer.as_mut().poll(cx).is_ready();
+            }
+            if self.expired {
+                for route in self.routes.values_mut() {
+                    if let Some(fd) = &mut route.fd {
+                        fd.recheck();
+                    }
+                }
+                more = true;
+            }
+        }
+        // Busy polling self-wakes even when the final sweep found no work.
+        if more || self.shared.is_some() {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::v3::completion::fd::tests::TestReactor;
+    use futures::FutureExt;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Wake, Waker};
+
+    #[derive(Default)]
+    struct Signal(AtomicBool);
+
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    // A simulated removal affects every driver on the same librdmacm context.
+    #[cfg(feature = "tokio")]
+    pub(in crate::v3) static CM_REMOVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[cfg(feature = "tokio")]
+    pub(in crate::v3) fn cm_fixture(
+        device: &device::Context,
+    ) -> (Arc<device::Context>, SocketAddr) {
+        let ctx = crate::cm::RdmaCmDeviceList::new()
+            .unwrap()
+            .context_by_name(device.device_name().unwrap())
+            .unwrap();
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("8.8.8.8:80").unwrap();
+        (ctx, socket.local_addr().unwrap())
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn managed_disconnect_stops_admission_and_waits_for_a_cause() {
+        use crate::v3::{RdmaBuf, RegisteredBuf, TokioReactor, op};
+
+        let device = require_rdma_device!(rxe);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            for expected in [
+                CloseReason::PeerDisconnected,
+                CloseReason::QpFailure,
+                CloseReason::CmFailure,
+                CloseReason::LocalAbort,
+                CloseReason::DeviceFailure,
+            ] {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let expect_timeout =
+                        matches!(expected, CloseReason::QpFailure | CloseReason::CmFailure);
+                    let timeout = if expect_timeout {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    let (handle, mut state) = RdmaDriver::builder()
+                        .reactor(TokioReactor)
+                        .completion_mode(mode)
+                        .disconnect_timeout(timeout)
+                        .build_progress(ctx.clone())
+                        .unwrap();
+                    let setup = async {
+                        let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                        let config = PoolConfig {
+                            buffer_size: 8,
+                            buffer_count: 2,
+                        };
+                        let (sender, receiver) = tokio::try_join!(
+                            handle.connect(listener.local_addr()),
+                            listener.accept_with_receive_pool(config)
+                        )
+                        .unwrap();
+                        let data = RegisteredBuf::register(sender.pd(), vec![42]).unwrap();
+                        sender.send(data).await.0.unwrap();
+                        (sender, receiver)
+                    };
+                    let (sender, receiver) = tokio::select! {
+                        exit = poll_fn(|cx| state.poll(cx)) => panic!("setup: {exit:?}"),
+                        pair = setup => pair,
+                    };
+
+                    let started = tokio::time::Instant::now();
+                    let number = *state
+                        .routes
+                        .iter()
+                        .find(|(_, r)| r.receives.is_some())
+                        .unwrap()
+                        .0;
+                    if expected == CloseReason::CmFailure {
+                        assert!(receiver.close().now_or_never().is_none());
+                    } else {
+                        // Flush real posted receives without a CM disconnect.
+                        let route = state.routes.get_mut(&number).unwrap();
+                        route.submitter.qp.to_error().unwrap();
+                        if let Some(fd) = &mut route.fd {
+                            fd.recheck();
+                        }
+                    }
+                    poll_fn(|cx| {
+                        assert!(state.poll(cx).is_pending());
+                        assert_eq!(receiver.close_reason(), None);
+                        if matches!(state.routes[&number].phase, RoutePhase::AwaitingCm { .. }) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    let buf = RegisteredBuf::register(receiver.pd(), vec![0]).unwrap();
+                    assert!(matches!(
+                        receiver.try_submit(op::Send::new(buf)),
+                        Err(crate::v3::PostError::Rejected(..))
+                    ));
+                    assert!(receiver.closed().now_or_never().is_none());
+                    // Withhold the local disconnect event until the deadline.
+                    let _withheld = (expected == CloseReason::CmFailure)
+                        .then(|| state.routes.get_mut(&number).unwrap().cm.take().unwrap());
+                    match expected {
+                        CloseReason::PeerDisconnected => {
+                            assert!(sender.close().now_or_never().is_none())
+                        }
+                        CloseReason::LocalAbort => handle.abort(),
+                        CloseReason::DeviceFailure => state.events.device_removed(),
+                        CloseReason::QpFailure | CloseReason::CmFailure => {}
+                        _ => unreachable!(),
+                    }
+                    tokio::select! {
+                        exit = poll_fn(|cx| state.poll(cx)) => {
+                            assert_eq!(exit.is_err(), expected == CloseReason::DeviceFailure);
+                        }
+                        reason = receiver.closed() => {
+                            assert_eq!(reason, expected);
+                            handle.abort();
+                            poll_fn(|cx| state.poll(cx)).await.unwrap();
+                        }
+                    }
+                    drop(state);
+                    assert_eq!(receiver.close_reason(), Some(expected));
+                    if expect_timeout {
+                        assert!(started.elapsed() >= timeout);
+                    }
+                    assert_eq!(receiver.recv().await.unwrap().as_slice(), &[42]);
+                    assert!(receiver.recv().await.is_err());
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{mode:?} {expected:?} reconciliation timed out"));
+            }
+        }
+    }
+
+    #[test_log::test]
+    fn shutdown_reports_an_unconfirmed_post_without_a_cqe() {
+        use crate::v3::op::tests::Probe;
+        use crate::wc::WorkCompletion;
+
+        let ctx = require_rdma_device!(rxe);
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            let (handle, mut state) = RdmaDriver::builder()
+                .reactor(TestReactor)
+                .completion_mode(mode)
+                .build_progress(ctx.clone())
+                .unwrap();
+            let endpoint = state
+                .create(
+                    ctx.alloc_pd().unwrap(),
+                    QpInitAttr::default(),
+                    handle.tx.clone(),
+                    None,
+                )
+                .unwrap();
+            let qp = endpoint.submitter.upgrade().unwrap();
+            let VerbsQp::Raw(raw) = &qp.qp else {
+                panic!("expected raw QP")
+            };
+            raw.to_init(1, 0, 0).unwrap();
+            let input = Arc::new(());
+            let posting = qp.registry.try_register(Probe(input.clone())).unwrap();
+            let mut wc = WorkCompletion::default();
+            wc.inner.qp_num = qp.registry.qp_num();
+            wc.inner.wr_id = posting.wr_id();
+            posting.uncertain().unwrap();
+            endpoint.abort_with(CloseReason::QpFailure);
+            handle.abort();
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(state.poll(&mut cx).is_pending());
+            assert!(matches!(
+                state.poll(&mut cx),
+                Poll::Ready(Err(Error::ConnectionFault(_)))
+            ));
+            assert!(!qp.registry.drained());
+            assert_eq!(Arc::strong_count(&input), 2);
+            // No DMA was issued for this probe. Resolve the simulated post
+            // before dropping the driver so the test need not leak a real QP.
+            qp.dispatch(Direction::Send, wc).unwrap();
+            assert_eq!(Arc::strong_count(&input), 1);
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn abort_deadline_wakes_a_stalled_drain_without_releasing_the_input() {
+        use crate::v3::{TokioReactor, op::tests::Probe};
+        use crate::wc::WorkCompletion;
+
+        let ctx = require_rdma_device!(rxe);
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            let timeout = Duration::from_millis(10);
+            let (handle, mut state) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .abort_timeout(timeout)
+                .build_progress(ctx.clone())
+                .unwrap();
+            let endpoint = state
+                .create(
+                    ctx.alloc_pd().unwrap(),
+                    QpInitAttr::default(),
+                    handle.tx.clone(),
+                    None,
+                )
+                .unwrap();
+            let qp = endpoint.submitter.upgrade().unwrap();
+            let VerbsQp::Raw(raw) = &qp.qp else {
+                panic!("expected raw QP")
+            };
+            raw.to_init(1, 0, 0).unwrap();
+            let input = Arc::new(());
+            let posting = qp.registry.try_register(Probe(input.clone())).unwrap();
+            let mut wc = WorkCompletion::default();
+            wc.inner.qp_num = qp.registry.qp_num();
+            wc.inner.wr_id = posting.wr_id();
+            drop(posting.posted().unwrap());
+
+            handle.abort();
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| state.poll(cx)))
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(Error::Timeout("driver abort drain"))));
+            assert!(start.elapsed() >= timeout);
+            assert_eq!(qp.registry.unresolved(), 1);
+            assert_eq!(Arc::strong_count(&input), 2);
+            // No real WR was issued. Retire the probe before dropping the real QP.
+            qp.dispatch(Direction::Send, wc).unwrap();
+            assert_eq!(Arc::strong_count(&input), 1);
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn export_release_waits_for_last_cm_qp_owner() {
+        use crate::v3::{RemoteAccess, TokioReactor};
+
+        let device = require_rdma_device!(rxe);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .build(ctx)
+                .unwrap();
+            let progress = tokio::spawn(driver.run());
+            let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+            let prepared = handle.prepare_connect(listener.local_addr()).await.unwrap();
+            // Simulate a posting thread that still holds a strong reference
+            // after its WR retired and the driver removed the route.
+            let last = prepared.0.submitter.upgrade().unwrap();
+            let (owner, peer) = tokio::try_join!(prepared.connect(), listener.accept()).unwrap();
+            let grant = owner
+                .export(vec![42], RemoteAccess::Write)
+                .unwrap()
+                .publish()
+                .unwrap();
+            owner.close().await.unwrap();
+            peer.closed().await;
+            handle.shutdown();
+            progress.await.unwrap().unwrap();
+            assert!(grant.reclaim().now_or_never().is_none());
+            drop(last);
+            assert_eq!(grant.reclaim().await.unwrap(), [42]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn removed_device_releases_cm_id_without_returning_unresolved_inputs() {
+        use crate::v3::{TokioReactor, op::tests::Probe};
+        use crate::wc::WorkCompletion;
+
+        let device = require_rdma_device!(rxe);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        let (handle, mut state) = RdmaDriver::builder()
+            .reactor(TokioReactor)
+            .build_progress(ctx)
+            .unwrap();
+        let prepared = tokio::select! {
+            exit = poll_fn(|cx| state.poll(cx)) => panic!("premature driver exit: {exit:?}"),
+            result = handle.prepare_connect(addr) => result.unwrap(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("route setup timed out"),
+        };
+        let target = &prepared.0.submitter;
+        let qp = target.upgrade().unwrap();
+        let VerbsQp::Managed { _owner, .. } = &qp.qp else {
+            panic!("expected CM QP")
+        };
+        let id = Arc::downgrade(_owner);
+        let registry = qp.registry.clone();
+        drop(qp);
+
+        // Simulate a full SQ and a waiter that is not scheduled again until
+        // after removal. The waiter must not pin the CM resources.
+        let input = Arc::new(());
+        let mut completions = Vec::new();
+        for _ in 0..registry.depth(Direction::Send) {
+            let posting = registry.try_register(Probe(input.clone())).unwrap();
+            let mut wc = WorkCompletion::default();
+            wc.inner.qp_num = registry.qp_num();
+            wc.inner.wr_id = posting.wr_id();
+            completions.push(wc);
+            drop(posting.posted().unwrap());
+        }
+        let mut waiting = Box::pin(Submitter::post(target, Probe(Arc::new(()))));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        state.events.device_removed();
+        assert!(poll_fn(|cx| state.poll(cx)).await.is_err());
+        drop(state);
+        assert!(id.upgrade().is_none());
+        assert_eq!(prepared.0.life.closed().await, CloseReason::DeviceFailure);
+        assert_eq!(Arc::strong_count(&input), completions.len() + 1);
+        assert!(matches!(
+            waiting.await,
+            Err(crate::v3::PostError::Rejected(..))
+        ));
+        for wc in completions {
+            registry.dispatch(Direction::Send, wc).unwrap();
+        }
+        assert_eq!(Arc::strong_count(&input), 1);
+    }
+
+    #[test_log::test]
+    fn idle_driver_parks_or_yields_and_control_wakes_it() {
+        let ctx = require_rdma_device!();
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TestReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let signal = Arc::new(Signal::default());
+            let waker = Waker::from(signal.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut run = Box::pin(driver.run());
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                signal.0.swap(false, Ordering::AcqRel),
+                mode == CompletionMode::BusyPoll
+            );
+            let other = handle.clone();
+            std::thread::spawn(move || other.shutdown()).join().unwrap();
+            assert!(signal.0.load(Ordering::Acquire));
+            handle.abort();
+            handle.shutdown();
+            assert!(matches!(run.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        }
+    }
+
+    #[test_log::test]
+    fn driver_loss_rejects_queued_and_late_setup() {
+        let ctx = require_rdma_device!();
+        let pd = ctx.alloc_pd().unwrap();
+        let (handle, driver) = RdmaDriver::builder()
+            .reactor(TestReactor)
+            .build(ctx)
+            .unwrap();
+        let mut queued = Box::pin(handle.create_qp(pd.clone(), QpInitAttr::default()));
+        assert!(queued.as_mut().now_or_never().is_none());
+        drop(driver);
+        assert!(matches!(
+            queued.now_or_never(),
+            Some(Err(Error::ConnectionFault(_)))
+        ));
+        assert!(matches!(
+            handle.create_qp(pd, QpInitAttr::default()).now_or_never(),
+            Some(Err(Error::ConnectionFault(_)))
+        ));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn listener_survives_cancelled_accept_and_stops_with_driver() {
+        use std::time::Duration;
+        let ctx = require_rdma_device!();
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (handle, driver) = RdmaDriver::builder()
+                    .reactor(crate::v3::TokioReactor)
+                    .completion_mode(mode)
+                    .build(ctx.clone())
+                    .unwrap();
+                let progress = tokio::spawn(driver.run());
+                let listener = handle.listen("0.0.0.0:0".parse().unwrap()).await.unwrap();
+                assert_ne!(listener.local_addr().port(), 0);
+                let mut cancelled = Box::pin(listener.accept());
+                assert!(cancelled.as_mut().now_or_never().is_none());
+                tokio::task::yield_now().await;
+                drop(cancelled);
+                let mut waiting = Box::pin(listener.accept());
+                assert!(waiting.as_mut().now_or_never().is_none());
+                tokio::task::yield_now().await;
+                handle.shutdown();
+                assert!(waiting.await.is_err());
+                progress.await.unwrap().unwrap();
+                assert!(listener.accept().await.is_err());
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn spawned_driver_shares_the_executor_and_exits_on_request() {
+        use std::time::Duration;
+        let ctx = require_rdma_device!();
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(crate::v3::TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let progress = tokio::spawn(driver.run());
+            tokio::task::yield_now().await;
+            assert!(!progress.is_finished());
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(2), progress)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[test_log::test]
+    fn setup_is_driven_externally_and_last_factory_drop_exits() {
+        let ctx = require_rdma_device!();
+        let pd = ctx.alloc_pd().unwrap();
+        let (handle, driver) = RdmaDriver::builder()
+            .reactor(TestReactor)
+            .build(ctx)
+            .unwrap();
+        let mut run = Box::pin(driver.run());
+        let attr = QpInitAttr {
+            max_recv_wr: 0,
+            ..Default::default()
+        };
+        let mut create = Box::pin(handle.create_qp(pd, attr));
+        assert!(create.as_mut().now_or_never().is_none());
+        assert!(run.as_mut().now_or_never().is_none());
+        assert!(matches!(
+            create.now_or_never(),
+            Some(Err(Error::InvalidArg(_)))
+        ));
+        let last = handle.clone();
+        drop(handle);
+        assert!(run.as_mut().now_or_never().is_none());
+        drop(last);
+        assert!(matches!(run.now_or_never(), Some(Ok(()))));
+    }
+}

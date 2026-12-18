@@ -1,6 +1,7 @@
 //! Protection Domain.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rdma_io_sys::*;
 
@@ -17,6 +18,7 @@ use crate::qp::{QpInitAttr, QueuePair};
 pub struct ProtectionDomain {
     pub(crate) inner: *mut ibv_pd,
     pub(crate) ctx: Arc<Context>,
+    dedicated: AtomicBool,
 }
 
 // Safety: ibv_pd is thread-safe.
@@ -39,7 +41,11 @@ impl ProtectionDomain {
     /// Allocate a new PD on the given context.
     pub fn new(ctx: Arc<Context>) -> Result<Arc<Self>> {
         let pd = from_ptr(unsafe { ibv_alloc_pd(ctx.inner) })?;
-        Ok(Arc::new(Self { inner: pd, ctx }))
+        Ok(Arc::new(Self {
+            inner: pd,
+            ctx,
+            dedicated: AtomicBool::new(false),
+        }))
     }
 
     /// Wrap a raw `ibv_pd` pointer.
@@ -48,7 +54,25 @@ impl ProtectionDomain {
     /// The pointer must be valid and the caller must ensure `ctx` is the
     /// correct parent context.
     pub unsafe fn from_raw(pd: *mut ibv_pd, ctx: Arc<Context>) -> Arc<Self> {
-        Arc::new(Self { inner: pd, ctx })
+        Arc::new(Self {
+            inner: pd,
+            ctx,
+            dedicated: AtomicBool::new(false),
+        })
+    }
+
+    // Called only on a fresh CM PD, before it escapes the driver.
+    pub(crate) fn seal_qp_creation(&self) {
+        self.dedicated.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn check_qp_creation(&self) -> Result<()> {
+        if self.dedicated.load(Ordering::Acquire) {
+            return Err(crate::Error::InvalidArg(
+                "dedicated v3 connection PD cannot create another QP".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Register a borrowed memory region.
@@ -76,13 +100,12 @@ impl ProtectionDomain {
 
     /// Register an owned memory region.
     ///
-    /// The buffer is moved into the `OwnedMemoryRegion` and freed when it is dropped.
+    /// Moves the allocation into the [`OwnedMemoryRegion`] without resizing it.
     pub fn reg_mr_owned(
         self: &Arc<Self>,
-        buf: Vec<u8>,
+        mut buf: Vec<u8>,
         access: AccessFlags,
     ) -> Result<OwnedMemoryRegion> {
-        let mut buf = buf.into_boxed_slice();
         let mr = from_ptr(unsafe {
             ibv_reg_mr(
                 self.inner,
@@ -105,6 +128,7 @@ impl ProtectionDomain {
         recv_cq: &Arc<CompletionQueue>,
         init_attr: &QpInitAttr,
     ) -> Result<QueuePair> {
+        self.check_qp_creation()?;
         let mut raw_attr = ibv_qp_init_attr {
             send_cq: send_cq.inner,
             recv_cq: recv_cq.inner,

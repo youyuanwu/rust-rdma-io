@@ -1464,10 +1464,12 @@ name = "rdma-io"
 version = "0.0.2"
 dependencies = [
  "bitflags",
+ "futures",
  "futures-io",
  "futures-util",
  "libc",
  "rdma-io-sys",
+ "test-log",
  "thiserror",
  "tokio",
  "tracing",

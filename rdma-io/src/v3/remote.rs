@@ -1,0 +1,603 @@
+//! Dedicated direct-MR exports and peer-supplied descriptors.
+//!
+//! The Linux provider must stop inbound access when the dedicated QP is
+//! retired and release DMA references before successful deregistration.
+//! Verbs state queries alone cannot prove either property.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use futures::channel::oneshot;
+use futures::future::{FutureExt, Shared};
+
+use super::SharedRegisteredMemory;
+use super::cm::VerbsQp;
+use super::driver::Endpoint;
+use super::qp::Lifecycle;
+use crate::mr::{AccessFlags, OwnedMemoryRegion};
+use crate::pd::ProtectionDomain;
+use crate::{Error, Result};
+
+fn terminal_state(pd: &ProtectionDomain) -> Result<rdma_io_sys::ibv_qp_state> {
+    use rdma_io_sys::*;
+    match pd.context().transport_type() {
+        Some(IBV_TRANSPORT_IB) => Ok(IBV_QPS_RESET),
+        Some(IBV_TRANSPORT_IWARP) => Ok(IBV_QPS_ERR),
+        _ => Err(Error::InvalidArg(
+            "unsupported remote access transport".into(),
+        )),
+    }
+}
+
+/// Dropped after the last owner destroys the CM QP, not just when the
+/// driver removes its completion route. Keep the registry alive until then.
+pub(super) struct RetiredQp(Arc<Lifecycle>);
+
+impl Drop for RetiredQp {
+    fn drop(&mut self) {
+        self.0.exports.finish(true);
+    }
+}
+
+/// Operations the peer may perform on an exported region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteAccess {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl RemoteAccess {
+    fn flags(self) -> AccessFlags {
+        let write = AccessFlags::LOCAL_WRITE | AccessFlags::REMOTE_WRITE;
+        match self {
+            Self::Read => AccessFlags::REMOTE_READ,
+            Self::Write => write,
+            Self::ReadWrite => AccessFlags::REMOTE_READ | write,
+        }
+    }
+}
+
+/// A peer's description of a nonempty byte range. Copying this value does
+/// not extend the registration lifetime or authenticate the peer's claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteRegion {
+    addr: u64,
+    rkey: u32,
+    capacity: usize,
+    access: RemoteAccess,
+}
+
+impl RemoteRegion {
+    /// Decode peer metadata using the permissions agreed by the protocol.
+    pub fn new(addr: u64, rkey: u32, capacity: usize, access: RemoteAccess) -> Result<Self> {
+        if capacity == 0 || addr.checked_add(capacity as u64).is_none() {
+            return Err(Error::InvalidArg("invalid remote address range".into()));
+        }
+        Ok(Self {
+            addr,
+            rkey,
+            capacity,
+            access,
+        })
+    }
+
+    pub fn addr(self) -> u64 {
+        self.addr
+    }
+
+    pub fn rkey(self) -> u32 {
+        self.rkey
+    }
+
+    pub fn capacity(self) -> usize {
+        self.capacity
+    }
+
+    pub fn access(self) -> RemoteAccess {
+        self.access
+    }
+
+    /// Check a transfer against the advertised rights and bounds, not the
+    /// current state of the peer's registration.
+    pub fn checked_addr(self, offset: usize, len: usize, access: RemoteAccess) -> Result<u64> {
+        if self.access != RemoteAccess::ReadWrite && self.access != access {
+            return Err(Error::InvalidArg("remote access not permitted".into()));
+        }
+        if offset > self.capacity || len > self.capacity - offset {
+            return Err(Error::InvalidArg("transfer exceeds remote region".into()));
+        }
+        Ok(self.addr + offset as u64)
+    }
+}
+
+/// Staged bytes with no remote access. Dropping them needs no peer handshake.
+#[must_use = "call publish to grant remote access"]
+pub struct PreparedExport {
+    pub(super) endpoint: Weak<Endpoint>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) access: RemoteAccess,
+}
+
+impl PreparedExport {
+    /// Cancel preparation and recover the original allocation.
+    pub fn into_inner(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Register the allocation and transfer ownership to this QP's export
+    /// registry before the key can escape. Treat it as published from now on,
+    /// even if sending the descriptor is subsequently cancelled.
+    /// On iWARP, READ-capable grants must be smaller than one system page.
+    pub fn publish(self) -> Result<ExportedRegion> {
+        let endpoint = self
+            .endpoint
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired"))?;
+        endpoint.check_export_open()?;
+        terminal_state(&endpoint.pd)?;
+        // TCP may retain pages of large READ responses for retransmission
+        // after QP teardown. Write-only grants never supply a READ response.
+        if self.access != RemoteAccess::Write
+            && endpoint.pd.context().transport_type() == Some(rdma_io_sys::IBV_TRANSPORT_IWARP)
+        {
+            // SAFETY: sysconf takes no pointers and reads a process-wide limit.
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page_size <= 0 || self.bytes.len() >= page_size as usize {
+                return Err(Error::InvalidArg(
+                    "iWARP remote READ exports require a known, sub-page size".into(),
+                ));
+            }
+        }
+        endpoint.life.publish(&endpoint.pd, self.bytes, self.access)
+    }
+}
+
+/// Local identifier for matching a protocol release to a particular grant.
+/// Unlike a hardware key, an ID is never reused within this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExportId(u64);
+
+struct RegisteredWord {
+    mr: *mut rdma_io_sys::ibv_mr,
+    pd: Arc<ProtectionDomain>,
+    word: Arc<AtomicU32>,
+}
+
+// SAFETY: only the exclusive registration owner can deregister the MR.
+// CPU accesses to its stable, remote-read-only allocation are atomic.
+unsafe impl Send for RegisteredWord {}
+
+impl RegisteredWord {
+    fn deregister(&mut self) -> Result<()> {
+        let mr = std::mem::replace(&mut self.mr, std::ptr::null_mut());
+        // SAFETY: the registration and its owners are live, with no prior destroy.
+        let ret = unsafe { rdma_io_sys::ibv_dereg_mr(mr) };
+        if ret != 0 {
+            std::mem::forget(self.pd.clone());
+            std::mem::forget(self.word.clone());
+            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RegisteredWord {
+    fn drop(&mut self) {
+        if !self.mr.is_null()
+            && let Err(error) = self.deregister()
+        {
+            tracing::error!(%error, "ibv_dereg_mr failed; retaining registered word and PD");
+        }
+    }
+}
+
+/// An aligned, native-endian word readable by the peer. Atomic CPU stores
+/// do not guarantee untorn RDMA READs: that requires a coherent platform
+/// and a provider that samples an aligned four-byte word as a unit.
+#[must_use = "retain the receipt for publication or record its ID for release"]
+pub struct ExportedU32 {
+    life: Arc<Lifecycle>,
+    id: ExportId,
+    descriptor: RemoteRegion,
+    word: Arc<AtomicU32>,
+}
+
+impl ExportedU32 {
+    pub fn id(&self) -> ExportId {
+        self.id
+    }
+
+    pub fn descriptor(&self) -> RemoteRegion {
+        self.descriptor
+    }
+
+    /// Release-store locally. After reclamation this only updates private memory.
+    pub fn store(&self, value: u32) {
+        self.word.store(value, Ordering::Release);
+    }
+
+    /// Await retirement after close or abort, then deregister exactly once.
+    pub async fn reclaim(&self) -> Result<()> {
+        self.life.reclaim_u32(self.id).await
+    }
+}
+
+#[derive(Default)]
+struct Grants {
+    owned: HashMap<ExportId, OwnedMemoryRegion>,
+    shared: HashMap<ExportId, Arc<SharedRegisteredMemory>>,
+    words: HashMap<ExportId, RegisteredWord>,
+    sender: Option<oneshot::Sender<bool>>,
+    retired: bool,
+}
+
+pub(super) struct Exports {
+    grants: Mutex<Grants>,
+    drained: Shared<oneshot::Receiver<bool>>,
+}
+
+impl Default for Exports {
+    fn default() -> Self {
+        let (sender, receiver) = oneshot::channel();
+        Self {
+            grants: Mutex::new(Grants {
+                sender: Some(sender),
+                ..Default::default()
+            }),
+            drained: receiver.shared(),
+        }
+    }
+}
+
+impl Lifecycle {
+    pub(super) fn publish_u32(
+        self: &Arc<Self>,
+        pd: &Arc<ProtectionDomain>,
+        initial: u32,
+    ) -> Result<ExportedU32> {
+        terminal_state(pd)?;
+        let word = Arc::new(AtomicU32::new(initial));
+        // SAFETY: register only the aligned word, not the Arc header. Both
+        // the allocation and PD remain owned until successful deregistration.
+        let mr = crate::error::from_ptr(unsafe {
+            rdma_io_sys::ibv_reg_mr(
+                pd.as_raw(),
+                word.as_ptr().cast(),
+                size_of::<u32>(),
+                AccessFlags::REMOTE_READ.bits() as i32,
+            )
+        })?;
+        let registration = RegisteredWord {
+            mr,
+            pd: pd.clone(),
+            word: word.clone(),
+        };
+        // SAFETY: registration owns this live MR.
+        let key = unsafe { (*mr).rkey };
+        let descriptor = RemoteRegion::new(word.as_ptr() as u64, key, 4, RemoteAccess::Read)?;
+        let id = self.insert(|grants, id| {
+            grants.words.insert(id, registration);
+        })?;
+        Ok(ExportedU32 {
+            life: self.clone(),
+            id,
+            descriptor,
+            word,
+        })
+    }
+
+    pub(super) async fn reclaim_u32(&self, id: ExportId) -> Result<()> {
+        self.wait_for_drain(id, |grants| grants.words.contains_key(&id))
+            .await?;
+        let mut registration = self
+            .exports
+            .grants
+            .lock()
+            .unwrap()
+            .words
+            .remove(&id)
+            .ok_or_else(|| unknown_export(id))?;
+        registration.deregister()
+    }
+
+    fn publish(
+        self: &Arc<Self>,
+        pd: &Arc<ProtectionDomain>,
+        bytes: Vec<u8>,
+        access: RemoteAccess,
+    ) -> Result<ExportedRegion> {
+        let capacity = bytes.len();
+        let mr = pd.reg_mr_owned(bytes, access.flags())?;
+        let descriptor = RemoteRegion::new(mr.addr(), mr.rkey(), capacity, access)?;
+        let id = self.insert(|grants, id| {
+            grants.owned.insert(id, mr);
+        })?;
+        Ok(ExportedRegion {
+            life: self.clone(),
+            id,
+            descriptor,
+        })
+    }
+
+    pub(super) fn publish_shared(
+        self: &Arc<Self>,
+        pd: &Arc<ProtectionDomain>,
+        memory: SharedRegisteredMemory,
+    ) -> Result<SharedExport> {
+        terminal_state(pd)?;
+        let descriptor = memory.descriptor(pd)?;
+        let memory = Arc::new(memory);
+        let id = self.insert(|grants, id| {
+            grants.shared.insert(id, memory.clone());
+        })?;
+        Ok(SharedExport {
+            life: self.clone(),
+            id,
+            descriptor,
+            memory,
+        })
+    }
+
+    fn insert(&self, insert: impl FnOnce(&mut Grants, ExportId)) -> Result<ExportId> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = ExportId(
+            NEXT_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| Error::ConnectionFault("export IDs exhausted"))?,
+        );
+        let mut grants = self.exports.grants.lock().unwrap();
+        if self.is_closing() || grants.sender.is_none() {
+            return Err(Error::ConnectionFault("QP closing during publication"));
+        }
+        insert(&mut grants, id);
+        Ok(id)
+    }
+
+    async fn wait_for_drain(
+        &self,
+        id: ExportId,
+        contains: impl FnOnce(&Grants) -> bool,
+    ) -> Result<()> {
+        if !contains(&self.exports.grants.lock().unwrap()) {
+            return Err(unknown_export(id));
+        }
+        if !self.is_closing() {
+            return Err(Error::ConnectionFault(
+                "close or abort the connection before reclaiming",
+            ));
+        }
+        self.exports.retired().await
+    }
+
+    pub(super) fn retire_exports(self: &Arc<Self>, qp: &VerbsQp) -> Result<()> {
+        if self.exports.len() != 0 {
+            qp.stop_responder(terminal_state(qp.pd())?)?;
+        }
+        match qp {
+            VerbsQp::Managed { retired, .. } => {
+                retired.get_or_init(|| RetiredQp(self.clone()));
+            }
+            VerbsQp::Raw(_) => self.exports.finish(true),
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reclaim(&self, id: ExportId) -> Result<Vec<u8>> {
+        self.wait_for_drain(id, |grants| grants.owned.contains_key(&id))
+            .await?;
+        let mr = self
+            .exports
+            .grants
+            .lock()
+            .unwrap()
+            .owned
+            .remove(&id)
+            .ok_or_else(|| unknown_export(id))?;
+        // No cancellation point or registry lock between removal and deregistration.
+        mr.into_vec()
+    }
+
+    pub(super) async fn reclaim_shared(&self, id: ExportId) -> Result<()> {
+        self.wait_for_drain(id, |grants| grants.shared.contains_key(&id))
+            .await?;
+        let memory = self
+            .exports
+            .grants
+            .lock()
+            .unwrap()
+            .shared
+            .remove(&id)
+            .ok_or_else(|| unknown_export(id))?;
+        memory.close()
+    }
+}
+
+fn unknown_export(id: ExportId) -> Error {
+    Error::InvalidArg(format!("unknown or already released export {id:?}"))
+}
+
+impl Exports {
+    pub(super) fn len(&self) -> usize {
+        let grants = self.grants.lock().unwrap();
+        grants.owned.len() + grants.shared.len() + grants.words.len()
+    }
+
+    pub(super) async fn retired(&self) -> Result<()> {
+        if self.drained.clone().await != Ok(true) {
+            return Err(Error::ConnectionFault("QP retirement not established"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_drain(&self) {
+        self.finish(false);
+    }
+
+    fn finish(&self, retired: bool) {
+        let mut grants = self.grants.lock().unwrap();
+        if let Some(sender) = grants.sender.take() {
+            grants.retired = retired;
+            drop(grants);
+            let _ = sender.send(retired);
+        }
+    }
+}
+
+impl Drop for Exports {
+    fn drop(&mut self) {
+        let grants = self.grants.get_mut().unwrap_or_else(|err| err.into_inner());
+        if grants.retired {
+            return;
+        }
+        let count = grants.owned.len() + grants.shared.len() + grants.words.len();
+        if count != 0 {
+            for (_, mr) in grants.owned.drain() {
+                mr.quarantine();
+            }
+            for (_, memory) in grants.shared.drain() {
+                std::mem::forget(memory);
+            }
+            for (_, word) in grants.words.drain() {
+                std::mem::forget(word);
+            }
+            tracing::error!(
+                count,
+                "quarantined exports without proof of peer quiescence"
+            );
+        }
+    }
+}
+
+/// Receipt for a published registration. The driver and application QP
+/// share its registry. Drop detaches this receipt, not the registration.
+#[must_use = "retain the receipt or record its ID for the release handshake"]
+pub struct ExportedRegion {
+    life: Arc<Lifecycle>,
+    id: ExportId,
+    descriptor: RemoteRegion,
+}
+
+impl ExportedRegion {
+    /// Record this local ID before sharing the descriptor so the protocol can
+    /// finish release through [`super::QueuePair::reclaim_export`].
+    pub fn id(&self) -> ExportId {
+        self.id
+    }
+
+    /// Share only with the intended peer, for the agreed access period.
+    pub fn descriptor(&self) -> RemoteRegion {
+        self.descriptor
+    }
+
+    /// After close or abort, await QP retirement and deregister exactly once.
+    /// Cancellation leaves the original allocation recoverable by receipt or ID.
+    /// Relies on the Linux provider stopping DMA before releasing the MR.
+    pub async fn reclaim(&self) -> Result<Vec<u8>> {
+        self.life.reclaim(self.id).await
+    }
+}
+
+/// Published remote-write heap buffer. Dropping the receipt detaches it.
+/// See [`SharedRegisteredMemory`] for the Linux DMA assumptions.
+#[must_use = "retain the receipt for copy-out or record its ID for release"]
+pub struct SharedExport {
+    life: Arc<Lifecycle>,
+    id: ExportId,
+    descriptor: RemoteRegion,
+    memory: Arc<SharedRegisteredMemory>,
+}
+
+impl SharedExport {
+    pub fn id(&self) -> ExportId {
+        self.id
+    }
+
+    pub fn descriptor(&self) -> RemoteRegion {
+        self.descriptor
+    }
+
+    /// Copy out without borrowing remote-writable bytes. Not an atomic snapshot.
+    pub fn read_into(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        self.memory.read_into(offset, dst)
+    }
+
+    /// After close or abort, wait for the responder and active local copies.
+    pub async fn reclaim(&self) -> Result<()> {
+        self.life.reclaim_shared(self.id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemoteAccess::*;
+    use super::*;
+
+    #[test_log::test]
+    fn unresolved_and_failed_exports_retain_the_registration_without_retry() {
+        use crate::mr::release_test::fail_release;
+
+        let ctx = require_rdma_device!();
+        for reclaim in [false, true] {
+            let pd = ctx.alloc_pd().unwrap();
+            let weak = Arc::downgrade(&pd);
+            let life = Arc::new(Lifecycle::new());
+            let export = life.publish(&pd, b"held".to_vec(), Write).unwrap();
+            let descriptor = export.descriptor();
+            let raw = life.exports.grants.lock().unwrap().owned[&export.id()].as_raw();
+            drop(pd);
+            let (attempts, mr) = fail_release(raw, || {
+                life.request
+                    .store(super::super::driver::ABORT, Ordering::Release);
+                assert!(export.reclaim().now_or_never().is_none());
+                if reclaim {
+                    // No QP exists in this fixture.
+                    life.exports.finish(true);
+                    let Err(Error::Verbs(error)) = export.reclaim().now_or_never().unwrap() else {
+                        panic!("failed deregistration must not return the allocation");
+                    };
+                    assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
+                } else {
+                    life.exports.fail_drain();
+                    assert!(matches!(
+                        export.reclaim().now_or_never(),
+                        Some(Err(Error::ConnectionFault(_)))
+                    ));
+                    assert_eq!(life.exports.len(), 1);
+                }
+                drop(export);
+                drop(life);
+            });
+            assert_eq!(attempts, usize::from(reclaim));
+            assert_eq!(mr.as_raw(), raw);
+            assert_eq!(mr.as_slice().as_ptr() as u64, descriptor.addr());
+            assert_eq!(mr.as_slice(), b"held");
+            assert!(weak.upgrade().is_some());
+            drop(mr);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn remote_ranges_cannot_wrap_or_exceed_the_advertised_extent() {
+        assert!(RemoteRegion::new(0, 1, 0, Read).is_err());
+        assert!(RemoteRegion::new(u64::MAX - 3, 1, 4, Write).is_err());
+        let region = RemoteRegion::new(u64::MAX - 4, 1, 4, ReadWrite).unwrap();
+        assert_eq!(region.checked_addr(1, 3, Read).unwrap(), u64::MAX - 3);
+        assert_eq!(region.checked_addr(4, 0, Write).unwrap(), u64::MAX);
+        for (offset, len) in [(4, 1), (5, 0), (usize::MAX, 2), (1, usize::MAX)] {
+            assert!(region.checked_addr(offset, len, Write).is_err());
+        }
+    }
+
+    #[test]
+    fn descriptors_reject_unadvertised_access() {
+        for (allowed, denied) in [(Read, Write), (Write, Read)] {
+            let region = RemoteRegion::new(0, 0, 8, allowed).unwrap();
+            assert_eq!(region.checked_addr(0, 8, allowed).unwrap(), 0);
+            assert!(region.checked_addr(0, 8, denied).is_err());
+            assert!(region.checked_addr(0, 0, ReadWrite).is_err());
+        }
+    }
+}

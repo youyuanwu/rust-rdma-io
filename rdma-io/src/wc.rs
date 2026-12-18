@@ -42,7 +42,7 @@ impl WorkCompletion {
         self.inner.vendor_err
     }
 
-    /// Number of bytes transferred (for recv completions).
+    /// Number of bytes transferred (for successful receive and RDMA READ completions).
     pub fn byte_len(&self) -> u32 {
         self.inner.byte_len
     }

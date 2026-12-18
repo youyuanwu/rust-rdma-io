@@ -1,0 +1,64 @@
+//! Completion-based RDMA. Applications explicitly spawn [`RdmaDriver::run`].
+//! Use a context from [`crate::cm::RdmaCmDeviceList`] for CM connections.
+
+#[cfg(test)]
+macro_rules! require_rdma_device {
+    () => {
+        require_rdma_device!("", "a local RDMA device")
+    };
+    (rxe) => {
+        require_rdma_device!("rxe", "an RXE device for RC loopback")
+    };
+    ($prefix:literal, $requirement:literal) => {{
+        let devices = crate::device::devices().expect("enumerate RDMA devices");
+        let software =
+            |d: &crate::device::Device| d.name().starts_with("siw") || d.name().starts_with("rxe");
+        assert!(
+            std::env::var_os("RDMA_REQUIRE_PROVIDER").is_none_or(|v| v != "1")
+                || devices.iter().any(software),
+            "RDMA_REQUIRE_PROVIDER=1 but no rxe/siw software RDMA device is available"
+        );
+        let Some(device) = devices
+            .iter()
+            .filter(|d| d.name().starts_with($prefix))
+            .min_by_key(|d| !software(d))
+        else {
+            tracing::warn!("SKIPPED: test requires {}", $requirement);
+            return;
+        };
+        std::sync::Arc::new(device.open().expect("open RDMA device"))
+    }};
+}
+
+mod buf;
+mod cm;
+mod completion;
+mod driver;
+mod events;
+pub mod op;
+mod post;
+mod qp;
+mod reactor;
+mod receive;
+mod registry;
+mod remote;
+mod shared;
+pub mod stream;
+mod submitted;
+
+pub use buf::{
+    PoolConfig, RdmaBuf, RdmaBufMut, ReceivedBuf, RegisteredBuf, RegisteredBufPool,
+    RegisteredBufRanges, RegisteredSlice,
+};
+pub use driver::{CompletionMode, DriverBuilder, DriverHandle, Listener, QueueDepths, RdmaDriver};
+pub use op::{Operation, RecvEvent};
+pub use post::PostError;
+pub use qp::{CloseReason, PreparedQueuePair, QpCapabilities, QueuePair};
+#[cfg(feature = "tokio")]
+pub use reactor::TokioReactor;
+pub use reactor::{FdNotifier, Reactor};
+pub use remote::{
+    ExportId, ExportedRegion, ExportedU32, PreparedExport, RemoteAccess, RemoteRegion, SharedExport,
+};
+pub use shared::SharedRegisteredMemory;
+pub use submitted::Submitted;
