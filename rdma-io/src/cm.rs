@@ -361,6 +361,7 @@ impl CmId {
         send_cq: Option<&Arc<CompletionQueue>>,
         recv_cq: Option<&Arc<CompletionQueue>>,
     ) -> Result<CmQueuePair> {
+        pd.check_qp_creation()?;
         let mut raw_attr = ibv_qp_init_attr {
             send_cq: send_cq.map_or(std::ptr::null_mut(), |cq| cq.inner),
             recv_cq: recv_cq.map_or(std::ptr::null_mut(), |cq| cq.inner),

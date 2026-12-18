@@ -27,8 +27,11 @@ a peer receive. On InfiniBand/RoCE, `qp.send_with_imm` and
 through a peer receive. The first [concrete byte stream](transport-migration.md#sendrecv-stream),
 `rdma_io::v3::stream::SendRecvStream`, uses only this public API.
 The [ring module](../../../rdma-io/src/v3/stream/ring/mod.rs) provides
-wire codecs and flow-control state. The [live ring streams](ring-streams.md)
-still require verified concurrent copy and reclamation support.
+wire codecs and flow-control state. The Linux
+[credit-ring stream](transport-migration.md#credit-ring-stream) uses
+library-owned heap storage and caller-driven protocol progress.
+It requires immediate data and assumes [coherent external writes](ring-streams.md#receive-copy-boundary).
+The read-ring stream is still pending.
 
 ## Library boundary
 
@@ -39,8 +42,10 @@ The first three protocols exercise the API; they do not define its limits.
 **Public v3 APIs must be safe Rust.** This includes connection setup,
 stream I/O, remote memory and teardown. The implementation must enforce
 memory safety even if a peer violates the protocol. Keep `unsafe` inside
-the library. The two existing [export reclaim methods](teardown.md#safe-public-reclamation)
-are a gap in the current implementation, not a precedent for new APIs.
+the library. [Grant reclamation](teardown.md#safe-public-reclamation) requires
+connection retirement and successful deregistration, not a peer promise.
+The current Linux implementation relies on provider DMA guarantees;
+concurrent heap copy-out is not a portable Rust memory-model guarantee.
 
 ```text
 Application using a transport          Application using RDMA directly

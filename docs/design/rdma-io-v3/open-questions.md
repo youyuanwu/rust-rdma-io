@@ -55,20 +55,24 @@ implementation or hardware test results. Each blocker applies to the layer named
 - [x] **Direct MR exports.** Preparation grants no access. Publication transfers
   the dedicated MR to a per-QP registry; dropping a receipt detaches it.
   No local borrows while exported. `RemoteRegion` describes
-  a range and permissions, not a live grant. Only an
-  [unsafe quiescence guarantee followed by successful deregistration](teardown.md#remote-access)
+  a range and permissions, not a live grant. Only
+  [QP retirement followed by successful deregistration](teardown.md#remote-access)
   permits reclaiming the bytes.
 - [x] **Direct MR failure paths.** [Regression tests](teardown.md#verification-before-enabling-safe-reclamation)
   cover a READ after deregistration, an interrupted acknowledgement and
   retention after a failed release. These do not prove safe automatic reuse.
-- [ ] Replace the two unsafe public reclaim methods with
-  [library-verified release](teardown.md#safe-public-reclamation). Prevent
-  reuse through stale keys even if the peer falsely acknowledges release.
-  A future `BoundWindow` must also account for cancelled binds and invalidations.
-- [ ] Verify the [raw-storage copy-out primitive](ring-streams.md#receive-copy-boundary)
-  under concurrent device writes without a source slice, extra staging
-  buffer or per-read syscall. Check registration lifetime during a racing
-  release separately from the safety of the copy itself.
+- [x] Replace unsafe public reclaim methods with
+  [connection-scoped release](teardown.md#safe-public-reclamation).
+  A peer acknowledgement cannot authorize reuse. On iWARP only
+  READ-capable exports have a sub-page limit.
+- [ ] Verify additional providers and live-QP revocation. A future
+  `BoundWindow` must also account for cancelled binds and invalidations.
+- [x] Implement [Linux-style heap copy-out](ring-streams.md#receive-copy-boundary)
+  and test shared grants on RXE and SIW. Test concurrent RXE loopback
+  overwrites separately from admission and local release.
+- [ ] Establish a portable Rust contract for externally modified heap
+  storage. Qualify hardware providers for coherence and DMA retirement.
+  RXE writes from the kernel and does not exercise physical RNIC DMA.
 - [ ] Establish which providers and platforms guarantee coherent, untorn
   four-byte head reads during CPU updates before enabling read ring.
 
@@ -93,12 +97,13 @@ implementation or hardware test results. Each blocker applies to the layer named
 
 ## Transport progress
 
-- [ ] Validate [caller-driven protocol progress](ring-streams.md#protocol-progress)
+- [x] Validate [credit-ring protocol progress](ring-streams.md#protocol-progress)
   with blocked application I/O, simultaneous bidirectional writes, wrap
   padding and control traffic under send-queue pressure.
-- [ ] Check the [per-direction receive budgets](ring-streams.md#setup-and-receive-budgets)
+- [x] Check credit-ring [receive budgets](ring-streams.md#setup-and-receive-budgets)
   with asymmetric depths and message sizes on supported providers. Test
   setup rejection on iWARP without adding fields to the wire format.
+- [ ] Repeat for read ring, including head refresh while data is in flight.
 
 ## Terminal failure and cancellation
 

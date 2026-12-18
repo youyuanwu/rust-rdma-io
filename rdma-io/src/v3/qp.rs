@@ -14,7 +14,7 @@ use super::receive::Managed;
 use super::remote::Exports;
 use super::{
     ExportId, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut, ReceivedBuf,
-    RecvEvent, RemoteAccess, RemoteRegion, Submitted, op,
+    RecvEvent, RemoteAccess, RemoteRegion, SharedExport, SharedRegisteredMemory, Submitted, op,
 };
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -59,6 +59,13 @@ impl Lifecycle {
         }
     }
 
+    pub(super) fn is_closing(&self) -> bool {
+        // Abort publishes the reason before waking the driver. An observer
+        // may run synchronously inside that notification.
+        self.request.load(std::sync::atomic::Ordering::Acquire) != RUNNING
+            || self.reason.get().is_some()
+    }
+
     pub(super) async fn closed(&self) -> CloseReason {
         if let Some(&reason) = self.reason.get() {
             return reason;
@@ -72,6 +79,11 @@ impl Lifecycle {
 pub struct PreparedQueuePair(pub(super) Endpoint);
 
 impl PreparedQueuePair {
+    /// Effective limits for preposting and planning control headroom.
+    pub fn capabilities(&self) -> Result<QpCapabilities> {
+        self.0.capabilities()
+    }
+
     pub fn pd(&self) -> &Arc<ProtectionDomain> {
         &self.0.pd
     }
@@ -103,7 +115,28 @@ impl PreparedQueuePair {
 #[derive(Clone)]
 pub struct QueuePair(Arc<Endpoint>);
 
+/// Usable operation capacities, including the driver's per-QP budget.
+#[derive(Clone, Copy, Debug)]
+pub struct QpCapabilities {
+    pub send_capacity: usize,
+    pub recv_capacity: usize,
+    pub immediate_data: bool,
+}
+
 impl Endpoint {
+    fn capabilities(&self) -> Result<QpCapabilities> {
+        let qp = self
+            .submitter
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired"))?;
+        Ok(QpCapabilities {
+            send_capacity: qp.registry.capacity(Direction::Send),
+            recv_capacity: qp.registry.capacity(Direction::Recv),
+            immediate_data: self.pd.context().transport_type()
+                == Some(rdma_io_sys::IBV_TRANSPORT_IB),
+        })
+    }
+
     pub(super) fn check_export_open(&self) -> Result<()> {
         let qp = self
             .submitter
@@ -146,7 +179,28 @@ impl Endpoint {
 }
 
 impl QueuePair {
-    /// Register buffers in this connection's protection domain.
+    pub fn capabilities(&self) -> Result<QpCapabilities> {
+        self.0.capabilities()
+    }
+
+    /// Admission can stop before the terminal CM reason is known.
+    pub fn is_closing(&self) -> bool {
+        self.0.life.is_closing()
+            || self
+                .0
+                .submitter
+                .upgrade()
+                .is_none_or(|qp| qp.registry.send_closed())
+    }
+
+    /// Wait for all accepted WRs and any responder drain without initiating
+    /// shutdown. This does not collect tickets or reclaim exported memory.
+    pub async fn retired(&self) -> Result<()> {
+        self.0.life.exports.retired().await
+    }
+
+    /// Register buffers in this connection's dedicated protection domain.
+    /// Creating additional QPs on this PD is not permitted.
     pub fn pd(&self) -> &Arc<ProtectionDomain> {
         &self.0.pd
     }
@@ -154,9 +208,8 @@ impl QueuePair {
     /// Stage a dedicated allocation. No registration or key exists until
     /// [`PreparedExport::publish`] succeeds.
     ///
-    /// The key grants access through this connection's **PD**, not just this QP.
-    /// Do not share the PD with unrelated QPs. Closing the connection does not
-    /// reclaim published exports.
+    /// Reclaim after closure. On iWARP, READ-capable grants must be
+    /// smaller than one system page. See [`PreparedExport::publish`].
     pub fn export(&self, bytes: Vec<u8>, access: RemoteAccess) -> Result<PreparedExport> {
         self.0.check_export_open()?;
         if bytes.is_empty() {
@@ -171,21 +224,27 @@ impl QueuePair {
         })
     }
 
-    /// Number of grants still awaiting verified release, including detached ones.
+    /// Publish a copy-only remote-write buffer registered on this QP's PD.
+    pub fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
+        self.0.check_export_open()?;
+        self.0.life.publish_shared(&self.0.pd, memory)
+    }
+
+    /// Number of grants still awaiting release, including detached ones.
     pub fn outstanding_exports(&self) -> usize {
         self.0.life.exports.len()
     }
 
-    /// Complete an application-level peer release, even after the receipt
-    /// was dropped or the connection closed. Reject stale or foreign IDs.
-    ///
-    /// # Safety
-    /// All previous accesses to this grant must have finished and all future
-    /// accesses must be excluded, including through other QPs and descriptor
-    /// copies. A disconnect or a timeout is not proof of either condition.
-    pub unsafe fn reclaim_export_after_quiescence(&self, id: ExportId) -> Result<Vec<u8>> {
-        // SAFETY: the caller guarantees quiescence for this grant.
-        unsafe { self.0.life.exports.reclaim(id) }
+    /// After close or abort, await QP retirement and recover an exported
+    /// vector by ID. This never initiates shutdown. Cancellation is retryable.
+    pub async fn reclaim_export(&self, id: ExportId) -> Result<Vec<u8>> {
+        self.0.life.reclaim(id).await
+    }
+
+    /// Reclaim a copy-only buffer by ID after close or abort. Stops new
+    /// copies and waits for active copies before deregistration.
+    pub async fn reclaim_shared(&self, id: ExportId) -> Result<()> {
+        self.0.life.reclaim_shared(id).await
     }
 
     /// Post immediately, returning the input on a confirmed rejection.
@@ -307,10 +366,16 @@ impl QueuePair {
         .boxed()
     }
 
+    /// Stop accepting new sends and request graceful disconnect. The driver
+    /// continues draining; observe [`Self::closed`] or [`Self::retired`].
+    pub fn request_close(&self) {
+        self.0.request_close();
+    }
+
     /// Drain accepted sends and disconnect. Cancelling the wait does not
     /// cancel shutdown. Use `abort` to override an unbounded graceful wait.
     pub async fn close(&self) -> Result<()> {
-        self.0.request_close();
+        self.request_close();
         match self.closed().await {
             CloseReason::LocalClose => Ok(()),
             _ => Err(Error::ConnectionFault("QP did not close gracefully")),
@@ -323,7 +388,7 @@ impl QueuePair {
     }
 
     /// Observe the first confirmed terminal reason without requesting shutdown.
-    /// An unexplained managed receive flush stops admission but waits for CM
+    /// An unexplained work request flush stops admission but waits for CM
     /// or the disconnect deadline. This does not wait for final WR retirement.
     pub async fn closed(&self) -> CloseReason {
         self.0.life.closed().await

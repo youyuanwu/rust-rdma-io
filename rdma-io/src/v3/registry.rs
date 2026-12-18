@@ -282,6 +282,11 @@ impl Registry {
         self.table(direction).lock().unwrap().slots.len()
     }
 
+    pub(super) fn capacity(&self, direction: Direction) -> usize {
+        let table = self.table(direction).lock().unwrap();
+        table.slots.len().min(table.operation_limit)
+    }
+
     pub(super) fn send_closed(&self) -> bool {
         self.send.lock().unwrap().closed
     }
@@ -379,16 +384,30 @@ impl Registry {
         }
     }
 
+    fn close_queue(queue: &Queue) -> bool {
+        let mut state = queue.lock().unwrap();
+        state.closed = true;
+        !state.waiters.is_empty()
+    }
+
     /// Existing posting tokens and accepted requests still need to resolve.
     pub(super) fn stop_admission(&self, direction: Direction) {
         let queue = self.table(direction);
-        let mut state = queue.lock().unwrap();
-        if state.closed {
-            return;
+        if Self::close_queue(queue) {
+            notify(queue);
         }
-        state.closed = true;
-        drop(state);
-        notify(queue);
+    }
+
+    pub(super) fn stop(&self) {
+        // A waker may synchronously try to post in the opposite direction.
+        let sends = Self::close_queue(&self.send);
+        let receives = Self::close_queue(&self.recv);
+        if sends {
+            notify(&self.send);
+        }
+        if receives {
+            notify(&self.recv);
+        }
     }
 
     /// Stop new posts and wait for calls already inside verbs. A rollback or

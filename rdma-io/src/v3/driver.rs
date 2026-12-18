@@ -88,7 +88,7 @@ impl<R> DriverBuilder<R> {
     }
 
     /// Bound the per-QP wait for a CM event after a local disconnect or
-    /// unexpected managed receive flush. Defaults to five seconds. This
+    /// unexpected work request flush. Defaults to five seconds. This
     /// does not bound graceful send draining or authorize DMA buffer reuse.
     pub fn disconnect_timeout(mut self, timeout: Duration) -> Self {
         self.disconnect_timeout = timeout;
@@ -157,7 +157,7 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
 
 pub(super) const RUNNING: u8 = 0;
 const GRACEFUL: u8 = 1;
-const ABORT: u8 = 2;
+pub(super) const ABORT: u8 = 2;
 const SETUP_BUDGET: usize = 32;
 
 struct Setup {
@@ -488,6 +488,10 @@ impl<N> Route<N> {
 impl<N> Drop for Route<N> {
     fn drop(&mut self) {
         self.terminate(CloseReason::DriverExited);
+        if !matches!(&self.submitter.qp, VerbsQp::Managed { retired, .. } if retired.get().is_some())
+        {
+            self.life.exports.fail_drain();
+        }
     }
 }
 
@@ -544,7 +548,11 @@ impl<R: Reactor> Progress<R> {
         };
         let (send, recv) = driver.cqs();
         let qp = match &cm {
-            Some(cm) => cm.create_qp(&pd, &attr, send, recv)?,
+            Some(cm) => {
+                let qp = cm.create_qp(&pd, &attr, send, recv)?;
+                pd.seal_qp_creation();
+                qp
+            }
             None => VerbsQp::Raw(pd.create_qp(send, recv, &attr)?),
         };
         let qp_fault = self.events.watch_qp(&qp);
@@ -837,28 +845,23 @@ impl<R: Reactor> Progress<R> {
                 retired.push(number);
                 continue;
             }
-            if let Some(pool) = &mut route.receives {
-                match pool.collect() {
-                    Ok(true) if matches!(route.phase, RoutePhase::Active) => {
-                        // No more posts, even while CM and CQ observations
-                        // disagree. Continue collecting already posted receives.
-                        route.submitter.stop();
-                        if route.cm.as_ref().is_some_and(Connection::established) {
-                            route.phase = RoutePhase::AwaitingCm {
-                                deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
-                                on_timeout: CloseReason::QpFailure,
-                            };
-                        } else {
-                            route.terminate(CloseReason::QpFailure);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::error!(number, %error, "managed receive failed");
-                        pool.fail(error);
-                        route.receives = None;
-                        route.terminate(CloseReason::QpFailure);
-                    }
+            if let Some(pool) = &mut route.receives
+                && let Err(error) = pool.collect()
+            {
+                tracing::error!(number, %error, "managed receive failed");
+                pool.fail(error);
+                route.receives = None;
+                route.terminate(CloseReason::QpFailure);
+            }
+            if route.submitter.flushed() && matches!(route.phase, RoutePhase::Active) {
+                // Dispatch stopped admission. Wait for CM regardless of which CQ flushed first.
+                if route.cm.as_ref().is_some_and(Connection::established) {
+                    route.phase = RoutePhase::AwaitingCm {
+                        deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
+                        on_timeout: CloseReason::QpFailure,
+                    };
+                } else {
+                    route.terminate(CloseReason::QpFailure);
                 }
             }
             let Poll::Ready(request) = route.poll_request(cx, &self.shutdown) else {
@@ -934,6 +937,10 @@ impl<R: Reactor> Progress<R> {
                     None => self.shared.as_deref_mut().expect("missing shared CQ pair"),
                 };
                 driver.retire(number)?;
+                if let Err(error) = route.life.retire_exports(&route.submitter.qp) {
+                    tracing::error!(number, %error, "cannot stop remote access");
+                    self.quarantined = true;
+                }
                 retired.push(number);
             } else if draining && shutdown != RUNNING && registry.only_uncertain() {
                 // ERR cannot flush a WR the provider never accepted. Continue
@@ -998,7 +1005,7 @@ impl<R: Reactor> Progress<R> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::v3::completion::fd::tests::TestReactor;
     use futures::FutureExt;
@@ -1016,10 +1023,12 @@ mod tests {
 
     // A simulated removal affects every driver on the same librdmacm context.
     #[cfg(feature = "tokio")]
-    static CM_REMOVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(in crate::v3) static CM_REMOVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[cfg(feature = "tokio")]
-    fn cm_fixture(device: &device::Context) -> (Arc<device::Context>, SocketAddr) {
+    pub(in crate::v3) fn cm_fixture(
+        device: &device::Context,
+    ) -> (Arc<device::Context>, SocketAddr) {
         let ctx = crate::cm::RdmaCmDeviceList::new()
             .unwrap()
             .context_by_name(device.device_name().unwrap())
@@ -1245,6 +1254,43 @@ mod tests {
             qp.dispatch(Direction::Send, wc).unwrap();
             assert_eq!(Arc::strong_count(&input), 1);
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn export_release_waits_for_last_cm_qp_owner() {
+        use crate::v3::{RemoteAccess, TokioReactor};
+
+        let device = require_rdma_device!(rxe);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .build(ctx)
+                .unwrap();
+            let progress = tokio::spawn(driver.run());
+            let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+            let prepared = handle.prepare_connect(listener.local_addr()).await.unwrap();
+            // Simulate a posting thread that still holds a strong reference
+            // after its WR retired and the driver removed the route.
+            let last = prepared.0.submitter.upgrade().unwrap();
+            let (owner, peer) = tokio::try_join!(prepared.connect(), listener.accept()).unwrap();
+            let grant = owner
+                .export(vec![42], RemoteAccess::Write)
+                .unwrap()
+                .publish()
+                .unwrap();
+            owner.close().await.unwrap();
+            peer.closed().await;
+            handle.shutdown();
+            progress.await.unwrap().unwrap();
+            assert!(grant.reclaim().now_or_never().is_none());
+            drop(last);
+            assert_eq!(grant.reclaim().await.unwrap(), [42]);
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(feature = "tokio")]

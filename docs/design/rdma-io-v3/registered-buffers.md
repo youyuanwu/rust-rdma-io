@@ -72,6 +72,17 @@ pool handle cannot invalidate leases held by the application or driver.
 The slot index identifies storage, not an operation. Reusing a buffer does
 not reuse a live `wr_id`.
 
+## Copy-only shared buffers
+
+`SharedRegisteredMemory::register(pd, capacity)` allocates a zeroed
+`Vec<u8>` and registers its initialized length. Unlike a local lease, this
+buffer has no slice API. `qp.publish_shared(memory)` consumes the owner
+and gives the peer write access through the receipt's descriptor. Both
+before and after publication, local reads copy directly into private bytes.
+The library retains the original allocation through [retirement and deregistration](teardown.md#safe-public-reclamation).
+See the [Linux-specific limitations](ring-streams.md#receive-copy-boundary)
+before using this with a new provider.
+
 ## Provided receive buffers
 
 Choose one receive policy per QP: supply each buffer with `recv_into(buf)`,

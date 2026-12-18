@@ -185,13 +185,16 @@ each session independently rather than racing every operation against failure.
 |---|---|
 | `qp.closed().await -> CloseReason` | Wait for the first confirmed terminal reason, or return it immediately if already known. |
 | `qp.close_reason() -> Option<CloseReason>` | Inspect the same reason without waiting or consuming it. |
+| `qp.retired().await -> Result<()>` | Wait for local WR retirement and any required responder drain. Does not collect results or reclaim grants. |
 
-Neither method initiates shutdown. Store the first terminal reason in shared
+None of these methods initiates shutdown. `request_close()` requests
+graceful shutdown without waiting. Store the first terminal reason in shared
 QP state and distinguish normal local close, local abort, peer disconnect,
 QP failure, CQ failure, device failure and driver exit. A graceful close
 request alone is not terminal. An operation error alone need not close the QP.
-An unexplained managed receive flush closes admission immediately, but
-`close_reason()` can still be `None` during the bounded wait for CM.
+An unexplained flush on either CQ closes admission in both directions
+before dispatch wakes the ticket holder. `close_reason()` can still be
+`None` during the bounded wait for CM.
 Conversely, an observed reason does not mean the receive inbox is empty.
 Continue consuming `recv()` or `receives()` to drain successful messages.
 

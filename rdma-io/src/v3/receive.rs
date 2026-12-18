@@ -118,8 +118,7 @@ impl Managed {
 
     /// Collect in post order, including successes behind flushed slots.
     /// A flush ends a WR, but only the route can classify the connection.
-    pub(super) fn collect(&mut self) -> Result<bool> {
-        let mut flushed = false;
+    pub(super) fn collect(&mut self) -> Result<()> {
         while let Some(ticket) = self.posted.front_mut() {
             let Some((result, buf)) = ticket.now_or_never() else {
                 break;
@@ -132,7 +131,6 @@ impl Managed {
                     ..
                 })
             ) {
-                flushed = true;
                 continue;
             }
             let RecvEvent::Message { imm, .. } = result? else {
@@ -142,7 +140,7 @@ impl Managed {
             };
             self.inbox.publish(Some(Ok(ReceivedBuf { buf, imm })));
         }
-        Ok(flushed)
+        Ok(())
     }
 
     pub(super) fn fail(&self, error: Error) {

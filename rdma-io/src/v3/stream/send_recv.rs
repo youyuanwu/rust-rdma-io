@@ -203,16 +203,8 @@ impl SendRecvStream {
             Err(Error::WouldBlock) => return blocked(),
             Err(error) => return Poll::Ready(Err(self.fail(error))),
         };
-        let mut n = 0;
-        for buf in bufs {
-            let size = buf.len().min(slot.capacity() - n);
-            slot.as_mut_slice()[n..n + size].copy_from_slice(&buf[..size]);
-            n += size;
-            if n == slot.capacity() {
-                break;
-            }
-        }
-        slot.set_len(n).map_err(io::Error::other)?;
+        let capacity = slot.capacity();
+        let n = super::gather(&mut slot, bufs, capacity).map_err(io::Error::other)?;
         match self.qp.try_submit(op::Send::new(slot)) {
             Ok(ticket) => {
                 self.sends.push_back(ticket);

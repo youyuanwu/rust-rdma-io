@@ -1,14 +1,44 @@
 //! Dedicated direct-MR exports and peer-supplied descriptors.
+//!
+//! The Linux provider must stop inbound access when the dedicated QP is
+//! retired and release DMA references before successful deregistration.
+//! Verbs state queries alone cannot prove either property.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use futures::channel::oneshot;
+use futures::future::{FutureExt, Shared};
+
+use super::SharedRegisteredMemory;
+use super::cm::VerbsQp;
 use super::driver::Endpoint;
 use super::qp::Lifecycle;
 use crate::mr::{AccessFlags, OwnedMemoryRegion};
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
+
+fn terminal_state(pd: &ProtectionDomain) -> Result<rdma_io_sys::ibv_qp_state> {
+    use rdma_io_sys::*;
+    match pd.context().transport_type() {
+        Some(IBV_TRANSPORT_IB) => Ok(IBV_QPS_RESET),
+        Some(IBV_TRANSPORT_IWARP) => Ok(IBV_QPS_ERR),
+        _ => Err(Error::InvalidArg(
+            "unsupported remote access transport".into(),
+        )),
+    }
+}
+
+/// Dropped after the last owner destroys the CM QP, not just when the
+/// driver removes its completion route. Keep the registry alive until then.
+pub(super) struct RetiredQp(Arc<Lifecycle>);
+
+impl Drop for RetiredQp {
+    fn drop(&mut self) {
+        self.0.exports.finish(true);
+    }
+}
 
 /// Operations the peer may perform on an exported region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,12 +129,27 @@ impl PreparedExport {
     /// Register the allocation and transfer ownership to this QP's export
     /// registry before the key can escape. Treat it as published from now on,
     /// even if sending the descriptor is subsequently cancelled.
+    /// On iWARP, READ-capable grants must be smaller than one system page.
     pub fn publish(self) -> Result<ExportedRegion> {
         let endpoint = self
             .endpoint
             .upgrade()
             .ok_or(Error::ConnectionFault("QP retired"))?;
         endpoint.check_export_open()?;
+        terminal_state(&endpoint.pd)?;
+        // TCP may retain pages of large READ responses for retransmission
+        // after QP teardown. Write-only grants never supply a READ response.
+        if self.access != RemoteAccess::Write
+            && endpoint.pd.context().transport_type() == Some(rdma_io_sys::IBV_TRANSPORT_IWARP)
+        {
+            // SAFETY: sysconf takes no pointers and reads a process-wide limit.
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page_size <= 0 || self.bytes.len() >= page_size as usize {
+                return Err(Error::InvalidArg(
+                    "iWARP remote READ exports require a known, sub-page size".into(),
+                ));
+            }
+        }
         endpoint.life.publish(&endpoint.pd, self.bytes, self.access)
     }
 }
@@ -115,7 +160,30 @@ impl PreparedExport {
 pub struct ExportId(u64);
 
 #[derive(Default)]
-pub(super) struct Exports(Mutex<HashMap<ExportId, OwnedMemoryRegion>>);
+struct Grants {
+    owned: HashMap<ExportId, OwnedMemoryRegion>,
+    shared: HashMap<ExportId, Arc<SharedRegisteredMemory>>,
+    sender: Option<oneshot::Sender<bool>>,
+    retired: bool,
+}
+
+pub(super) struct Exports {
+    grants: Mutex<Grants>,
+    drained: Shared<oneshot::Receiver<bool>>,
+}
+
+impl Default for Exports {
+    fn default() -> Self {
+        let (sender, receiver) = oneshot::channel();
+        Self {
+            grants: Mutex::new(Grants {
+                sender: Some(sender),
+                ..Default::default()
+            }),
+            drained: receiver.shared(),
+        }
+    }
+}
 
 impl Lifecycle {
     fn publish(
@@ -124,52 +192,156 @@ impl Lifecycle {
         bytes: Vec<u8>,
         access: RemoteAccess,
     ) -> Result<ExportedRegion> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let capacity = bytes.len();
         let mr = pd.reg_mr_owned(bytes, access.flags())?;
         let descriptor = RemoteRegion::new(mr.addr(), mr.rkey(), capacity, access)?;
-        let id = ExportId(
-            NEXT_ID
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .map_err(|_| Error::ConnectionFault("export IDs exhausted"))?,
-        );
-        let mut exports = self.exports.0.lock().unwrap();
-        if self.request.load(Ordering::Acquire) != super::driver::RUNNING {
-            return Err(Error::ConnectionFault("QP closing during publication"));
-        }
-        exports.insert(id, mr);
+        let id = self.insert(|grants, id| {
+            grants.owned.insert(id, mr);
+        })?;
         Ok(ExportedRegion {
             life: self.clone(),
             id,
             descriptor,
         })
     }
+
+    pub(super) fn publish_shared(
+        self: &Arc<Self>,
+        pd: &Arc<ProtectionDomain>,
+        memory: SharedRegisteredMemory,
+    ) -> Result<SharedExport> {
+        terminal_state(pd)?;
+        let descriptor = memory.descriptor(pd)?;
+        let memory = Arc::new(memory);
+        let id = self.insert(|grants, id| {
+            grants.shared.insert(id, memory.clone());
+        })?;
+        Ok(SharedExport {
+            life: self.clone(),
+            id,
+            descriptor,
+            memory,
+        })
+    }
+
+    fn insert(&self, insert: impl FnOnce(&mut Grants, ExportId)) -> Result<ExportId> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = ExportId(
+            NEXT_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| Error::ConnectionFault("export IDs exhausted"))?,
+        );
+        let mut grants = self.exports.grants.lock().unwrap();
+        if self.is_closing() || grants.sender.is_none() {
+            return Err(Error::ConnectionFault("QP closing during publication"));
+        }
+        insert(&mut grants, id);
+        Ok(id)
+    }
+
+    async fn wait_for_drain(
+        &self,
+        id: ExportId,
+        contains: impl FnOnce(&Grants) -> bool,
+    ) -> Result<()> {
+        if !contains(&self.exports.grants.lock().unwrap()) {
+            return Err(unknown_export(id));
+        }
+        if !self.is_closing() {
+            return Err(Error::ConnectionFault(
+                "close or abort the connection before reclaiming",
+            ));
+        }
+        self.exports.retired().await
+    }
+
+    pub(super) fn retire_exports(self: &Arc<Self>, qp: &VerbsQp) -> Result<()> {
+        if self.exports.len() != 0 {
+            qp.stop_responder(terminal_state(qp.pd())?)?;
+        }
+        match qp {
+            VerbsQp::Managed { retired, .. } => {
+                retired.get_or_init(|| RetiredQp(self.clone()));
+            }
+            VerbsQp::Raw(_) => self.exports.finish(true),
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reclaim(&self, id: ExportId) -> Result<Vec<u8>> {
+        self.wait_for_drain(id, |grants| grants.owned.contains_key(&id))
+            .await?;
+        let mr = self
+            .exports
+            .grants
+            .lock()
+            .unwrap()
+            .owned
+            .remove(&id)
+            .ok_or_else(|| unknown_export(id))?;
+        // No cancellation point or registry lock between removal and deregistration.
+        mr.into_vec()
+    }
+
+    pub(super) async fn reclaim_shared(&self, id: ExportId) -> Result<()> {
+        self.wait_for_drain(id, |grants| grants.shared.contains_key(&id))
+            .await?;
+        let memory = self
+            .exports
+            .grants
+            .lock()
+            .unwrap()
+            .shared
+            .remove(&id)
+            .ok_or_else(|| unknown_export(id))?;
+        memory.close()
+    }
+}
+
+fn unknown_export(id: ExportId) -> Error {
+    Error::InvalidArg(format!("unknown or already released export {id:?}"))
 }
 
 impl Exports {
     pub(super) fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+        let grants = self.grants.lock().unwrap();
+        grants.owned.len() + grants.shared.len()
     }
 
-    pub(super) unsafe fn reclaim(&self, id: ExportId) -> Result<Vec<u8>> {
-        let mr = self
-            .0
-            .lock()
-            .unwrap()
-            .remove(&id)
-            .ok_or_else(|| Error::InvalidArg("unknown or already released export".into()))?;
-        // Deregistration can block. Never hold the registry lock across verbs.
-        mr.into_vec()
+    pub(super) async fn retired(&self) -> Result<()> {
+        if self.drained.clone().await != Ok(true) {
+            return Err(Error::ConnectionFault("QP retirement not established"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_drain(&self) {
+        self.finish(false);
+    }
+
+    fn finish(&self, retired: bool) {
+        let mut grants = self.grants.lock().unwrap();
+        if let Some(sender) = grants.sender.take() {
+            grants.retired = retired;
+            drop(grants);
+            let _ = sender.send(retired);
+        }
     }
 }
 
 impl Drop for Exports {
     fn drop(&mut self) {
-        let exports = self.0.get_mut().unwrap_or_else(|err| err.into_inner());
-        let count = exports.len();
+        let grants = self.grants.get_mut().unwrap_or_else(|err| err.into_inner());
+        if grants.retired {
+            return;
+        }
+        let count = grants.owned.len() + grants.shared.len();
         if count != 0 {
-            for (_, mr) in exports.drain() {
+            for (_, mr) in grants.owned.drain() {
                 mr.quarantine();
+            }
+            for (_, memory) in grants.shared.drain() {
+                std::mem::forget(memory);
             }
             tracing::error!(
                 count,
@@ -190,7 +362,7 @@ pub struct ExportedRegion {
 
 impl ExportedRegion {
     /// Record this local ID before sharing the descriptor so the protocol can
-    /// finish release through [`super::QueuePair::reclaim_export_after_quiescence`].
+    /// finish release through [`super::QueuePair::reclaim_export`].
     pub fn id(&self) -> ExportId {
         self.id
     }
@@ -200,17 +372,41 @@ impl ExportedRegion {
         self.descriptor
     }
 
-    /// Deregister the key and return the original allocation without copying.
-    /// Failure retains the allocation and PD rather than exposing the bytes.
-    ///
-    /// # Safety
-    /// The caller must establish that all earlier accesses have finished and
-    /// no further accesses can be issued through any QP in the PD, including
-    /// via stale descriptor copies. A local completion, timeout, disconnect
-    /// or QP destruction alone does not establish this.
-    pub unsafe fn reclaim_after_quiescence(self) -> Result<Vec<u8>> {
-        // SAFETY: the caller guarantees quiescence for this grant.
-        unsafe { self.life.exports.reclaim(self.id) }
+    /// After close or abort, await QP retirement and deregister exactly once.
+    /// Cancellation leaves the original allocation recoverable by receipt or ID.
+    /// Relies on the Linux provider stopping DMA before releasing the MR.
+    pub async fn reclaim(&self) -> Result<Vec<u8>> {
+        self.life.reclaim(self.id).await
+    }
+}
+
+/// Published remote-write heap buffer. Dropping the receipt detaches it.
+/// See [`SharedRegisteredMemory`] for the Linux DMA assumptions.
+#[must_use = "retain the receipt for copy-out or record its ID for release"]
+pub struct SharedExport {
+    life: Arc<Lifecycle>,
+    id: ExportId,
+    descriptor: RemoteRegion,
+    memory: Arc<SharedRegisteredMemory>,
+}
+
+impl SharedExport {
+    pub fn id(&self) -> ExportId {
+        self.id
+    }
+
+    pub fn descriptor(&self) -> RemoteRegion {
+        self.descriptor
+    }
+
+    /// Copy out without borrowing remote-writable bytes. Not an atomic snapshot.
+    pub fn read_into(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        self.memory.read_into(offset, dst)
+    }
+
+    /// After close or abort, wait for the responder and active local copies.
+    pub async fn reclaim(&self) -> Result<()> {
+        self.life.reclaim_shared(self.id).await
     }
 }
 
@@ -230,20 +426,28 @@ mod tests {
             let life = Arc::new(Lifecycle::new());
             let export = life.publish(&pd, b"held".to_vec(), Write).unwrap();
             let descriptor = export.descriptor();
-            let raw = life.exports.0.lock().unwrap()[&export.id()].as_raw();
+            let raw = life.exports.grants.lock().unwrap().owned[&export.id()].as_raw();
             drop(pd);
             let (attempts, mr) = fail_release(raw, || {
+                life.request
+                    .store(super::super::driver::ABORT, Ordering::Release);
+                assert!(export.reclaim().now_or_never().is_none());
                 if reclaim {
-                    // SAFETY: no QP was created and no descriptor was shared.
-                    let Err(Error::Verbs(error)) = (unsafe { export.reclaim_after_quiescence() })
-                    else {
+                    // No QP exists in this fixture.
+                    life.exports.finish(true);
+                    let Err(Error::Verbs(error)) = export.reclaim().now_or_never().unwrap() else {
                         panic!("failed deregistration must not return the allocation");
                     };
                     assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
                 } else {
-                    drop(export);
+                    life.exports.fail_drain();
+                    assert!(matches!(
+                        export.reclaim().now_or_never(),
+                        Some(Err(Error::ConnectionFault(_)))
+                    ));
                     assert_eq!(life.exports.len(), 1);
                 }
+                drop(export);
                 drop(life);
             });
             assert_eq!(attempts, usize::from(reclaim));

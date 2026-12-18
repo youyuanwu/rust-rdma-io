@@ -117,15 +117,24 @@ impl ReceiveRing {
         dst: &mut [u8],
         copy: impl FnOnce(usize, &mut [u8]) -> Result<()>,
     ) -> Result<usize> {
-        if dst.is_empty() {
+        self.read_prefix(dst.len(), |offset, len| copy(offset, &mut dst[..len]))
+    }
+
+    // Let a ReadBuf initialize only the prefix about to be delivered.
+    pub(in crate::v3::stream) fn read_prefix(
+        &mut self,
+        capacity: usize,
+        copy: impl FnOnce(usize, usize) -> Result<()>,
+    ) -> Result<usize> {
+        if capacity == 0 {
             return Ok(0);
         }
         let record = self
             .records
             .get_mut(self.next_read)
             .ok_or(Error::WouldBlock)?;
-        let n = dst.len().min(usize::from(record.remaining));
-        copy(self.cursor, &mut dst[..n])?;
+        let n = capacity.min(usize::from(record.remaining));
+        copy(self.cursor, n)?;
         self.cursor = (self.cursor + n) % self.capacity;
         record.remaining -= n as u16;
         if record.remaining == 0 {

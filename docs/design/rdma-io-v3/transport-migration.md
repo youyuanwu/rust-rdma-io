@@ -74,6 +74,47 @@ traffic accordingly, particularly when pipelining multiple sends.
   The protocol cannot distinguish a peer abort from a graceful peer
   disconnect solely from that event. Local faults are errors, not EOF.
 
+## Credit-ring stream
+
+[`CreditRingStream`](../../../rdma-io/src/v3/stream/credit.rs) requires Linux
+(x86-64 or AArch64), InfiniBand/RoCE immediate data and
+[coherent registered memory](ring-streams.md#receive-copy-boundary).
+RXE is the tested software backend; hardware is not yet qualified.
+The stream requires an independently driven
+protocol future **in addition to** the core driver. No hidden task is
+spawned. For example, on the connecting side with Tokio:
+
+```rust
+use rdma_io::v3::stream::{CreditRingConfig, CreditRingStream};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+let config = CreditRingConfig::default();
+let setup = CreditRingStream::connect(&driver, addr, config);
+let (mut stream, protocol) = tokio::time::timeout(Duration::from_secs(5), setup).await??;
+let progress = tokio::spawn(protocol);
+stream.write_all(b"hello").await?;
+stream.shutdown().await?;
+progress.await??;
+```
+
+On the other endpoint, `CreditRingStream::accept(&listener, config).await?`
+returns the same pair. Supervise protocol errors alongside I/O; dropping the
+protocol future early aborts its connection. There is no built-in setup
+deadline. Use the caller's runtime to bound the wait for the peer token.
+A timeout around `accept` also includes idle listener time.
+The default ring is 65,536 bytes with a 1,500-byte outbound message limit
+and four records in each direction. Match each `send_window` to the peer's
+`recv_window`. Capacities may differ; writes use the peer's token.
+The [notification budgets](ring-streams.md#setup-and-receive-budgets)
+must fit before connecting. Unsupported configurations never switch protocols.
+
+Flush waits for local WRITE completions, not returned credits. A blocked
+write retains no application bytes. Shutdown drains accepted writes and
+disconnects the entire QP. Read buffered data before EOF, even after the
+protocol future has completed. Avoid two unbounded write-only peers:
+application reads must eventually return byte and record capacity.
+
 ## Wire contract
 
 The Rust API version is not a protocol version. Do not add a v3 header,
@@ -128,7 +169,7 @@ is independent of the caller-spawned RDMA driver.
    the handshake. Process the token before any doorbells. Export only the
    intended ranges through bound windows or dedicated registrations.
    Validate peer tokens before use. Keep exports alive until peer access
-   has stopped; [safe revocation is still open](open-questions.md#remote-memory-ownership).
+   has stopped; [release requires connection retirement](teardown.md#safe-public-reclamation).
 2. **Data.** Use registered leases for Send/Recv and disjoint ranges for
    concurrent ring writes. Distinguish messages from remote-write doorbells
    via [`RecvEvent`](operations.md). Validate announced ranges and track

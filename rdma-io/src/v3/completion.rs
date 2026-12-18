@@ -284,6 +284,7 @@ mod tests {
         Submitter {
             qp: (),
             registry: Registry::new(number, limits, limits),
+            flushed: Default::default(),
         }
     }
 

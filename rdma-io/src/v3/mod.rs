@@ -42,6 +42,7 @@ mod reactor;
 mod receive;
 mod registry;
 mod remote;
+mod shared;
 pub mod stream;
 mod submitted;
 
@@ -51,9 +52,12 @@ pub use buf::{
 pub use driver::{CompletionMode, DriverBuilder, DriverHandle, Listener, RdmaDriver};
 pub use op::{Operation, RecvEvent};
 pub use post::PostError;
-pub use qp::{CloseReason, PreparedQueuePair, QueuePair};
+pub use qp::{CloseReason, PreparedQueuePair, QpCapabilities, QueuePair};
 #[cfg(feature = "tokio")]
 pub use reactor::TokioReactor;
 pub use reactor::{FdNotifier, Reactor};
-pub use remote::{ExportId, ExportedRegion, PreparedExport, RemoteAccess, RemoteRegion};
+pub use remote::{
+    ExportId, ExportedRegion, PreparedExport, RemoteAccess, RemoteRegion, SharedExport,
+};
+pub use shared::SharedRegisteredMemory;
 pub use submitted::Submitted;

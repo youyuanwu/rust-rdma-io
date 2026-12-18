@@ -2,6 +2,7 @@
 //! from then on the registry retains the buffer independently of the ticket.
 
 use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fmt, ptr};
 
 use rdma_io_sys::{ibv_recv_wr, ibv_send_wr, rdma_wrap_ibv_post_recv, rdma_wrap_ibv_post_send};
@@ -72,12 +73,14 @@ impl Target for VerbsQp {
 pub(super) struct Submitter<Q> {
     pub(super) qp: Q,
     pub(super) registry: Registry,
+    pub(super) flushed: AtomicBool,
 }
 
 impl<Q: Target> Submitter<Q> {
     pub(super) fn new(qp: Q, send: Limits, recv: Limits) -> Self {
         Self {
             registry: Registry::new(qp.qp_num(), send, recv),
+            flushed: AtomicBool::new(false),
             qp,
         }
     }
@@ -195,12 +198,21 @@ impl<Q: Target> Submitter<Q> {
 
 impl<Q> Submitter<Q> {
     pub(super) fn dispatch(&self, direction: Direction, wc: WorkCompletion) -> Result<()> {
+        if wc.status_raw() == rdma_io_sys::IBV_WC_WR_FLUSH_ERR && !self.flushed() {
+            // Either CQ can report the first flush. Close admission before
+            // dispatch publishes this completion or wakes its ticket.
+            self.stop();
+            self.flushed.store(true, Ordering::Release);
+        }
         self.registry.dispatch(direction, wc)
     }
 
+    pub(super) fn flushed(&self) -> bool {
+        self.flushed.load(Ordering::Acquire)
+    }
+
     pub(super) fn stop(&self) {
-        self.registry.stop_admission(Direction::Send);
-        self.registry.stop_admission(Direction::Recv);
+        self.registry.stop();
     }
 }
 
@@ -447,6 +459,57 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("{mode:?} progress timed out"));
         }
+    }
+
+    #[test_log::test]
+    fn receive_flush_stops_admission_before_waking_ticket() {
+        use std::task::{Context, Wake, Waker};
+
+        struct Repost {
+            target: Arc<Submitter<Recording>>,
+            rejected: AtomicBool,
+        }
+
+        impl Wake for Repost {
+            fn wake(self: Arc<Self>) {
+                let slot = RegisteredBuf::register(&self.target.qp.pd, vec![0]).unwrap();
+                match self.target.registry.try_register(op::Recv::new(slot)) {
+                    Err((Error::ConnectionFault(_), _)) => {
+                        self.rejected.store(true, Ordering::Release)
+                    }
+                    Ok(posting) => drop(posting.unposted().unwrap()),
+                    Err((error, _)) => panic!("unexpected repost error: {error}"),
+                }
+            }
+        }
+
+        let pd = require_rdma_device!().alloc_pd().unwrap();
+        let slot = RegisteredBuf::register(&pd, vec![0]).unwrap();
+        let target = Arc::new(Submitter::new(Recording::new(pd), LIMITS, LIMITS));
+        let mut ticket = target.try_post(op::Recv::new(slot)).unwrap();
+        let repost = Arc::new(Repost {
+            target: target.clone(),
+            rejected: AtomicBool::new(false),
+        });
+        let waker = Waker::from(repost.clone());
+        assert!(
+            std::pin::Pin::new(&mut ticket)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let id = target.qp.requests.lock().unwrap()[0].0;
+        let mut wc = completion(id, rdma_io_sys::IBV_WC_RECV, 0);
+        wc.inner.status = rdma_io_sys::IBV_WC_WR_FLUSH_ERR;
+        target.dispatch(Direction::Recv, wc).unwrap();
+        assert!(
+            repost.rejected.load(Ordering::Acquire),
+            "flush waiter could repost"
+        );
+        let (_, slot) = ticket.now_or_never().unwrap();
+        assert!(matches!(
+            Submitter::post(&Arc::downgrade(&target), op::Recv::new(slot)).now_or_never(),
+            Some(Err(PostError::Rejected(Error::ConnectionFault(_), _)))
+        ));
     }
 
     #[test_log::test]

@@ -147,7 +147,7 @@ observations from the terminal reason reported to the application:
 | Route phase | Behavior |
 |---|---|
 | `Active` | Collect managed receives in post order. On graceful close, drain accepted sends before initiating disconnect. |
-| `AwaitingCm` | After an unexpected managed receive flush on an established connection, or after initiating local disconnect, stop admission and reposts. Continue polling CM, CQs and device events. |
+| `AwaitingCm` | After an unexpected flush on either CQ of an established connection, or after initiating local disconnect, keep admission and reposts stopped. Continue polling CM, CQs and device events. |
 | `CmEnded` | A CM event arrived, possibly before any flush. Check for faults in the current driver turn before publishing the outcome. |
 | `Draining` | After posting calls quiesce and ERR is requested, reap remaining WRs without waiting for another CM event. Retire the route when drained. |
 
@@ -162,8 +162,10 @@ Abort bypasses the CM wait. A confirmed QP, CQ or device failure does not
 wait for CM either. Once published, the first terminal reason is immutable.
 Closure notification and route retirement are separate: on usable CQs,
 keep collecting successful managed receives through the final drain.
-Flushed receive slots never become messages. Explicit operation tickets
-still report their own completion status.
+The first flush stops both queues before dispatch wakes waiters, so a
+receive handler cannot repost in response to its own flush. Flushed receive
+slots never become messages. Explicit operation tickets still report their
+own completion status.
 
 ## Why destruction alone is insufficient evidence
 
@@ -192,8 +194,8 @@ registers a [dedicated MR](../../../rdma-io/src/v3/remote.rs). Only initialized
 bytes are registered, never spare capacity or a pool containing other leases.
 `RemoteAccess::{Read, Write, ReadWrite}` selects the peer's rights; writes
 also require local write permission. A direct key is **PD-scoped**. Each
-v3 connection gets its own PD; creating additional QPs in that PD extends
-the set of access paths the application must account for.
+v3 CM connection gets a fresh PD. Before exposing it, the driver seals
+both raw and CM QP creation on that PD. No second QP can bypass retirement.
 
 Before the descriptor escapes, publication transfers the MR, allocation
 and PD into a per-QP registry shared by the driver's route, application
@@ -202,13 +204,18 @@ CM ID or driver. `qp.outstanding_exports()` counts active grants, including
 detached ones. There is no local slice or `RdmaBuf` view while published.
 Even if descriptor delivery is cancelled, treat the grant as published.
 
-For the proposed [ring copy-out operation](ring-streams.md#receive-copy-boundary),
-admit a copy and pin the registration in the same synchronized step.
-Reclamation closes this gate before waiting for active copies to finish.
+`qp.publish_shared(memory)` consumes an unpublished
+[copy-only registration](ring-streams.md#receive-copy-boundary) on the
+same PD. Its `SharedExport` receipt gives no access to the underlying
+`close` method. `read_into` takes a read guard and checks the closing
+flag under that guard. `close` sets the flag before waiting for exclusive
+ownership, takes the MR once and releases the lock before deregistration.
 A racing copy either acquires its hold or fails before touching the raw
-address. No Rust payload reference escapes this boundary. The private
-destination can outlive the registration. Finishing a copy does not
-revoke remote access or establish peer quiescence.
+address. Drop closes an unclosed registration; failed deregistration retains
+the library-owned heap allocation and PD. The private destination can
+outlive the registration. This gate protects local copies only. The registry
+waits for QP retirement before closing a published buffer. Unread bytes can still be copied after
+disconnect until the application requests release.
 
 The opaque `ExportId` is local, process-unique and distinct from an rkey.
 Match a protocol acknowledgement to that ID; never infer it from a recycled
@@ -219,44 +226,81 @@ the key's validity, authenticity or lifetime.
 
 ### Safe public reclamation
 
-**Current implementation gap.** The [receipt](../../../rdma-io/src/v3/remote.rs)
-and [QP](../../../rdma-io/src/v3/qp.rs) expose unsafe
-`reclaim_after_quiescence()` and `reclaim_export_after_quiescence(id)`.
-Both require the caller to prove that all earlier accesses ended and that
-all future accesses are excluded, including through other QPs in the PD.
-They check grant identity and deregistration, not that proof. Do not make
-them safe by merely removing `unsafe`.
+**Release is connection-wide, not live-QP invalidation.** Explicitly close
+or abort the connection, or observe peer closure. Keep driving progress.
+An early `reclaim` fails without initiating shutdown or consuming the
+receipt. Once a shutdown request or terminal reason is visible, even a
+waiter woken synchronously by abort may start waiting for retirement.
+`closed()` is not the responder barrier.
 
-**Target contract.** Replace both public escape hatches with a safe,
-fallible release request. A receipt or ID identifies the grant; it never
-authorizes return of the allocation. The library owns the following steps:
+```rust
+let grant = qp.export(bytes, RemoteAccess::Write)?.publish()?;
+// Communicate grant.descriptor() and finish using the connection.
+qp.close().await?;
+let bytes = grant.reclaim().await?;
+```
 
-1. Stop admitting local users of the grant. Exclude future access through
-   every remote access path and obtain provider-backed evidence that prior
-   inbound accesses are finished. A peer acknowledgement, user-provided
-   callback, local WR drain, disconnect, timeout or QP destruction alone is
-   insufficient. If revocation needs a live QP, start it before disconnect.
-2. Wait for existing local users, then complete
-   [MR deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html)
-   exactly once before returning the original vector. Reject stale,
-   duplicate and wrong-QP IDs. Cancelling a waiter must not cancel ownership
-   of an in-progress release or permit a second deregistration.
-3. If a backend cannot provide this contract, reject requests for reclaimable
-   exports before sharing a key. If proof becomes unavailable after publication,
-   report failure and retain the allocation and PD. Never rely on a caller
-   to uphold a memory-safety precondition through a safe method.
+The [driver](../../../rdma-io/src/v3/driver.rs) stops posting and waits for
+local retirement. For connections with grants it issues a standard verbs
+transition and checks the resulting state: RESET on InfiniBand/RoCE,
+ERR on iWARP. Selection uses the actual transport, not a provider name or
+vendor ID. This happens once for all grants, never on the payload path.
+Unknown transports fail publication; a failed transition or query prevents
+release. The [CM QP owner](../../../rdma-io/src/v3/cm.rs) signals successful
+retirement only after its QP destructor runs. Removing a CQ route is too
+early: a posting thread may still hold the last strong reference.
 
-**Drop does not revoke the key.** A surviving receipt or QP can retain
-the grant after driver shutdown. It cannot replace a lost revocation path. When the
-last registry owner goes away, any grants still missing proof are counted,
-logged and quarantined until process exit. Driver success reports local
-WR draining, not remote release. An expired timer is never a release.
+**Linux provider assumption.** The sole QP must stop admitting remote
+requests, and the provider must finish accesses before releasing registered
+pages. Linux requires [DMA to finish before unmapping](https://github.com/torvalds/linux/blob/v7.0/Documentation/core-api/dma-api-howto.rst#L664-L666)
+and [unmaps before unpinning](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/core/umem.c#L50-L65).
+For example, [mlx5](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/hw/mlx5/mr.c#L2228-L2240)
+stops DMA and [MANA](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/hw/mana/mr.c#L307-L325)
+checks hardware MR destruction before releasing user memory. This is
+evidence, not a universal userspace guarantee. Neither a QP state query
+nor the void `rdma_destroy_qp` call reports whether all inbound DMA ended.
+Do not infer hardware qualification from successful setup.
+
+Software-provider examples:
+
+- **RXE:** [RESET](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/rxe/rxe_qp.c#L562-L599)
+  changes state before [disabling and draining the tasks](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/rxe/rxe_task.c#L257-L283),
+  drains queued packets and drops responder MR references.
+  [New requests](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/rxe/rxe_recv.c#L42-L51)
+  cannot enter RESET; the [responder](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/rxe/rxe_resp.c#L1514-L1524)
+  flushes instead of accessing memory. READ replies copy to packet storage.
+  The driver never brings this QP back up.
+- **SIW:** explicitly issue [ERR under the exclusive state lock](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/siw/siw_verbs.c#L553-L599),
+  even when userspace already reports an error. This synchronizes with
+  [receive processing](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/siw/siw_qp.c#L105-L124)
+  and [reply processing](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/siw/siw_qp_tx.c#L1174-L1192),
+  which require RTS. [Large unsignaled replies](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/siw/siw_qp_tx.c#L260-L275)
+  can leave user pages in TCP for retransmission. Conservatively reject
+  READ and READ/WRITE grants of one system page or more on iWARP to stay below the
+  [page-size threshold](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/sw/siw/siw.h#L38).
+  This is not a verbs size limit. Write-only grants do not supply READ
+  replies. Ring protocols separately require immediate data.
+
+Both [receipts](../../../rdma-io/src/v3/remote.rs) support `reclaim().await`.
+After dropping one, use `qp.reclaim_export(id).await` for a vector or
+`qp.reclaim_shared(id).await` for a copy-only buffer. A shared notification persists
+across waiter cancellation, even after driver exit. Only after retirement
+does a waiter remove the matching entry. No await or registry lock
+spans local copy drain or [MR deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html).
+Only one waiter can succeed. Failed deregistration retains the allocation
+and PD. A peer acknowledgement, elapsed deadline or duplicate ID cannot
+authorize reuse.
+
+**Receipt drop does not revoke the key.** After retirement the last
+registry owner releases unclaimed grants normally. Losing the route without
+proof fails all waiters; unresolved grants are logged and quarantined
+when the final owner disappears.
 
 This borrows the [owner-side map and release messages](https://github.com/datenlord/async-rdma/blob/9480131f671eb97ded1ccfd5bb8d7bdc75be66fa/src/rmr_manager.rs#L51-L99)
 from async-rdma, but not timer-based reuse. UCX distinguishes
 [invalidation completion](https://github.com/openucx/ucx/blob/f9708adbe93b8cb9d4437fc9511dc2de170c7711/src/uct/api/v2/uct_v2.h#L364-L392)
 from ordinary deregistration and requires explicit provider and key support.
-The direct verbs path has no such verified invalidation primitive yet. The
+There is no supported way to invalidate a single live grant yet. The
 [ring stream design](ring-streams.md#safety-and-release-gates) separates
 permission to reuse one range from evidence for reclaiming a whole grant.
 
@@ -302,22 +346,20 @@ Provider-specific recovery still requires evidence that DMA stopped.
 The [public tests](../../../rdma-io-tests/tests/safe_api_tests.rs) exercise
 release and failure in FD and busy-poll modes:
 
-- **Detached release.** A peer completes a READ and acknowledges via SEND
-  after the receipt has been dropped. The owner recovers the original
-  allocation by ID. A different QP and a duplicate acknowledgement cannot
-  release it.
+- **Detached release.** A premature acknowledgement cannot release the
+  grant: another READ still succeeds. After shutdown only the owner can
+  recover the original allocation, exactly once.
 - **Revoked key.** A READ succeeds, the owner deregisters a scoped MR, and
   the same descriptor no longer works. This uses a borrowed registration
-  with storage kept alive and no re-registration in that PD. It does not
-  violate the stronger no-future-use contract of `reclaim_after_quiescence`.
+  with storage kept alive and no re-registration in that PD.
   RXE reported `IBV_WC_REM_ACCESS_ERR`; SIW terminated the connection and
   reported `IBV_WC_WR_FLUSH_ERR`. A second connection still exchanged data.
 - **Interrupted acknowledgement.** Abort after an admitted READ completes
   but before a waiting READ can use its credit. The waiting operation returns
   its untouched buffer. A detached acknowledgement receive retains its slot
   through abort until flushed. The export still owns its PD after driver
-  exit. The test can reclaim only because it controls the sole initiator
-  and independently knows the outcome of every access.
+  exit. Cancelling the first reclamation waiter does not prevent a later
+  waiter from recovering the vector after the driver's barrier.
 
 The [export unit test](../../../rdma-io/src/v3/remote.rs) uses a
 [test-only release hook](../../../rdma-io/src/mr/release_test.rs) to inject

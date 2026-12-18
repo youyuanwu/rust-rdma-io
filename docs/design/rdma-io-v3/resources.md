@@ -9,7 +9,13 @@ at the requested initiator depth (currently one). Zero depth or a failed
 query disables READ without disabling SEND, RECV or WRITE. A failed query
 also logs a warning. No device query runs on the submission path.
 
-A future `qp.capabilities()` should report effective send/receive queue depths, scatter/gather
+`prepared.capabilities()` and `qp.capabilities()` report the effective
+send and receive capacities (the smaller of reserved queue depth and
+operation budget) and immediate-data support on this context. These are
+limits, not the number of slots currently free. The credit ring checks
+them before preposting and publishing a grant.
+
+Future capability reporting should include scatter/gather
 limits, inline capacity, outstanding READ limits and optional features such
 as Type-2 windows and atomics. Use actual QP limits and negotiated connection
 parameters, not just device maxima. Reject unsupported requirements during

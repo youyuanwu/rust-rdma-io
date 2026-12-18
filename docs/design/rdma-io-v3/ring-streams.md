@@ -2,14 +2,14 @@
 
 [v3 overview](README.md) | [Wire contract](transport-migration.md#wire-contract) | [Teardown](teardown.md#remote-access)
 
-**Phase 7.2: protocol state implemented; live streams pending.**
-Start with the credit ring. The read ring needs one additional guarantee: a coherent, untorn
+**Phase 7.3: [credit-ring stream](transport-migration.md#credit-ring-stream) implemented on Linux, tested on RXE.**
+The read ring needs one additional guarantee: a coherent, untorn
 four-byte head read concurrent with a CPU update. Both streams use the
 same [copy-out boundary](#receive-copy-boundary): remotely writable bytes
 are never borrowed as Rust payloads, even inside the library.
 
-`CreditRingStream` and `ReadRingStream` implement the standard byte-stream
-traits directly in `v3::stream`. Share concrete range accounting, not a
+`CreditRingStream` implements the standard byte-stream traits directly in
+`v3::stream`; `ReadRingStream` will follow the same pattern. Share concrete range accounting, not a
 transport trait, dispatch enum or access to private driver state. Preserve
 the existing tokens, immediate words and head encoding exactly. There is
 no extra readiness, FIN or release message.
@@ -67,7 +67,8 @@ The third is a memory-safety obligation even if both queues are empty.
 3. Publish a dedicated remote-write ring and, for the read ring only, a
    separate remote-read head initialized to zero. Record each local grant
    ID before sending its descriptor. Send exactly one token in each
-   direction. Bound setup, including waiting for the peer token.
+   direction. The caller [bounds setup](transport-migration.md#credit-ring-stream),
+   including the wait for the peer token, with its runtime's timeout.
 4. Require an ordinary SEND of the exact token size, expected version and
    zero reserved bytes. Check address arithmetic, capacity `1..=65536`
    (`2..=65536` for read ring), and the separate aligned four-byte head.
@@ -219,6 +220,15 @@ covers a provisional post. Never use an uncompleted READ destination.
 
 ## Protocol progress
 
+The [credit implementation](../../../rdma-io/src/v3/stream/credit.rs)
+uses one registered send lease per possible outstanding WRITE, including
+padding, and reserves one extra SQ slot for cumulative credits. The writer
+takes the ledger out of shared state during a post. Progress defers a racing
+credit until the writer restores it and wakes progress. Ticket storage and
+notification queues are bounded at setup. Only one credit SEND is outstanding;
+on its completion progress compares the last posted count with the latest
+released prefix, including releases while the SEND was pending.
+
 Return a caller-driven protocol future alongside each stream. The caller
 can multiplex these futures on one task; no implicit spawn, per-QP thread
 or second hardware CQ reader. Keep the existing v3 driver running separately.
@@ -242,6 +252,15 @@ stop polling reads under write pressure.
 - Dropping progress aborts the QP and wakes I/O waiters with failure.
   On closure, preserve validated unread data and account for final receive
   tickets. Do not infer EOF merely from `closed()` or one flushed WR.
+  Credit-ring progress waits for `retired()` and drains the ordered tickets
+  before publishing EOF. Final records without a replacement receive remain
+  readable but never generate new credits. The stream retains the grant
+  until drop; after retirement the registry releases unclaimed storage.
+- If shutdown closes admission during a write, roll back the rejected
+  record and report `BrokenPipe` without discarding unread data. An
+  ambiguous post remains fatal. A flushed credit SEND stops further credit
+  posts but leaves the disconnect classification to the driver, even when
+  the SEND flush precedes all receive flushes and the CM event.
 
 ## Safety and release gates
 
@@ -270,10 +289,9 @@ peer WRITE_WITH_IMM -> registered ring (raw storage only)
                       caller's private read buffer
 ```
 
-The stream uses a safe core operation, proposed as
+The [core operation](../../../rdma-io/src/v3/shared.rs) is
 `SharedRegisteredMemory::read_into(&self, offset: usize, dst: &mut [u8]) -> Result<()>`.
-Only the implementation of the transfer needs `unsafe`. The operation
-knows nothing about doorbells, credits or stream ordering.
+It knows nothing about doorbells, credits or stream ordering.
 
 1. The stream takes the next validated record and selects at most the
    smaller of its remaining length and the caller's available space.
@@ -290,15 +308,47 @@ knows nothing about doorbells, credits or stream ordering.
    for use. Neither the notification nor authentication freezes the source
    ([RFC 5042, section 6.2.2](https://www.rfc-editor.org/rfc/rfc5042.html#section-6.2.2)).
 
-**Implementation gate:** verify a platform-specific bulk copy that tolerates
-concurrent DMA without assuming a stable source. Raw pointers avoid the
-[slice immutability promise](https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html#safety);
-they do not by themselves justify `copy_nonoverlapping`, volatile loads
-or a particular machine instruction. Document the compiler, hardware and
-provider guarantees before enabling a backend. The fast path must not add
-a syscall, staging copy, payload RDMA READ or network round trip. The
-Linux `memfd`/`pread` experiment is a comparison point, not the fast path
-or proof of concurrent access safety.
+**Linux-style heap ownership (provisional).** The model follows Linux's
+[CPU-owned versus device-shared DMA types](https://github.com/torvalds/linux/blob/93204efc930bd7e1d6c4ac323e77b7d1bd856023/rust/kernel/dma.rs#L369-L376).
+The library allocates and zeroes a dedicated `Vec<u8>` before registration.
+The [owned MR](../../../rdma-io/src/mr.rs) keeps the allocation and PD alive.
+`qp.publish_shared(memory)` consumes the unpublished owner; the receipt
+exposes the descriptor and `read_into`, never the vector. There is no
+file, explicit OS mapping, staging buffer or syscall per read.
+
+The copier derives a raw source pointer from `Vec::as_ptr`, **not** from
+the integer wire address. This is a real Rust allocation, so the pointer
+must retain its provenance. Loads use `[u8; 16]` blocks and a byte tail,
+both aligned to one byte. A load may split or tear. The destination is
+private, and only bytes successfully copied may advance the stream.
+
+**Limitations:**
+
+- The implementation assumes coherent Linux user-memory registration on
+  x86-64 or AArch64. Linux [requests DMA coherence](https://github.com/torvalds/linux/blob/v7.0/drivers/infiniband/core/umem.c#L165-L177)
+  for ordinary pinned pages. Coherence is not atomicity. Correct delivery
+  still requires observing the completion and respecting range ownership.
+- Like Linux's [SysMem](https://github.com/torvalds/linux/blob/93204efc930bd7e1d6c4ac323e77b7d1bd856023/rust/kernel/io.rs#L1463-L1506),
+  the copier treats device writes as external I/O. It also assumes that
+  a software provider's kernel writes to pinned user pages behave as
+  external I/O. No ordinary userspace thread may write the shared payload.
+  The kernel's memory model does **not** apply to userspace Rust.
+- [`read_volatile`](https://doc.rust-lang.org/std/ptr/fn.read_volatile.html)
+  prevents elision, not data races. Its exception for addresses outside
+  Rust allocations does not apply here. There is no established portable
+  Rust guarantee for [arbitrary concurrent modification](https://github.com/rust-lang/unsafe-code-guidelines/issues/607)
+  of a heap allocation. This is an implementation assumption, not a
+  proof of soundness against a hostile writer. A bound memory window
+  would restrict access, not freeze bytes during a copy.
+
+The [loopback fixture](../../../rdma-io/src/v3/shared/tests.rs)
+feeds a real WRITE_WITH_IMM completion to `ReceiveRing`,
+copies partial records while registered and races further RXE WRITEs with
+copies. It accounts for the sole writer before teardown. This tests the
+software provider, **not** hardware DMA, key revocation or the Rust memory
+model. [Public integration tests](../../../rdma-io-tests/tests/safe_api_tests.rs)
+cover plain writes on RXE and SIW and credit-ring traffic on RXE in both
+completion modes. Hardware qualification remains open.
 
 ### Head publication and grant release
 

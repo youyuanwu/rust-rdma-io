@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::os::fd::BorrowedFd;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use futures::channel::oneshot;
@@ -24,7 +24,11 @@ pub(super) struct Id {
 
 pub(super) enum VerbsQp {
     Raw(QueuePair),
-    Managed { qp: CmQueuePair, _owner: Arc<Id> },
+    Managed {
+        qp: CmQueuePair,
+        retired: OnceLock<super::remote::RetiredQp>,
+        _owner: Arc<Id>,
+    },
 }
 
 impl VerbsQp {
@@ -84,6 +88,34 @@ impl VerbsQp {
             Self::Raw(qp) => qp.to_error(),
             Self::Managed { qp, .. } => qp.to_error(),
         }
+    }
+
+    pub(super) fn stop_responder(&self, state: rdma_io_sys::ibv_qp_state) -> Result<()> {
+        use rdma_io_sys::*;
+        // Always issue the transition, even if userspace already caches ERR.
+        let mut attr = ibv_qp_attr {
+            qp_state: state,
+            ..Default::default()
+        };
+        // SAFETY: the route still owns the QP and all local WRs retired.
+        let ret = unsafe { ibv_modify_qp(self.as_raw(), &mut attr, IBV_QP_STATE as i32) };
+        if ret != 0 {
+            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
+        }
+        let mut actual = ibv_qp_attr::default();
+        let mut init = ibv_qp_init_attr::default();
+        // SAFETY: the same QP is live and both output structures are writable.
+        let ret =
+            unsafe { ibv_query_qp(self.as_raw(), &mut actual, IBV_QP_STATE as i32, &mut init) };
+        if ret != 0 {
+            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
+        }
+        if actual.qp_state != state {
+            return Err(Error::ConnectionFault(
+                "provider did not stop the responder",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -293,6 +325,7 @@ impl<N: FdNotifier> Connection<N> {
             .create_qp_with_cq(pd, attr, Some(send), Some(recv))?;
         Ok(VerbsQp::Managed {
             qp,
+            retired: OnceLock::new(),
             _owner: owner.clone(),
         })
     }
