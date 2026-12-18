@@ -336,6 +336,10 @@ impl<N: FdNotifier> Connection<N> {
         reason
     }
 
+    pub(super) fn established(&self) -> bool {
+        matches!(self.phase, Phase::Established)
+    }
+
     /// Called only after posting has quiesced. Return true while waiting for
     /// a graceful disconnect event. Forced shutdown never waits for the peer.
     pub(super) fn disconnect(&mut self, graceful: bool) -> Result<bool> {

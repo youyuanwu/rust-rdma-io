@@ -287,6 +287,8 @@ impl QueuePair {
 
     /// Take the next message from a managed receive pool. A cancelled wait
     /// consumes nothing. Release messages promptly to allow replenishment.
+    /// Successful messages can still be delivered after [`Self::closed`].
+    /// An unused receive flushed at disconnect is not a message.
     pub async fn recv(&self) -> Result<ReceivedBuf> {
         self.next_message()
             .await
@@ -320,7 +322,9 @@ impl QueuePair {
         self.0.abort_with(CloseReason::LocalAbort);
     }
 
-    /// Observe termination without requesting shutdown.
+    /// Observe the first confirmed terminal reason without requesting shutdown.
+    /// An unexplained managed receive flush stops admission but waits for CM
+    /// or the disconnect deadline. This does not wait for final WR retirement.
     pub async fn closed(&self) -> CloseReason {
         self.0.life.closed().await
     }

@@ -16,8 +16,8 @@ pub trait Reactor: Send + Sync {
     /// it needs and deregister it on drop.
     fn register(&self, fd: BorrowedFd<'_>) -> io::Result<Self::Notifier>;
 
-    /// Wake the progress task at the forced-drain deadline, even if no CQ
-    /// generates another event. Dropping the future cancels the timer.
+    /// Wake the progress task at a disconnect or forced-drain deadline,
+    /// even if no CQ generates another event. Drop cancels the timer.
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static;
 }
 

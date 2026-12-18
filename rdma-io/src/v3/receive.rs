@@ -116,29 +116,23 @@ impl Managed {
         Ok(())
     }
 
-    /// Only the driver can complete these tickets. Collect after its sweep,
-    /// retaining post order even if a later ticket becomes ready first.
-    pub(super) fn progress(
-        &mut self,
-        cx: &mut Context<'_>,
-        qp: &Submitter<VerbsQp>,
-        replenish: bool,
-    ) -> Result<()> {
+    /// Collect in post order, including successes behind flushed slots.
+    /// A flush ends a WR, but only the route can classify the connection.
+    pub(super) fn collect(&mut self) -> Result<bool> {
+        let mut flushed = false;
         while let Some(ticket) = self.posted.front_mut() {
             let Some((result, buf)) = ticket.now_or_never() else {
                 break;
             };
             self.posted.pop_front();
-            if !replenish
-                && matches!(
-                    result,
-                    Err(Error::WorkCompletion {
-                        status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
-                        ..
-                    })
-                )
-            {
-                // A flushed slot is not a message or a stream failure on close.
+            if matches!(
+                result,
+                Err(Error::WorkCompletion {
+                    status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+                    ..
+                })
+            ) {
+                flushed = true;
                 continue;
             }
             let RecvEvent::Message { imm, .. } = result? else {
@@ -148,10 +142,7 @@ impl Managed {
             };
             self.inbox.publish(Some(Ok(ReceivedBuf { buf, imm })));
         }
-        if replenish {
-            self.refill(cx, qp)?;
-        }
-        Ok(())
+        Ok(flushed)
     }
 
     pub(super) fn fail(&self, error: Error) {

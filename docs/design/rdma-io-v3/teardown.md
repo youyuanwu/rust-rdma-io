@@ -105,7 +105,7 @@ writes a free receive entry without checking the kernel QP state, while
 is tied to state transitions. The driver finishes the turn's managed
 reposts before disconnecting any local QP, independent of route iteration
 order. This does not serialize a remote peer's disconnect or prove that
-an outstanding WR has terminated.
+another outstanding WR has terminated.
 
 1. **Graceful phase.** Stop new application sends, keep receive and control
    progress running, and drain accepted sends. Allow the external runtime
@@ -137,6 +137,33 @@ The [disconnect manual](https://man7.org/linux/man-pages/man3/rdma_disconnect.3.
 describes a flush, but [rdma-core's shutdown path](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/librdmacm/cma.c#L2026-L2059)
 requests `ERR` for IB transport and `SQD` (send queue drain) for iWARP.
 Do not treat CM disconnect as a synchronous drain on either.
+
+### Disconnect reconciliation
+
+CM, completion queues and device events do not share an observation
+order. The [driver](../../../rdma-io/src/v3/driver.rs) distinguishes
+observations from the terminal reason reported to the application:
+
+| Route phase | Behavior |
+|---|---|
+| `Active` | Collect managed receives in post order. On graceful close, drain accepted sends before initiating disconnect. |
+| `AwaitingCm` | After an unexpected managed receive flush on an established connection, or after initiating local disconnect, stop admission and reposts. Continue polling CM, CQs and device events. |
+| `CmEnded` | A CM event arrived, possibly before any flush. Check for faults in the current driver turn before publishing the outcome. |
+| `Draining` | After posting calls quiesce and ERR is requested, reap remaining WRs without waiting for another CM event. Retire the route when drained. |
+
+`DriverBuilder::disconnect_timeout` bounds each CM wait (default five
+seconds). Additional flushes do not restart it. A disconnect observed before
+the deadline is processed takes precedence over the timer. An unexplained
+flush times out as `QpFailure`; a missing response to local disconnect
+times out as `CmFailure`. Neither is a clean close. The timer does not
+bound the preceding graceful send drain or prove DMA has stopped.
+
+Abort bypasses the CM wait. A confirmed QP, CQ or device failure does not
+wait for CM either. Once published, the first terminal reason is immutable.
+Closure notification and route retirement are separate: on usable CQs,
+keep collecting successful managed receives through the final drain.
+Flushed receive slots never become messages. Explicit operation tickets
+still report their own completion status.
 
 ## Why destruction alone is insufficient evidence
 

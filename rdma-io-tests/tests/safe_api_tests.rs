@@ -460,6 +460,23 @@ async fn run_v3_modes(
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_managed_disconnect_preserves_final_message() {
+    use rdma_io::v3::CloseReason;
+
+    run_v3_modes(async |handle, progress| {
+        let (sender, receiver) = managed_pair(&handle, 2, 2).await;
+        let buf = RegisteredBuf::register(sender.pd(), b"last".to_vec()).unwrap();
+        sender.send(buf).await.0.unwrap();
+        sender.close().await.unwrap();
+        assert_eq!(receiver.closed().await, CloseReason::PeerDisconnected);
+        assert_eq!(receiver.recv().await.unwrap().as_slice(), b"last");
+        assert!(receiver.recv().await.is_err());
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_immediate_messages_and_doorbells() {
     use rdma_io::Error;
     use rdma_io::v3::{PostError, RecvEvent, RemoteAccess, op};

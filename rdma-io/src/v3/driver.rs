@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
+use futures::future::BoxFuture;
 
 use super::cm::{Connection, Resolving, Source, VerbsQp};
 use super::completion::{
@@ -52,6 +53,7 @@ impl RdmaDriver {
         DriverBuilder {
             reactor: (),
             mode: CompletionMode::default(),
+            disconnect_timeout: Duration::from_secs(5),
             abort_timeout: Duration::from_secs(5),
         }
     }
@@ -66,6 +68,7 @@ impl RdmaDriver {
 pub struct DriverBuilder<R> {
     reactor: R,
     mode: CompletionMode,
+    disconnect_timeout: Duration,
     abort_timeout: Duration,
 }
 
@@ -74,12 +77,21 @@ impl<R> DriverBuilder<R> {
         DriverBuilder {
             reactor,
             mode: self.mode,
+            disconnect_timeout: self.disconnect_timeout,
             abort_timeout: self.abort_timeout,
         }
     }
 
     pub fn completion_mode(mut self, mode: CompletionMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Bound the per-QP wait for a CM event after a local disconnect or
+    /// unexpected managed receive flush. Defaults to five seconds. This
+    /// does not bound graceful send draining or authorize DMA buffer reuse.
+    pub fn disconnect_timeout(mut self, timeout: Duration) -> Self {
+        self.disconnect_timeout = timeout;
         self
     }
 
@@ -132,6 +144,7 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
             resolving: Vec::new(),
             routes: HashMap::new(),
             quarantined: false,
+            disconnect_timeout: self.disconnect_timeout,
             abort_timeout: self.abort_timeout,
             abort_timer: None,
             expired: false,
@@ -394,8 +407,9 @@ struct Progress<R: Reactor> {
     resolving: Vec<(Resolving<R::Notifier>, Setup)>,
     routes: HashMap<u32, Route<R::Notifier>>,
     quarantined: bool,
+    disconnect_timeout: Duration,
     abort_timeout: Duration,
-    abort_timer: Option<futures::future::BoxFuture<'static, ()>>,
+    abort_timer: Option<BoxFuture<'static, ()>>,
     expired: bool,
     rx: mpsc::UnboundedReceiver<Control>,
     shutdown: Arc<AtomicU8>,
@@ -409,10 +423,48 @@ struct Route<N> {
     cm: Option<Connection<N>>,
     receives: Option<Box<Managed>>,
     life: Arc<Lifecycle>,
-    flushing: bool,
+    phase: RoutePhase,
+}
+
+enum RoutePhase {
+    Active,
+    AwaitingCm {
+        deadline: BoxFuture<'static, ()>,
+        on_timeout: CloseReason,
+    },
+    // Defer publication until this turn's CQ and device faults are known.
+    CmEnded(CloseReason),
+    Draining,
 }
 
 impl<N> Route<N> {
+    fn poll_request(&mut self, cx: &mut Context<'_>, shutdown: &AtomicU8) -> Poll<u8> {
+        let local = self.life.request.load(Ordering::Acquire);
+        if local == ABORT {
+            return Poll::Ready(ABORT);
+        }
+        let request = shutdown.load(Ordering::Acquire).max(local);
+        let reason = match &mut self.phase {
+            _ if request == ABORT => CloseReason::LocalAbort,
+            RoutePhase::Active | RoutePhase::Draining => return Poll::Ready(request),
+            RoutePhase::CmEnded(reason) => *reason,
+            RoutePhase::AwaitingCm {
+                deadline,
+                on_timeout,
+            } => {
+                std::task::ready!(deadline.as_mut().poll(cx));
+                tracing::error!(
+                    number = self.submitter.registry.qp_num(),
+                    reason = ?on_timeout,
+                    "timed out waiting for CM disconnect"
+                );
+                *on_timeout
+            }
+        };
+        self.terminate(reason);
+        Poll::Ready(ABORT)
+    }
+
     fn terminate(&self, reason: CloseReason) {
         self.submitter.stop();
         self.life.request.store(ABORT, Ordering::Release);
@@ -523,7 +575,7 @@ impl<R: Reactor> Progress<R> {
                 cm,
                 receives: None,
                 life,
-                flushing: false,
+                phase: RoutePhase::Active,
             },
         );
         Ok(endpoint)
@@ -721,14 +773,10 @@ impl<R: Reactor> Progress<R> {
                     self.events.device_removed();
                     return Poll::Ready(Err(Error::ConnectionFault("CM device removed")));
                 }
-                let reason = if reason == CloseReason::LocalClose
-                    && self.shutdown.load(Ordering::Acquire) == ABORT
-                {
-                    CloseReason::LocalAbort
-                } else {
-                    reason
-                };
-                route.terminate(reason);
+                if !matches!(route.phase, RoutePhase::Draining) {
+                    route.submitter.stop();
+                    route.phase = RoutePhase::CmEnded(reason);
+                }
                 if let Some(fd) = &mut route.fd {
                     fd.recheck();
                 }
@@ -789,9 +837,36 @@ impl<R: Reactor> Progress<R> {
                 retired.push(number);
                 continue;
             }
-            let request = shutdown.max(route.life.request.load(Ordering::Acquire));
+            if let Some(pool) = &mut route.receives {
+                match pool.collect() {
+                    Ok(true) if matches!(route.phase, RoutePhase::Active) => {
+                        // No more posts, even while CM and CQ observations
+                        // disagree. Continue collecting already posted receives.
+                        route.submitter.stop();
+                        if route.cm.as_ref().is_some_and(Connection::established) {
+                            route.phase = RoutePhase::AwaitingCm {
+                                deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
+                                on_timeout: CloseReason::QpFailure,
+                            };
+                        } else {
+                            route.terminate(CloseReason::QpFailure);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::error!(number, %error, "managed receive failed");
+                        pool.fail(error);
+                        route.receives = None;
+                        route.terminate(CloseReason::QpFailure);
+                    }
+                }
+            }
+            let Poll::Ready(request) = route.poll_request(cx, &self.shutdown) else {
+                continue;
+            };
             let graceful = request == GRACEFUL;
-            let quiesced = if request == RUNNING || route.flushing {
+            let draining = matches!(route.phase, RoutePhase::Draining);
+            let quiesced = if request == RUNNING || draining {
                 false
             } else {
                 match route.quiesce(cx, graceful) {
@@ -807,28 +882,19 @@ impl<R: Reactor> Progress<R> {
             };
             // The peer may need another receive before it can make progress
             // on our accepted sends. Keep reposting until the send drain ends.
-            let replenish = request == RUNNING || (graceful && !quiesced && !route.flushing);
-            if let Some(pool) = &mut route.receives
-                && let Err(error) = pool.progress(cx, &route.submitter, replenish)
+            let replenish = request == RUNNING || (graceful && !quiesced && !draining);
+            if replenish
+                && let Some(pool) = &mut route.receives
+                && let Err(error) = pool.refill(cx, &route.submitter)
             {
-                if request == ABORT {
-                    tracing::debug!(number, %error, "managed receive ended during teardown");
-                } else {
-                    tracing::error!(number, %error, "managed receive failed");
-                    pool.fail(error);
-                    route.terminate(CloseReason::QpFailure);
-                    route.receives = None;
-                    more = true;
-                    continue;
-                }
-            }
-            if request == RUNNING {
+                tracing::error!(number, %error, "managed receive repost failed");
+                pool.fail(error);
+                route.receives = None;
+                route.terminate(CloseReason::QpFailure);
+                more = true;
                 continue;
             }
-            if !graceful {
-                route.terminate(CloseReason::LocalAbort);
-            }
-            if quiesced || route.flushing {
+            if quiesced || draining {
                 closing.push((number, route, graceful));
             }
         }
@@ -839,12 +905,20 @@ impl<R: Reactor> Progress<R> {
         let mut uncertain = 0;
         for (number, route, graceful) in closing {
             let registry = &route.submitter.registry;
-            if !route.flushing {
+            let draining = matches!(route.phase, RoutePhase::Draining);
+            if !draining {
                 // Keep managed tickets through retirement. A successful
                 // receive can still be behind another QP's batch on the CQ.
                 if let Some(cm) = &mut route.cm {
                     match cm.disconnect(graceful) {
-                        Ok(true) => continue,
+                        Ok(true) => {
+                            route.phase = RoutePhase::AwaitingCm {
+                                deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
+                                on_timeout: CloseReason::CmFailure,
+                            };
+                            more = true;
+                            continue;
+                        }
                         Ok(false) => {}
                         Err(error) => {
                             tracing::warn!(number, %error, "CM disconnect failed");
@@ -861,11 +935,11 @@ impl<R: Reactor> Progress<R> {
                 };
                 driver.retire(number)?;
                 retired.push(number);
-            } else if route.flushing && shutdown != RUNNING && registry.only_uncertain() {
+            } else if draining && shutdown != RUNNING && registry.only_uncertain() {
                 // ERR cannot flush a WR the provider never accepted. Continue
                 // routing late completions while other QPs finish draining.
                 uncertain += 1;
-            } else if !route.flushing {
+            } else if !draining {
                 if let Err(error) = route.submitter.qp.to_error() {
                     tracing::error!(number, %error, "quarantining QP after failed ERR transition");
                     route.terminate(CloseReason::QpFailure);
@@ -873,7 +947,7 @@ impl<R: Reactor> Progress<R> {
                     retired.push(number);
                     continue;
                 }
-                route.flushing = true;
+                route.phase = RoutePhase::Draining;
                 if let Some(fd) = &mut route.fd {
                     fd.recheck();
                 }
@@ -937,6 +1011,140 @@ mod tests {
     impl Wake for Signal {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Release);
+        }
+    }
+
+    // A simulated removal affects every driver on the same librdmacm context.
+    #[cfg(feature = "tokio")]
+    static CM_REMOVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[cfg(feature = "tokio")]
+    fn cm_fixture(device: &device::Context) -> (Arc<device::Context>, SocketAddr) {
+        let ctx = crate::cm::RdmaCmDeviceList::new()
+            .unwrap()
+            .context_by_name(device.device_name().unwrap())
+            .unwrap();
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("8.8.8.8:80").unwrap();
+        (ctx, socket.local_addr().unwrap())
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn managed_disconnect_stops_admission_and_waits_for_a_cause() {
+        use crate::v3::{RdmaBuf, RegisteredBuf, TokioReactor, op};
+
+        let device = require_rdma_device!(rxe);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+            for expected in [
+                CloseReason::PeerDisconnected,
+                CloseReason::QpFailure,
+                CloseReason::CmFailure,
+                CloseReason::LocalAbort,
+                CloseReason::DeviceFailure,
+            ] {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let expect_timeout =
+                        matches!(expected, CloseReason::QpFailure | CloseReason::CmFailure);
+                    let timeout = if expect_timeout {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    let (handle, mut state) = RdmaDriver::builder()
+                        .reactor(TokioReactor)
+                        .completion_mode(mode)
+                        .disconnect_timeout(timeout)
+                        .build_progress(ctx.clone())
+                        .unwrap();
+                    let setup = async {
+                        let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                        let config = PoolConfig {
+                            buffer_size: 8,
+                            buffer_count: 2,
+                        };
+                        let (sender, receiver) = tokio::try_join!(
+                            handle.connect(listener.local_addr()),
+                            listener.accept_with_receive_pool(config)
+                        )
+                        .unwrap();
+                        let data = RegisteredBuf::register(sender.pd(), vec![42]).unwrap();
+                        sender.send(data).await.0.unwrap();
+                        (sender, receiver)
+                    };
+                    let (sender, receiver) = tokio::select! {
+                        exit = poll_fn(|cx| state.poll(cx)) => panic!("setup: {exit:?}"),
+                        pair = setup => pair,
+                    };
+
+                    let started = tokio::time::Instant::now();
+                    let number = *state
+                        .routes
+                        .iter()
+                        .find(|(_, r)| r.receives.is_some())
+                        .unwrap()
+                        .0;
+                    if expected == CloseReason::CmFailure {
+                        assert!(receiver.close().now_or_never().is_none());
+                    } else {
+                        // Flush real posted receives without a CM disconnect.
+                        let route = state.routes.get_mut(&number).unwrap();
+                        route.submitter.qp.to_error().unwrap();
+                        if let Some(fd) = &mut route.fd {
+                            fd.recheck();
+                        }
+                    }
+                    poll_fn(|cx| {
+                        assert!(state.poll(cx).is_pending());
+                        assert_eq!(receiver.close_reason(), None);
+                        if matches!(state.routes[&number].phase, RoutePhase::AwaitingCm { .. }) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    let buf = RegisteredBuf::register(receiver.pd(), vec![0]).unwrap();
+                    assert!(matches!(
+                        receiver.try_submit(op::Send::new(buf)),
+                        Err(crate::v3::PostError::Rejected(..))
+                    ));
+                    assert!(receiver.closed().now_or_never().is_none());
+                    // Withhold the local disconnect event until the deadline.
+                    let _withheld = (expected == CloseReason::CmFailure)
+                        .then(|| state.routes.get_mut(&number).unwrap().cm.take().unwrap());
+                    match expected {
+                        CloseReason::PeerDisconnected => {
+                            assert!(sender.close().now_or_never().is_none())
+                        }
+                        CloseReason::LocalAbort => handle.abort(),
+                        CloseReason::DeviceFailure => state.events.device_removed(),
+                        CloseReason::QpFailure | CloseReason::CmFailure => {}
+                        _ => unreachable!(),
+                    }
+                    tokio::select! {
+                        exit = poll_fn(|cx| state.poll(cx)) => {
+                            assert_eq!(exit.is_err(), expected == CloseReason::DeviceFailure);
+                        }
+                        reason = receiver.closed() => {
+                            assert_eq!(reason, expected);
+                            handle.abort();
+                            poll_fn(|cx| state.poll(cx)).await.unwrap();
+                        }
+                    }
+                    drop(state);
+                    assert_eq!(receiver.close_reason(), Some(expected));
+                    if expect_timeout {
+                        assert!(started.elapsed() >= timeout);
+                    }
+                    assert_eq!(receiver.recv().await.unwrap().as_slice(), &[42]);
+                    assert!(receiver.recv().await.is_err());
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{mode:?} {expected:?} reconciliation timed out"));
+            }
         }
     }
 
@@ -1042,25 +1250,19 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test_log::test(tokio::test(flavor = "current_thread"))]
     async fn removed_device_releases_cm_id_without_returning_unresolved_inputs() {
-        use crate::cm::RdmaCmDeviceList;
         use crate::v3::{TokioReactor, op::tests::Probe};
         use crate::wc::WorkCompletion;
-        use std::net::UdpSocket;
 
         let device = require_rdma_device!(rxe);
-        let ctx = RdmaCmDeviceList::new()
-            .unwrap()
-            .context_by_name(device.device_name().unwrap())
-            .unwrap();
-        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-        socket.connect("8.8.8.8:80").unwrap();
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
         let (handle, mut state) = RdmaDriver::builder()
             .reactor(TokioReactor)
             .build_progress(ctx)
             .unwrap();
         let prepared = tokio::select! {
             exit = poll_fn(|cx| state.poll(cx)) => panic!("premature driver exit: {exit:?}"),
-            result = handle.prepare_connect(socket.local_addr().unwrap()) => result.unwrap(),
+            result = handle.prepare_connect(addr) => result.unwrap(),
             _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("route setup timed out"),
         };
         let target = &prepared.0.submitter;

@@ -48,7 +48,7 @@ control work and yields to the runtime so application tasks can run.
 
 ## FD readiness and runtime adapters
 
-Abstract **fd registration, readiness and the forced-drain timer**, not the
+Abstract **fd registration, readiness and timers**, not the
 whole runtime. The application owns task spawning, grace periods and thread placement. The
 reactor tells the driver when a descriptor may be readable; the RDMA code
 owns event retrieval, acknowledgement and CQ arming.
@@ -67,9 +67,10 @@ The [reactor contract](../../../rdma-io/src/v3/reactor.rs) requires no
 runtime feature. `Reactor::register` takes a nonblocking `BorrowedFd` and
 returns an `FdNotifier`. The channel retains its fd; the adapter owns its
 registration and any duplicate descriptor, never the original.
-`Reactor::sleep` supplies a cancellable timer future for the driver-wide
-abort deadline. It is created only if forced draining still has work after
-the first pass. Enable both I/O and time on a custom Tokio runtime.
+`Reactor::sleep` supplies cancellable timers for [per-QP disconnect
+reconciliation](teardown.md#disconnect-reconciliation) and driver-wide
+abort. The abort timer is created only if forced draining still has work
+after the first pass. Enable both I/O and time on a custom Tokio runtime.
 
 `FdNotifier::poll_read` takes a task context and a nonblocking event-read
 callback. A successful read leaves readiness intact for other queued events.
@@ -182,13 +183,17 @@ each session independently rather than racing every operation against failure.
 
 | API | Meaning |
 |---|---|
-| `qp.closed().await -> CloseReason` | Wait until the QP is no longer usable, or return immediately if already closed. |
+| `qp.closed().await -> CloseReason` | Wait for the first confirmed terminal reason, or return it immediately if already known. |
 | `qp.close_reason() -> Option<CloseReason>` | Inspect the same reason without waiting or consuming it. |
 
 Neither method initiates shutdown. Store the first terminal reason in shared
 QP state and distinguish normal local close, local abort, peer disconnect,
 QP failure, CQ failure, device failure and driver exit. A graceful close
 request alone is not terminal. An operation error alone need not close the QP.
+An unexplained managed receive flush closes admission immediately, but
+`close_reason()` can still be `None` during the bounded wait for CM.
+Conversely, an observed reason does not mean the receive inbox is empty.
+Continue consuming `recv()` or `receives()` to drain successful messages.
 
 On termination, stop admission and publish the reason before waking all
 observers, without waiting for DMA reclamation. Each waiter registers and
