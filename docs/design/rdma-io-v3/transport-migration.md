@@ -2,8 +2,9 @@
 
 [v3 overview](README.md) | [Operations](operations.md) | [Registered buffers](registered-buffers.md)
 
-**Preserve the wire format only.** Rewrite Send/Recv, credit ring and read
-ring directly on the v3 operation API. Do not wrap the old transports or
+**Preserve all three wire formats and the [read-ring algorithm](ring-streams.md#read-ring-fast-path).**
+Rewrite Send/Recv, credit ring and read ring directly on the v3 operation
+API. Do not wrap the old transports or
 require implementations of `Transport` or `TransportBuilder`. The v1 Rust
 API, configuration, polling conventions, buffer indices, internal code and
 consumer adapters can all be discarded. No compatibility layer or parallel
@@ -33,9 +34,9 @@ Callers needing individual SEND messages can use the v3 QP directly.
 Each stream owns its protocol state, flow control and progress. Share
 concrete helpers where behavior matches, such as a partial-read cursor,
 gathering vectored writes into registered buffers or computing ring padding.
-Protocol-specific owned or zero-copy methods need not share a trait. In
-particular, a ring notification alone does not establish [exclusive access
-to the announced bytes](open-questions.md#remote-memory-ownership).
+Plain SEND/RECV can transfer owned receive leases. Both rings instead
+[copy directly into the caller's buffer](ring-streams.md#receive-copy-boundary);
+they never lend remotely writable storage to the application.
 
 ## Send/Recv stream
 
@@ -106,29 +107,33 @@ message. The next data starts at offset zero.
   of released slots modulo 2^32, not a delta.
 - **Read ring:** publish the receive head as a native-endian `u32` byte
   offset at the advertised head address. The sender refreshes it with a
-  four-byte RDMA READ, not a credit message.
+  four-byte RDMA READ, not a credit message. Keep payloads on the pipelined
+  WRITE_WITH_IMM path. The receiver does not pull payloads with RDMA READ.
 
 ## Build directly on v3
 
+The [ring stream design](ring-streams.md) specifies setup, flow control,
+ownership and release requirements for both rings.
 The transport library uses the same public v3 API as a direct RDMA caller.
 The driver owns submission capacity, WR IDs, CQ dispatch and DMA lifetimes.
 It delivers a receive event but does not know whether its immediate value
 means a credit, a doorbell or padding. The transport interprets that event
-and drives the next protocol operation. [How to schedule protocol progress](open-questions.md#transport-progress)
-is a transport decision, independent of the caller-spawned RDMA driver.
+and drives the next protocol operation. [Ring protocol progress](ring-streams.md#protocol-progress)
+is independent of the caller-spawned RDMA driver.
 
 1. **Setup.** On both the connecting and accepting side, check the routed
    device's [capabilities](resources.md#capabilities-and-admission) and
    [pre-post receives](operations.md#typed-submission) before connect/accept.
-   For rings, receive the token first, then post doorbells. Export only the
+   For rings, post the token receive first, then post doorbells before
+   the handshake. Process the token before any doorbells. Export only the
    intended ranges through bound windows or dedicated registrations.
    Validate peer tokens before use. Keep exports alive until peer access
    has stopped; [safe revocation is still open](open-questions.md#remote-memory-ownership).
 2. **Data.** Use registered leases for Send/Recv and disjoint ranges for
    concurrent ring writes. Distinguish messages from remote-write doorbells
-   via [`RecvEvent`](operations.md). Validate announced ranges and establish
-   exclusive access before lending bytes to the application. Reposting a
-   doorbell does not release the ring payload.
+   via [`RecvEvent`](operations.md). Validate announced ranges and track
+   partial reads by offset. Reposting a doorbell does not release the ring
+   payload; copying out its last byte marks it consumed.
 3. **Progress.** Account for padding and data when wrapping. Keep receiving
    and allow control work to progress even when writes are blocked. Return
    credits or advance the head only for a contiguous released prefix. Local

@@ -40,8 +40,9 @@ implementation or hardware test results. Each blocker applies to the layer named
   [Disjoint reservations](transport-migration.md#build-directly-on-v3) do not
   guarantee posting order. If the second reservation arrives first, advancing
   the head by arrival order can free the first range prematurely. Serialize
-  data and padding posts in reservation order on one QP. Test by pausing the
-  first writer and attempting to overtake it, including across wraparound.
+  data and padding posts in reservation order on one QP. Verify the
+  [single-writer design](ring-streams.md#ordered-writes-and-wrap) by pausing
+  the first writer and attempting to overtake it, including across wraparound.
 - [x] **Symmetric forwarding with tiny pools.** Keep forwarding policy
   outside the core. The [managed receive tests](registered-buffers.md#provided-receive-buffers)
   cover one spare receive for in-place forwarding and a copy-and-release
@@ -60,11 +61,16 @@ implementation or hardware test results. Each blocker applies to the layer named
 - [x] **Direct MR failure paths.** [Regression tests](teardown.md#verification-before-enabling-safe-reclamation)
   cover a READ after deregistration, an interrupted acknowledgement and
   retention after a failed release. These do not prove safe automatic reuse.
-- [ ] Before enabling safe reuse, establish a verifiable peer drain and
-  revocation protocol, including how to prevent reuse of stale keys.
+- [ ] Replace the two unsafe public reclaim methods with
+  [library-verified release](teardown.md#safe-public-reclamation). Prevent
+  reuse through stale keys even if the peer falsely acknowledges release.
   A future `BoundWindow` must also account for cancelled binds and invalidations.
-- [ ] Define how a ring consumer can read a subrange without a concurrent
-  peer overwrite. An arrival notification alone cannot authorize a borrow.
+- [ ] Verify the [raw-storage copy-out primitive](ring-streams.md#receive-copy-boundary)
+  under concurrent device writes without a source slice, extra staging
+  buffer or per-read syscall. Check registration lifetime during a racing
+  release separately from the safety of the copy itself.
+- [ ] Establish which providers and platforms guarantee coherent, untorn
+  four-byte head reads during CPU updates before enabling read ring.
 
 ## Ordering and progress
 
@@ -87,14 +93,12 @@ implementation or hardware test results. Each blocker applies to the layer named
 
 ## Transport progress
 
-- [ ] Decide how the transport drives credits, doorbell reposts and head
-  reads while application I/O is blocked. Compare an explicitly spawned
-  protocol task with cooperative progress from the transport's own futures.
-  Test simultaneous bidirectional writes and wrap padding followed by data.
-  Neither approach should require the core to interpret protocol messages.
-- [ ] Define how peers choose compatible receive budgets without adding
-  fields to the [wire format](transport-migration.md#wire-contract). Test
-  asymmetric queue depths and message sizes on SIW, RXE and MANA where supported.
+- [ ] Validate [caller-driven protocol progress](ring-streams.md#protocol-progress)
+  with blocked application I/O, simultaneous bidirectional writes, wrap
+  padding and control traffic under send-queue pressure.
+- [ ] Check the [per-direction receive budgets](ring-streams.md#setup-and-receive-budgets)
+  with asymmetric depths and message sizes on supported providers. Test
+  setup rejection on iWARP without adding fields to the wire format.
 
 ## Terminal failure and cancellation
 

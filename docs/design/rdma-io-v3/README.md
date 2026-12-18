@@ -25,14 +25,22 @@ unpublished export frees it normally. `qp.read` and
 a peer receive. On InfiniBand/RoCE, `qp.send_with_imm` and
 `qp.write_with_imm` deliver [immediate data](operations.md#immediate-data)
 through a peer receive. The first [concrete byte stream](transport-migration.md#sendrecv-stream),
-`rdma_io::v3::stream::SendRecvStream`, uses only this public API. Both ring
-rewrites are pending.
+`rdma_io::v3::stream::SendRecvStream`, uses only this public API.
+The [ring module](../../../rdma-io/src/v3/stream/ring/mod.rs) provides
+wire codecs and flow-control state. The [live ring streams](ring-streams.md)
+still require verified concurrent copy and reclamation support.
 
 ## Library boundary
 
 **`rdma_io::v3` is a general-purpose async RDMA library.** Applications can
 use it directly or through a transport library built on its public API.
 The first three protocols exercise the API; they do not define its limits.
+
+**Public v3 APIs must be safe Rust.** This includes connection setup,
+stream I/O, remote memory and teardown. The implementation must enforce
+memory safety even if a peer violates the protocol. Keep `unsafe` inside
+the library. The two existing [export reclaim methods](teardown.md#safe-public-reclamation)
+are a gap in the current implementation, not a precedent for new APIs.
 
 ```text
 Application using a transport          Application using RDMA directly
@@ -203,6 +211,7 @@ Verbs                post work           dispatch completions
 | [Operation ownership](operation-ownership.md) | How do the ticket and driver share an `Arc`-backed operation cell? |
 | [Shutdown and DMA reclamation](teardown.md#shutdown-api) | How do close, abort and last-handle drop affect in-flight work? |
 | [Protocol rewrites](transport-migration.md) | How do the three concrete streams implement standard I/O traits and preserve their wire formats? |
+| [Ring streams](ring-streams.md) | When may the peer reuse bytes, how do controls progress and what permits reclaiming a grant? |
 | [Registered buffers](registered-buffers.md) | How can applications encode, receive and forward data without staging copies? |
 | [Resource limits and failures](resources.md) | Which limits apply, when is capacity returned, and who sees an error? |
 | [Completion modes](completion-modes.md) | What changes between fd, busy-poll and a future hybrid mode? |
@@ -219,10 +228,11 @@ Verbs                post work           dispatch completions
    without constructing a transport. Resolve safety and progress for each
    operation before exposing it, not every [open question](open-questions.md)
    before starting the core.
-2. **Transport library.** Build Send/Recv on the public core, then add the
-   primitives needed for the rings: immediate data, typed receive events,
-   staged setup and scoped remote access. Rewrite both rings subject to the
-   [wire contract](transport-migration.md#wire-contract), not v1 API compatibility.
+2. **Transport library.** After Send/Recv, validate the [ring accounting
+   and safety gates](ring-streams.md#safety-and-release-gates). Build credit
+   ring before read ring. Preserve the [wire contract](transport-migration.md#wire-contract)
+   and the [read-ring fast path](ring-streams.md#read-ring-fast-path), not
+   v1 Rust API compatibility.
 3. **Further RDMA capabilities.** Evaluate atomics, explicit invalidation,
    other QP types and performance extensions on their own merits. They need
    not be used by a transport to belong in the core.

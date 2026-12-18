@@ -676,6 +676,99 @@ async fn safe_v3_stream_setup_and_abort() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_ring_wire_and_credit_return() {
+    use rdma_io::v3::stream::ring::{
+        CreditWindow, ReceiveRing, decode_credit_token, encode_credit_token,
+    };
+    use rdma_io::v3::{RecvEvent, RemoteAccess, RemoteRegion, op};
+
+    rdma_io_tests::require_no_iwarp!();
+    run_v3_modes(async |handle, progress| {
+        let (writer, owner) = explicit_pair(&handle).await;
+        // A controlled raw peer: no local payload access until the sole
+        // writer has completed all WRs and the registration is gone.
+        let mut bytes = [0; 16];
+        let mr = owner
+            .pd()
+            .reg_mr(
+                &mut bytes,
+                AccessFlags::LOCAL_WRITE | AccessFlags::REMOTE_WRITE,
+            )
+            .unwrap();
+        let remote = RemoteRegion::new(
+            mr.addr() as u64,
+            mr.rkey(),
+            mr.length(),
+            RemoteAccess::Write,
+        )
+        .unwrap();
+        let token = encode_credit_token(remote).unwrap();
+        let send = RegisteredBuf::register(owner.pd(), token.to_vec()).unwrap();
+        let dst = RegisteredBuf::register(writer.pd(), vec![0; 20]).unwrap();
+        let receive = writer.try_submit(op::Recv::new(dst)).unwrap();
+        owner.send(send).await.0.unwrap();
+        let (event, token) = receive.await;
+        assert_eq!(event.unwrap(), RecvEvent::Message { len: 20, imm: None });
+        let target = decode_credit_token(token.as_slice()).unwrap();
+        let mut tx = CreditWindow::new(target.capacity(), 2).unwrap();
+        let mut rx = ReceiveRing::credit(mr.length(), 2).unwrap();
+        let mut posted = Vec::new();
+        let mut receives = Vec::new();
+        for data in [b"first".as_slice(), b"second"] {
+            let slot = RegisteredBuf::register(owner.pd(), vec![0]).unwrap();
+            receives.push(owner.try_submit(op::Recv::new(slot)).unwrap());
+            tx.try_write(data.len(), |wr| {
+                let buf = RegisteredBuf::register(writer.pd(), data.to_vec())?;
+                let write = op::Write::with_imm(buf, target, wr.offset(), wr.immediate());
+                posted.push(writer.try_submit(write).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        }
+        for ticket in posted {
+            ticket.await.0.unwrap();
+        }
+        let mut replacements = Vec::new();
+        for ticket in receives {
+            let (event, slot) = ticket.await;
+            let id = rx.on_write(event.unwrap()).unwrap();
+            replacements.push(owner.try_submit(op::Recv::new(slot)).unwrap());
+            rx.reposted(id).unwrap();
+        }
+        assert_eq!(rx.credits(), 0);
+        drop(mr);
+        let mut output = [0; 11];
+        let mut filled = 0;
+        while filled < output.len() {
+            filled += rx
+                .read_into(&mut output[filled..], |offset, dst| {
+                    dst.copy_from_slice(&bytes[offset..offset + dst.len()]);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(&output, b"firstsecond");
+        let ack = writer.try_submit(op::Recv::new(token)).unwrap();
+        owner.send_with_imm((), rx.credits()).await.0.unwrap();
+        let event = ack.await.0.unwrap();
+        assert_eq!(
+            event,
+            RecvEvent::Message {
+                len: 0,
+                imm: Some(2)
+            }
+        );
+        tx.on_credit(event).unwrap();
+        drop(replacements);
+        owner.close().await.unwrap();
+        writer.closed().await;
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_immediate_messages_and_doorbells() {
     use rdma_io::Error;
     use rdma_io::v3::{PostError, RecvEvent, RemoteAccess, op};

@@ -1,0 +1,170 @@
+use std::collections::VecDeque;
+
+use super::{
+    RingWrite,
+    wire::{check_capacity, check_credit_window},
+};
+use crate::v3::RecvEvent;
+use crate::{Error, Result};
+
+/// Sequence in one receive ring, independent of offset reuse and wire rollover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordId(u64);
+
+struct Record {
+    remaining: u16,
+    span: u16,
+    reposted: bool,
+}
+
+/// Ordered receive metadata only. Never contains a pointer or slice into
+/// remotely writable storage.
+pub struct ReceiveRing {
+    capacity: usize,
+    limit: usize,
+    window: usize,
+    head: usize,
+    used: usize,
+    released: u64,
+    records: VecDeque<Record>,
+    next_read: usize,
+    cursor: usize,
+}
+
+impl ReceiveRing {
+    /// `window` is the agreed inbound credit count, not the total RQ depth.
+    pub fn credit(capacity: usize, window: usize) -> Result<Self> {
+        check_credit_window(capacity, window)?;
+        Ok(Self::new(capacity, capacity, window))
+    }
+
+    /// The read ring leaves a one-byte gap. Doorbell depth limits the
+    /// posting pipeline, not the number of unread records.
+    pub fn read(capacity: usize) -> Result<Self> {
+        check_capacity(capacity, 1)?;
+        Ok(Self::new(capacity, capacity - 1, capacity - 1))
+    }
+
+    fn new(capacity: usize, limit: usize, window: usize) -> Self {
+        Self {
+            capacity,
+            limit,
+            window,
+            head: 0,
+            used: 0,
+            released: 0,
+            records: VecDeque::with_capacity(window),
+            next_read: 0,
+            cursor: 0,
+        }
+    }
+
+    /// Validate an explicit RECV completion in posting order. Repost its
+    /// notification buffer independently of any application read.
+    pub fn on_write(&mut self, event: RecvEvent) -> Result<RecordId> {
+        let RecvEvent::RemoteWrite { len, imm } = event else {
+            return Err(Error::ConnectionFault("expected a ring WRITE_WITH_IMM"));
+        };
+        let write = RingWrite {
+            offset: (imm >> 16) as usize,
+            len: (imm & 0xffff) as usize,
+        };
+        if write.offset != (self.head + self.used) % self.capacity
+            || write.len != len
+            || len > self.capacity - write.offset
+            || (len == 0 && write.offset == 0)
+        {
+            return Err(Error::ConnectionFault("invalid ring doorbell"));
+        }
+        let span = write.span(self.capacity);
+        if span > self.limit - self.used || self.records.len() == self.window {
+            return Err(Error::ConnectionFault("ring receive window exceeded"));
+        }
+        let seq = self
+            .released
+            .checked_add(self.records.len() as u64 + 1)
+            .ok_or(Error::ConnectionFault("ring sequence exhausted"))?;
+        self.records.push_back(Record {
+            remaining: write.len as u16,
+            span: u16::try_from(span).expect("bounded ring span"),
+            reposted: false,
+        });
+        self.used += span;
+        self.skip_padding();
+        Ok(RecordId(seq))
+    }
+
+    /// Confirm that a replacement RECV was actually posted for this record.
+    pub fn reposted(&mut self, id: RecordId) -> Result<()> {
+        let record =
+            id.0.checked_sub(self.released)
+                .and_then(|distance| distance.checked_sub(1))
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| self.records.get_mut(index))
+                .filter(|r| !r.reposted)
+                .ok_or_else(|| Error::InvalidArg("stale or duplicate ring repost".into()))?;
+        record.reposted = true;
+        self.release_prefix();
+        Ok(())
+    }
+
+    /// Copy one validated prefix directly into the caller's private buffer.
+    /// `copy` must fill the entire destination on success. An error leaves
+    /// the cursor and returned capacity unchanged. No data is `WouldBlock`,
+    /// not EOF; connection termination is observed separately.
+    pub fn read_into(
+        &mut self,
+        dst: &mut [u8],
+        copy: impl FnOnce(usize, &mut [u8]) -> Result<()>,
+    ) -> Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let record = self
+            .records
+            .get_mut(self.next_read)
+            .ok_or(Error::WouldBlock)?;
+        let n = dst.len().min(usize::from(record.remaining));
+        copy(self.cursor, &mut dst[..n])?;
+        self.cursor = (self.cursor + n) % self.capacity;
+        record.remaining -= n as u16;
+        if record.remaining == 0 {
+            self.next_read += 1;
+            self.skip_padding();
+            self.release_prefix();
+        }
+        Ok(n)
+    }
+
+    fn skip_padding(&mut self) {
+        while self
+            .records
+            .get(self.next_read)
+            .is_some_and(|r| r.remaining == 0)
+        {
+            self.cursor = 0;
+            self.next_read += 1;
+        }
+    }
+
+    fn release_prefix(&mut self) {
+        while self.next_read > 0 && self.records[0].reposted {
+            let record = self.records.pop_front().unwrap();
+            self.next_read -= 1;
+            let span = usize::from(record.span);
+            self.used -= span;
+            self.head = (self.head + span) % self.capacity;
+            self.released += 1;
+        }
+    }
+
+    /// Cumulative released records modulo 2^32 for credit-ring SEND_WITH_IMM.
+    pub fn credits(&self) -> u32 {
+        self.released as u32
+    }
+
+    /// Native-endian consumed byte offset for read-ring head publication.
+    pub fn head_bytes(&self) -> [u8; 4] {
+        (self.head as u32).to_ne_bytes()
+    }
+}

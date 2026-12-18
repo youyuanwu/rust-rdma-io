@@ -80,7 +80,9 @@ them on one receive queue: the next incoming message consumes a posted WR,
 not a particular application future. [Ring transports](transport-migration.md)
 use explicit receives for their setup token and subsequent doorbells, not
 the message pool. A doorbell lease and the ring bytes it announces have
-independent lifetimes.
+independent lifetimes. Unlike a `ReceivedBuf`, the remotely writable ring
+never exposes payload references. Both ring streams [copy out](ring-streams.md#receive-copy-boundary)
+directly into private destination buffers.
 
 Choose `listener.accept_with_receive_pool(config)` on the server or
 `handle.connect_with_receive_pool(addr, config)` on the client. The choice

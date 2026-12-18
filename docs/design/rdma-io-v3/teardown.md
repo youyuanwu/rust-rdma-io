@@ -202,15 +202,13 @@ CM ID or driver. `qp.outstanding_exports()` counts active grants, including
 detached ones. There is no local slice or `RdmaBuf` view while published.
 Even if descriptor delivery is cancelled, treat the grant as published.
 
-```rust
-let grant = qp.export(bytes, RemoteAccess::Read)?.publish()?;
-let id = grant.id(); // Keep in the protocol's local release state.
-let remote = grant.descriptor();
-drop(grant); // Optional: the registry still owns the MR.
-// Convey remote to the peer. Wait for a verified release for this grant.
-// SAFETY: the protocol excluded further use and drained every earlier access.
-let bytes = unsafe { qp.reclaim_export_after_quiescence(id) }?;
-```
+For the proposed [ring copy-out operation](ring-streams.md#receive-copy-boundary),
+admit a copy and pin the registration in the same synchronized step.
+Reclamation closes this gate before waiting for active copies to finish.
+A racing copy either acquires its hold or fails before touching the raw
+address. No Rust payload reference escapes this boundary. The private
+destination can outlive the registration. Finishing a copy does not
+revoke remote access or establish peer quiescence.
 
 The opaque `ExportId` is local, process-unique and distinct from an rkey.
 Match a protocol acknowledgement to that ID; never infer it from a recycled
@@ -219,22 +217,37 @@ hardware key. The core adds no headers, hidden SENDs, receive slots or tasks.
 or wrapping ranges. `checked_addr` checks advertised rights and bounds, not
 the key's validity, authenticity or lifetime.
 
-**Reclamation requires two separate steps:**
+### Safe public reclamation
 
-1. The application must stop new accesses through every path and establish
-   that all previous accesses have finished. For example, a trusted peer
-   can stop submissions, drain outstanding operations, retire all descriptor
-   copies and acknowledge quiescence. Draining local WRs, disconnect, timeout
-   and QP destruction are not substitutes for that evidence.
-2. Only then may the application call unsafe `reclaim_after_quiescence()`
-   on the receipt or `reclaim_export_after_quiescence(id)` on the QP.
-   Both remove the same entry exactly once, reject stale or wrong-QP IDs
-   and return the original vector only after
+**Current implementation gap.** The [receipt](../../../rdma-io/src/v3/remote.rs)
+and [QP](../../../rdma-io/src/v3/qp.rs) expose unsafe
+`reclaim_after_quiescence()` and `reclaim_export_after_quiescence(id)`.
+Both require the caller to prove that all earlier accesses ended and that
+all future accesses are excluded, including through other QPs in the PD.
+They check grant identity and deregistration, not that proof. Do not make
+them safe by merely removing `unsafe`.
+
+**Target contract.** Replace both public escape hatches with a safe,
+fallible release request. A receipt or ID identifies the grant; it never
+authorizes return of the allocation. The library owns the following steps:
+
+1. Stop admitting local users of the grant. Exclude future access through
+   every remote access path and obtain provider-backed evidence that prior
+   inbound accesses are finished. A peer acknowledgement, user-provided
+   callback, local WR drain, disconnect, timeout or QP destruction alone is
+   insufficient. If revocation needs a live QP, start it before disconnect.
+2. Wait for existing local users, then complete
    [MR deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html)
-   succeeds. On error it reports failure and retains the allocation and PD.
+   exactly once before returning the original vector. Reject stale,
+   duplicate and wrong-QP IDs. Cancelling a waiter must not cancel ownership
+   of an in-progress release or permit a second deregistration.
+3. If a backend cannot provide this contract, reject requests for reclaimable
+   exports before sharing a key. If proof becomes unavailable after publication,
+   report failure and retain the allocation and PD. Never rely on a caller
+   to uphold a memory-safety precondition through a safe method.
 
-**Drop does not revoke the key.** An application can complete a verified
-release after driver shutdown through a surviving receipt or QP. When the
+**Drop does not revoke the key.** A surviving receipt or QP can retain
+the grant after driver shutdown. It cannot replace a lost revocation path. When the
 last registry owner goes away, any grants still missing proof are counted,
 logged and quarantined until process exit. Driver success reports local
 WR draining, not remote release. An expired timer is never a release.
@@ -243,8 +256,9 @@ This borrows the [owner-side map and release messages](https://github.com/datenl
 from async-rdma, but not timer-based reuse. UCX distinguishes
 [invalidation completion](https://github.com/openucx/ucx/blob/f9708adbe93b8cb9d4437fc9511dc2de170c7711/src/uct/api/v2/uct_v2.h#L364-L392)
 from ordinary deregistration and requires explicit provider and key support.
-The direct verbs path has no such verified invalidation primitive. The
-peer protocol is therefore still an unsafe trust boundary.
+The direct verbs path has no such verified invalidation primitive yet. The
+[ring stream design](ring-streams.md#safety-and-release-gates) separates
+permission to reuse one range from evidence for reclaiming a whole grant.
 
 Future [Type-2 memory windows](https://man7.org/linux/man-pages/man3/ibv_alloc_mw.3.html)
 must retain the registration independently of the bind ticket. Post and
