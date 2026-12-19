@@ -240,6 +240,21 @@ const SHARED_FD: CompletionMode = CompletionMode::SharedFd(QueueDepths {
 const V3_MODES: [CompletionMode; 3] = [CompletionMode::Fd, SHARED_FD, CompletionMode::BusyPoll];
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_resolved_context_survives_probe_and_device_list_drop() {
+    use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
+
+    let selected = require_v3_device!();
+    let addr = connect_addr_for(Some(bind_addr()));
+    let ctx = rdma_io::v3::resolve_context(&TokioReactor, addr)
+        .await
+        .unwrap();
+    assert!(selected.ptr_eq(&ctx));
+    drop(selected);
+    let pd = ctx.alloc_pd().unwrap();
+    let _buf = RegisteredBuf::register(&pd, vec![0; 8]).unwrap();
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_cm_send_recv_echo() {
     use futures_util::FutureExt;
     use rdma_io::v3::{CloseReason, PostError, RecvEvent, op};
@@ -648,13 +663,8 @@ async fn safe_v3_stream_receiver_not_ready() {
     run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
-        let config = SendRecvConfig {
-            send: PoolConfig {
-                buffer_size: 1,
-                buffer_count: 24,
-            },
-            ..Default::default()
-        };
+        let mut config = SendRecvConfig::for_depth(23).unwrap();
+        config.send.buffer_size = 1;
         let (mut stream, peer) = tokio::try_join!(
             retry_addr_in_use("v3 stream connect", || SendRecvStream::connect(
                 &handle, addr, config

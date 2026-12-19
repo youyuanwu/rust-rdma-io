@@ -75,14 +75,6 @@ impl ApiVersion {
     }
 }
 
-fn send_config(depth: usize) -> SendRecvConfig {
-    let pools = rdma_io::send_recv_transport::SendRecvConfig::stream_with_depth(depth);
-    let mut config = SendRecvConfig::default();
-    config.send.buffer_count = pools.num_send_bufs;
-    config.recv.buffer_count = pools.num_recv_bufs;
-    config
-}
-
 fn read_pipeline(queue: usize, depth: usize) -> usize {
     if queue == 0 {
         (depth * 2).max(16)
@@ -134,7 +126,7 @@ impl FdMode {
         }
         let (send, recv) = match transport {
             "send-recv" => {
-                let config = send_config(depth);
+                let config = SendRecvConfig::for_depth(depth)?;
                 (config.send.buffer_count, config.recv.buffer_count)
             }
             "read-ring" => {
@@ -210,7 +202,7 @@ async fn with_driver<T>(
     completion: CompletionMode,
     work: impl AsyncFnOnce(DriverHandle, Arc<Protocols>) -> BenchResult<T>,
 ) -> BenchResult<T> {
-    let (_probe, ctx) = echo::probe_device_context(addr).await?;
+    let ctx = rdma_io::v3::resolve_context(&TokioReactor, addr).await?;
     let (handle, driver) = RdmaDriver::builder()
         .reactor(TokioReactor)
         .completion_mode(completion)
@@ -295,7 +287,7 @@ pub async fn v3_client(
             completion,
             async |handle, protocols| match transport {
                 "send-recv" => {
-                    let config = send_config(opts.in_flight);
+                    let config = SendRecvConfig::for_depth(opts.in_flight)?;
                     let open = move || {
                         let driver = handle.clone();
                         async move { SendRecvStream::connect(&driver, addr, config).await }
@@ -474,7 +466,7 @@ pub async fn v3_server(
         );
         match transport {
             "send-recv" => {
-                let config = send_config(depth);
+                let config = SendRecvConfig::for_depth(depth)?;
                 let streams = incoming(listener, move |l| async move {
                     SendRecvStream::accept(&l, config).await
                 });

@@ -509,10 +509,8 @@ pub(crate) async fn complete_token_exchange(
 /// validating each completion's status and rejecting any duplicate or unknown
 /// wr_id.
 ///
-/// Replaces the previous [`CompletionSource::drain_setup`] spin, which stopped
-/// after the first empty poll once *any* completion had arrived and checked
-/// neither the expected count nor WC status/identity — so a late token/MW
-/// completion could leak into the data path and be misread as a data completion.
+/// An empty poll is not sufficient: a late token/MW completion could leak
+/// into the data path and be misread as a data completion.
 pub(crate) async fn drain_ring_setup_sends(
     send_src: &mut crate::completion_source::CompletionSource,
     expected: &[u64],

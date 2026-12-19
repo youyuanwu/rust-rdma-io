@@ -1,5 +1,5 @@
 //! Completion-based RDMA. Applications explicitly spawn [`RdmaDriver::run`].
-//! Use a context from [`crate::cm::RdmaCmDeviceList`] for CM connections.
+//! Use [`resolve_context`] or [`crate::cm::RdmaCmDeviceList`] for CM connections.
 
 #[cfg(test)]
 macro_rules! require_rdma_device {
@@ -61,6 +61,7 @@ pub use buf::{
     PoolConfig, RdmaBuf, RdmaBufMut, ReceivedBuf, RegisteredBuf, RegisteredBufPool,
     RegisteredBufRanges, RegisteredSlice,
 };
+pub use cm::resolve_context;
 pub use driver::{
     CompletionMode, ConnectionOptions, DriverBuilder, DriverHandle, Listener, QueueDepths,
     RdmaDriver,

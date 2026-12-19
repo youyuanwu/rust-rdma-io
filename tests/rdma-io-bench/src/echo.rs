@@ -32,11 +32,10 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
-use rdma_io::async_cm::{AsyncCmId, AsyncCmListener};
-use rdma_io::cm::PortSpace;
-use rdma_io::device::Context;
+use rdma_io::async_cm::AsyncCmListener;
 use rdma_io::read_ring_transport::ReadRingConfig;
 use rdma_io::transport::{RecvCompletion, Transport, TransportBuilder};
+use rdma_io::v3::{TokioReactor, resolve_context};
 use rdma_io_busy::{ArmParkPool, BusyPool};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -501,25 +500,6 @@ where
 // Busy-poll read-ring echo (thread-per-core BusyPool)
 // ---------------------------------------------------------------------------
 
-/// Probe for the shared per-device verbs context that backs the pool's per-core
-/// driver CQs.
-///
-/// librdmacm caches **one** `ibv_context` per device across cm_ids, so a
-/// throwaway cm_id that merely *resolves* `addr` yields the context every QP
-/// built on that device will share — which is exactly the context the pool's
-/// shared CQs must live on. The returned cm_id must be kept alive for the pool's
-/// lifetime (it owns that cached context).
-pub(crate) async fn probe_device_context(
-    addr: SocketAddr,
-) -> Result<(AsyncCmId, Arc<Context>), Box<dyn std::error::Error>> {
-    let probe = AsyncCmId::new(PortSpace::Tcp)?;
-    probe.resolve_addr(None, &addr, 2000).await?;
-    let ctx = probe
-        .verbs_context()
-        .ok_or("probe cm_id has no verbs context (device address did not resolve)")?;
-    Ok((probe, ctx))
-}
-
 /// Run the busy-poll read-ring echo **client**: build a [`BusyPool`] over
 /// `busy_cores` pinned cores, shard `connections` read-ring connections
 /// round-robin across them, and drive each connection's pipelined echo loop
@@ -545,7 +525,7 @@ pub async fn run_read_ring_busy_client(
     report: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cores = busy_cores.max(1);
-    let (probe, ctx) = probe_device_context(addr).await?;
+    let ctx = resolve_context(&TokioReactor, addr).await?;
 
     let conns_per_core = connections.max(1).div_ceil(cores);
     let core_ids: Vec<usize> = (0..cores).collect();
@@ -594,9 +574,8 @@ pub async fn run_read_ring_busy_client(
 
     // Every connection's JoinHandle has been awaited (each transport `Drop`
     // handed its resources to its core's reclaim queue); now stop the drivers
-    // (draining reclaim) and join the pinned threads before releasing the probe.
+    // (draining reclaim) and join the pinned threads.
     pool.shutdown();
-    drop(probe);
     Ok(())
 }
 
@@ -628,9 +607,7 @@ where
         .into());
     }
     let cores = busy_cores.max(1);
-    // Resolve our own bind address to obtain the shared device context (keep the
-    // probe cm_id alive for the pool's lifetime).
-    let (probe, ctx) = probe_device_context(bind).await?;
+    let ctx = resolve_context(&TokioReactor, bind).await?;
 
     let conns_per_core = connections.max(1).div_ceil(cores);
     let core_ids: Vec<usize> = (0..cores).collect();
@@ -681,7 +658,6 @@ where
     }
 
     pool.shutdown();
-    drop(probe);
     Ok(())
 }
 

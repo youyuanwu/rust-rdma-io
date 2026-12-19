@@ -26,6 +26,7 @@ use rdma_io::async_cm::AsyncCmListener;
 use rdma_io::async_stream::AsyncRdmaStream;
 use rdma_io::read_ring_transport::{ReadRingConfig, ReadRingTransport};
 use rdma_io::transport::TransportBuilder;
+use rdma_io::v3::{TokioReactor, resolve_context};
 use rdma_io_busy::{ArmParkPool, BusyPool};
 use rdma_io_tonic::{TokioRdmaStream, tls::RdmaTransport};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -569,7 +570,7 @@ pub async fn run_h1_busy_client(
     report: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cores = busy_cores.max(1);
-    let (probe, ctx) = crate::echo::probe_device_context(addr).await?;
+    let ctx = resolve_context(&TokioReactor, addr).await?;
 
     let conns_per_core = connections.max(1).div_ceil(cores);
     let core_ids: Vec<usize> = (0..cores).collect();
@@ -627,7 +628,6 @@ pub async fn run_h1_busy_client(
     );
 
     pool.shutdown();
-    drop(probe);
     Ok(())
 }
 
@@ -739,7 +739,7 @@ where
         .into());
     }
     let cores = busy_cores.max(1);
-    let (probe, ctx) = crate::echo::probe_device_context(bind).await?;
+    let ctx = resolve_context(&TokioReactor, bind).await?;
 
     let conns_per_core = connections.max(1).div_ceil(cores);
     let core_ids: Vec<usize> = (0..cores).collect();
@@ -789,7 +789,6 @@ where
     }
 
     pool.shutdown();
-    drop(probe);
     Ok(())
 }
 

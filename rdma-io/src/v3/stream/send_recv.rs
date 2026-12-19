@@ -40,6 +40,19 @@ impl Default for SendRecvConfig {
 }
 
 impl SendRecvConfig {
+    /// Size both peers for a pipeline of `depth` requests, with a spare send
+    /// slot and two receive windows to cover delayed reposts.
+    pub fn for_depth(depth: usize) -> Result<Self> {
+        if !(1..=i32::MAX as usize / 2).contains(&depth) {
+            return Err(Error::InvalidArg("invalid stream pipeline depth".into()));
+        }
+
+        let mut config = Self::default();
+        config.send.buffer_count = depth + 1;
+        config.recv.buffer_count = (depth * 2).max(8);
+        Ok(config)
+    }
+
     fn options(self) -> Result<ConnectionOptions> {
         for pool in [self.send, self.recv] {
             if !(1..=i32::MAX as usize).contains(&pool.buffer_count)
@@ -322,5 +335,25 @@ impl tokio::io::AsyncWrite for SendRecvStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         AsyncWrite::poll_close(self, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_depth_must_fit_both_receive_windows() {
+        let max = i32::MAX as usize / 2;
+        assert_eq!(
+            SendRecvConfig::for_depth(max).unwrap().recv.buffer_count,
+            max * 2
+        );
+        for depth in [0, max + 1, usize::MAX] {
+            assert!(matches!(
+                SendRecvConfig::for_depth(depth),
+                Err(Error::InvalidArg(_))
+            ));
+        }
     }
 }

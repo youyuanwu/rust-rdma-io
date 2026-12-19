@@ -62,8 +62,9 @@ peer's send slot must fit the other's receive slot. No sizes or receive
 credits are negotiated. Preposting managed receives covers the handshake,
 not unlimited traffic. Keep reading during bidirectional writes. RXE can
 retry a SEND when no receive is ready; iWARP need not. Size and pace
-traffic accordingly. For pipelined echo at depth `D`, provision at least
-`2 * D` receives on both endpoints: the application may send the next
+traffic accordingly. For pipelined echo at depth `D`, use
+`SendRecvConfig::for_depth(D)?` on both endpoints. It reserves `D + 1`
+send slots and `max(8, 2 * D)` receives: the application may send the next
 window before the driver reposts the previous one. This is not flow
 control for arbitrary streams.
 

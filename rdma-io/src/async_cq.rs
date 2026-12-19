@@ -132,23 +132,6 @@ impl AsyncCq {
         }
     }
 
-    /// Wait for a specific WR ID completion.
-    ///
-    /// Any non-matching completions encountered are discarded.
-    /// For production use with multiple in-flight WRs, use `poll()` directly
-    /// and implement your own dispatch.
-    pub async fn poll_wr_id(&self, expected: u64) -> Result<WorkCompletion> {
-        let mut wc = [WorkCompletion::default(); 4];
-        loop {
-            let n = self.poll(&mut wc).await?;
-            for item in &wc[..n] {
-                if item.wr_id() == expected {
-                    return Ok(*item);
-                }
-            }
-        }
-    }
-
     /// Access the underlying CQ.
     pub fn cq(&self) -> &Arc<CompletionQueue> {
         &self.cq

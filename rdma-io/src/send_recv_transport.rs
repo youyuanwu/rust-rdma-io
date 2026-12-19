@@ -66,17 +66,12 @@ impl SendRecvConfig {
     ///
     /// Panics if the receive windows and spare CQ entry cannot fit in an `i32`.
     pub fn stream_with_depth(depth: usize) -> Self {
-        let depth = depth.max(1);
-        assert!(
-            depth <= i32::MAX as usize / 2,
-            "stream depth exceeds CQ limit"
-        );
+        let config = crate::v3::stream::SendRecvConfig::for_depth(depth.max(1))
+            .expect("stream depth exceeds CQ limit");
         Self {
-            buf_size: 64 * 1024,
-            num_recv_bufs: (depth * 2).max(8),
-            num_send_bufs: (depth + 1).max(2),
-            max_inline_data: 0,
-            qp_type: QpType::Rc,
+            num_recv_bufs: config.recv.buffer_count,
+            num_send_bufs: config.send.buffer_count,
+            ..Self::stream()
         }
     }
 
@@ -192,7 +187,7 @@ impl SendRecvTransport {
         Self::complete_accept(conn_id, listener, config).await
     }
 
-    /// Complete accept using a pre-obtained `CmId` from `poll_get_request`.
+    /// Complete accept using a pre-obtained `CmId` from `get_request`.
     ///
     /// Sets up QP, buffers, runs the accept handshake, and migrates the
     /// connection to its own event channel.

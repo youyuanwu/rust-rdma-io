@@ -119,7 +119,7 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
     /// context's asynchronous device events and sets its async fd nonblocking.
     /// Drivers sharing a context coordinate automatically. Do not concurrently
     /// retrieve events from that context outside v3. For CM connections use
-    /// [`crate::cm::RdmaCmDeviceList::context_by_name`], not a separately
+    /// [`super::resolve_context`] or [`crate::cm::RdmaCmDeviceList::context_by_name`], not a separately
     /// opened verbs context, even for the same device.
     pub fn build(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, RdmaDriver)> {
         let (handle, mut state) = self.build_progress(ctx)?;

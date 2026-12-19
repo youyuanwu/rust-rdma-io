@@ -4,8 +4,8 @@
 //! for async server accept, using the `rdma_event_channel` fd with tokio's
 //! `AsyncFd` for true async I/O (no `spawn_blocking`).
 //!
-//! These are the building blocks for higher-level types like `AsyncRdmaStream`,
-//! but can also be used directly with `AsyncQp` for custom RDMA patterns.
+//! Legacy connection setup for v1 transports and atomics. For new connections
+//! use [`crate::v3::DriverHandle`].
 
 use std::mem::ManuallyDrop;
 use std::net::SocketAddr;
@@ -127,24 +127,7 @@ impl AsyncEventChannel {
 /// An async RDMA CM ID for client-side connections.
 ///
 /// Wraps `CmId` + `EventChannel` and provides async versions of the CM
-/// operations (`resolve_addr`, `resolve_route`, `connect`). Use with
-/// `AsyncQp` for direct async RDMA verb access, or use `AsyncRdmaStream`
-/// for a higher-level TCP-like interface.
-///
-/// # Example
-///
-/// ```no_run
-/// use rdma_io::async_cm::AsyncCmId;
-///
-/// # async fn example() -> rdma_io::Result<()> {
-/// let cm_id = AsyncCmId::connect_to(&"10.0.0.1:9999".parse().unwrap()).await?;
-///
-/// // Access the inner CmId for QP setup, verb operations, etc.
-/// let ctx = cm_id.verbs_context().unwrap();
-/// let pd = cm_id.alloc_pd()?;
-/// # Ok(())
-/// # }
-/// ```
+/// operations (`resolve_addr`, `resolve_route`, `connect`).
 pub struct AsyncCmId {
     // ManuallyDrop: cm_id must be destroyed before event_channel.
     // rdma_destroy_id needs the event channel fd to still be open.
@@ -207,17 +190,6 @@ impl AsyncCmId {
         async_ch
             .expect_event(&self.event_channel, CmEventType::Established)
             .await
-    }
-
-    /// Full async connect: resolve_addr → resolve_route → connect.
-    ///
-    /// Convenience method that performs all three CM phases.
-    pub async fn connect_to(addr: &SocketAddr) -> Result<Self> {
-        let cm = Self::new(PortSpace::Tcp)?;
-        cm.resolve_addr(None, addr, 2000).await?;
-        cm.resolve_route(2000).await?;
-        cm.connect(&ConnParam::default()).await?;
-        Ok(cm)
     }
 
     /// Access the inner `CmId` for QP setup, verb operations, etc.
@@ -334,7 +306,7 @@ pub struct AsyncCmListener {
     event_channel: ManuallyDrop<EventChannel>,
     async_ch: AsyncEventChannel,
     /// ConnectRequest events consumed while waiting for Established.
-    /// Drained by `get_request` / `poll_get_request` before polling the fd.
+    /// Drained by `get_request` before polling the fd.
     pending_requests: std::sync::Mutex<std::collections::VecDeque<CmId>>,
 }
 
@@ -471,50 +443,6 @@ impl AsyncCmListener {
         Ok(conn_id)
     }
 
-    /// Poll for a CONNECT_REQUEST. Non-blocking poll variant of [`get_request`](Self::get_request).
-    ///
-    /// Returns `Poll::Ready(Ok(CmId))` when a new connection request arrives,
-    /// or `Poll::Pending` if none is ready (waker registered on CM fd).
-    ///
-    /// Used by `RdmaUdpSocket::poll_accept` to drive accept from within `poll_recv`.
-    pub fn poll_get_request(
-        &self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<CmId>> {
-        // Drain stashed requests from interleaved events during complete_accept.
-        if let Some(conn_id) = self.pending_requests.lock().unwrap().pop_front() {
-            return std::task::Poll::Ready(Ok(conn_id));
-        }
-        loop {
-            let mut guard = match self.async_ch.async_fd.poll_read_ready(cx) {
-                std::task::Poll::Ready(Ok(g)) => g,
-                std::task::Poll::Ready(Err(e)) => {
-                    return std::task::Poll::Ready(Err(crate::Error::Verbs(e)));
-                }
-                std::task::Poll::Pending => return std::task::Poll::Pending,
-            };
-            match self.event_channel.try_get_event() {
-                Ok(ev) => {
-                    let etype = ev.event_type();
-                    if etype != CmEventType::ConnectRequest {
-                        ev.ack();
-                        return std::task::Poll::Ready(Err(crate::Error::InvalidArg(format!(
-                            "expected ConnectRequest, got {etype:?}"
-                        ))));
-                    }
-                    let conn_id = unsafe { CmId::from_raw(ev.cm_id_raw(), true) };
-                    ev.ack();
-                    return std::task::Poll::Ready(Ok(conn_id));
-                }
-                Err(crate::Error::WouldBlock) => {
-                    guard.clear_ready();
-                    continue;
-                }
-                Err(e) => return std::task::Poll::Ready(Err(e)),
-            }
-        }
-    }
-
     /// Complete the accept handshake after QP setup.
     ///
     /// Second phase of a two-phase accept: sends the accept reply, awaits
@@ -522,7 +450,7 @@ impl AsyncCmListener {
     ///
     /// If a `ConnectRequest` event arrives while waiting for `Established`
     /// (concurrent client connecting), it is stashed for later retrieval
-    /// by [`get_request`](Self::get_request) / [`poll_get_request`](Self::poll_get_request).
+    /// by [`get_request`](Self::get_request).
     pub async fn complete_accept(&self, conn_id: CmId, param: &ConnParam) -> Result<AsyncCmId> {
         conn_id.accept(param)?;
         self.await_established().await?;

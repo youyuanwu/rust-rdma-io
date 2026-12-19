@@ -250,24 +250,3 @@ async fn async_cq_send_recv() {
     drop(setup._cmqp);
     drop(async_cq);
 }
-
-/// Test: AsyncCq::poll_wr_id() waits for a specific WR ID.
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn async_cq_poll_wr_id() {
-    let (setup, client) = setup_and_send(b"wr_id", 42).await;
-
-    let notifier = TokioCqNotifier::new(setup.comp_ch.fd()).unwrap();
-    let async_cq = AsyncCq::new(setup.cq, setup.comp_ch, Box::new(notifier));
-
-    let wc = async_cq.poll_wr_id(42).await.unwrap();
-    assert!(wc.is_success());
-    assert_eq!(wc.byte_len(), 5);
-    assert_eq!(&setup.recv_mr.as_slice()[..5], b"wr_id");
-    println!("async_cq_poll_wr_id test passed!");
-
-    // Graceful cleanup: disconnect client, then drop in correct order.
-    client.client_cm.disconnect().unwrap();
-    drop(client._cmqp);
-    drop(setup._cmqp);
-    drop(async_cq);
-}

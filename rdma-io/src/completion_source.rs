@@ -1,18 +1,8 @@
 //! Completion source — the single seam through which a transport acquires
 //! work completions, independent of *how* they are produced.
 //!
-//! This is Phase 0 of the read-ring busy-poll design
-//! (`docs/design/rdma-read-ring-busy-poll.md`, Appendix A). It exists so the
-//! same transport can, in a later phase, be driven either by its own
-//! per-connection [`AsyncCq`] (arm-and-park, today) or by a per-core busy-poll
-//! driver that fills a per-direction inbox — differing only in which
-//! `CompletionSource` variant it holds.
-//!
-//! # Phase-0 scope
-//!
-//! Only the [`CompletionSource::ArmPark`] variant is implemented. The
-//! driver-fed variant depends on the Phase-1 `ConnSlot`/inbox types and is
-//! added then; keeping the enum single-variant now makes that purely additive.
+//! Legacy transports use a per-connection [`AsyncCq`] or a per-core busy-poll
+//! driver that fills a per-direction inbox.
 //!
 //! # Why a source instead of the raw CQ
 //!
@@ -33,12 +23,6 @@ use crate::Result;
 use crate::async_cq::{AsyncCq, CqPollState};
 use crate::conn_slot::{ConnSlot, Dir};
 use crate::wc::WorkCompletion;
-
-/// Number of arm-then-poll iterations `drain_setup` spins to reap the
-/// completions of already-posted setup work requests (token Send, MW binds).
-/// The completions are in flight when the drain starts, so this is a short
-/// bounded spin, not an unbounded wait. Mirrors the legacy `drain_send_cq`.
-const SETUP_DRAIN_POLLS: usize = 100;
 
 /// A single direction's completion stream. The transport still interprets the
 /// [`WorkCompletion`]s it returns (Read-sentinel, immediate decode, tracker);
@@ -98,9 +82,6 @@ impl CompletionSource {
 
     /// `Poll`-based acquire for the data path: returns `Ready(Ok(n))` with at
     /// least one completion, or registers the task waker and returns `Pending`.
-    ///
-    /// This is the arm-then-drain path verbatim — no behavior change from the
-    /// previous `AsyncQp::poll_send_cq`/`poll_recv_cq(state)` calls.
     #[inline]
     pub fn poll_completions(
         &mut self,
@@ -157,34 +138,6 @@ impl CompletionSource {
             // No arming for a driver-fed inbox; opportunistically take whatever
             // the driver has already delivered.
             Self::Driver(s) => Ok(s.slot.drain_inbox(s.dir, wc_buf)),
-        }
-    }
-
-    /// Drain the completions of already-posted setup work requests (token Send,
-    /// MW binds) with a short bounded arm-then-poll spin. Replaces the legacy
-    /// `transport_common::drain_send_cq` for sources. Returns the count drained.
-    pub fn drain_setup(&mut self) -> Result<usize> {
-        match self {
-            Self::ArmPark(s) => {
-                let mut wc = [WorkCompletion::default(); 16];
-                let mut total = 0;
-                for _ in 0..SETUP_DRAIN_POLLS {
-                    s.cq.cq().req_notify(false)?;
-                    match s.cq.cq().poll(&mut wc) {
-                        Ok(0) => {
-                            if total > 0 {
-                                break;
-                            }
-                            std::hint::spin_loop();
-                        }
-                        Ok(n) => total += n,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(total)
-            }
-            // Busy-poll setup awaits the inbox via `acquire`, not a spin here.
-            Self::Driver(_) => Ok(0),
         }
     }
 }

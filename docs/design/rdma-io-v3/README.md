@@ -80,6 +80,10 @@ operation futures so it can reclaim buffers even after a caller cancels.
 
 For connections, select the **exact librdmacm context** for the routed
 device. A separate `Device::open()` of the same device will not match.
+If you know a peer or concrete local address rather than a device name,
+use `rdma_io::v3::resolve_context(&TokioReactor, addr).await?` before
+building the driver. It resolves the address without connecting and
+returns an anchored context that outlives the temporary CM ID.
 Given a kernel device name, peer `SocketAddr` and a Tokio runtime:
 
 ```rust
@@ -194,10 +198,12 @@ The application chooses the [graceful shutdown deadline](teardown.md#shutdown-ap
 It bounds the graceful wait, not the time required for safe reclamation.
 For busy-poll, the driver can run on a dedicated core.
 
-Today, [`AsyncQp`](../../../rdma-io/src/async_qp.rs) exposes individual verbs,
-but its [`poll_wr_id`](../../../rdma-io/src/async_cq.rs) helper discards
-non-matching completions. In v3, only the driver drains completion queues
-(CQs). Each future waits for its own result, not for the next CQ entry.
+The legacy standalone SEND, RECV, READ and WRITE helpers and `poll_wr_id`
+have been retired. Use `QueuePair::send`, `recv_into`, `read`, `write` and
+their immediate-data variants, or submit a typed operation. Only the v3
+driver drains completion queues (CQs). Each future waits for its own result,
+not for the next CQ entry. [`AsyncQp`](../../../rdma-io/src/async_qp.rs)
+still provides compare-and-swap and fetch-and-add; v3 has no atomic verbs yet.
 
 ```text
 Application          QP futures + registered buffer leases

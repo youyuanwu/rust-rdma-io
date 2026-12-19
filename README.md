@@ -15,8 +15,11 @@ Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/lin
 - **gRPC and QUIC integration** — Run tonic gRPC, Quinn QUIC, and tonic gRPC over HTTP/3 on RDMA transports.
 - **Low-level control when needed** — Access safe resource wrappers and asynchronous RDMA verbs for custom protocols.
 
-The experimental `rdma_io::v2` API has been retired. Use the core resource
-wrappers and async transport APIs shown below.
+Use [rdma_io::v3](docs/design/rdma-io-v3/README.md) for new async RDMA
+code. The v1 async API is being retired. Its standalone SEND, RECV, READ
+and WRITE helpers have been removed in favor of v3 queue pairs and operation
+tickets. Legacy compare-and-swap and fetch-and-add remain available through
+`AsyncQp` until v3 supports atomics. The experimental v2 API is retired.
 
 ## Workspace Crates
 
@@ -28,26 +31,27 @@ wrappers and async transport APIs shown below.
 
 ## Quick Start
 
-### Async Stream (tokio)
+### v3 SEND/RECV client (Tokio)
 
 ```rust
-use rdma_io::async_cm::AsyncCmListener;
-use rdma_io::async_stream::AsyncRdmaStream;
-use rdma_io::send_recv_transport::SendRecvConfig;
+use rdma_io::v3::{RdmaDriver, TokioReactor, resolve_context};
+use rdma_io::v3::stream::{SendRecvConfig, SendRecvStream};
+use tokio::io::AsyncWriteExt;
 
-let config = SendRecvConfig::stream();
-
-// Server
-let listener = AsyncCmListener::bind(&"0.0.0.0:0".parse().unwrap()).unwrap();
-let transport = config.accept(&listener).await.unwrap();
-let mut server = AsyncRdmaStream::new(transport);
-
-// Client
-let addr = "10.0.0.1:9999".parse().unwrap();
-let transport = config.connect(&addr).await.unwrap();
-let mut client = AsyncRdmaStream::new(transport);
-client.write_all(b"hello async rdma").await.unwrap();
+let addr = "10.0.0.1:9999".parse()?;
+let ctx = resolve_context(&TokioReactor, addr).await?;
+let (handle, driver) = RdmaDriver::builder().reactor(TokioReactor).build(ctx)?;
+let progress = tokio::spawn(driver.run());
+let mut client = SendRecvStream::connect(&handle, addr, SendRecvConfig::default()).await?;
+client.write_all(b"hello async rdma").await?;
+client.shutdown().await?;
+handle.shutdown();
+progress.await??;
 ```
+
+See the [stream examples](docs/design/rdma-io-v3/transport-migration.md)
+for server setup and ring protocols. The tonic and Quinn adapters below
+still use v1 transports.
 
 ### tonic gRPC over RDMA
 
@@ -150,7 +154,7 @@ If the machine also exposes a hardware RDMA device on the same network interface
 
 ```sh
 cargo build                    # default (includes tokio async support)
-cargo build --no-default-features --features async  # futures-only async, no tokio
+cargo build -p rdma-io --no-default-features  # v3 with futures I/O, no Tokio
 ```
 
 To build the rxe kernel module from source (optional):

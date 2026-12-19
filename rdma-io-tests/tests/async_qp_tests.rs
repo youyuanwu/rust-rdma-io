@@ -1,11 +1,5 @@
-//! AsyncQp integration tests — Phases B + E.
-//!
-//! Phase B: send/recv via AsyncQp.
-//! Phase E: one-sided RDMA READ/WRITE + atomic verbs.
-//!
-//! Tests verify that `AsyncQp` correctly posts verbs and awaits completions.
-//! Connection setup uses async CM (AsyncCmId/AsyncCmListener) for
-//! non-blocking connect/accept, then AsyncQp is constructed for verb operations.
+//! Legacy atomic verbs and CM lifecycle. SEND/RECV and READ/WRITE are
+//! exercised through the v3 API in `safe_api_tests`.
 
 use std::sync::Arc;
 
@@ -15,7 +9,7 @@ use rdma_io::async_qp::AsyncQp;
 use rdma_io::cm::ConnParam;
 use rdma_io::comp_channel::CompletionChannel;
 use rdma_io::cq::CompletionQueue;
-use rdma_io::mr::{AccessFlags, RemoteMr};
+use rdma_io::mr::AccessFlags;
 use rdma_io::pd::ProtectionDomain;
 use rdma_io::qp::QpInitAttr;
 use rdma_io::wr::QpType;
@@ -116,203 +110,6 @@ async fn setup_connection() -> (AsyncEndpoint, AsyncEndpoint) {
     (server_res.unwrap(), client_res.unwrap())
 }
 
-/// Test: AsyncQp send/recv roundtrip.
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn async_qp_send_recv() {
-    let (server, client) = setup_connection().await;
-
-    let server_mr = server
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-    let client_mr = client
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-
-    // Write data into client MR
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            b"async qp test".as_ptr(),
-            (*client_mr.as_raw()).addr as *mut u8,
-            13,
-        );
-    }
-
-    // Server posts recv, client sends — run concurrently
-    let server_fut = server.aqp.recv(&server_mr, 0, 64, 1);
-    let client_fut = client.aqp.send(&client_mr, 0, 13, 2);
-
-    let (recv_wc, send_wc) = tokio::join!(server_fut, client_fut);
-
-    let recv_wc = recv_wc.unwrap();
-    assert!(recv_wc.is_success(), "recv failed: {:?}", recv_wc.status());
-    assert_eq!(recv_wc.byte_len(), 13);
-    assert_eq!(&server_mr.as_slice()[..13], b"async qp test");
-
-    let send_wc = send_wc.unwrap();
-    assert!(send_wc.is_success(), "send failed: {:?}", send_wc.status());
-
-    println!("async_qp_send_recv passed!");
-}
-
-/// Test: AsyncQp multi-message ping-pong.
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn async_qp_ping_pong() {
-    let (server, client) = setup_connection().await;
-
-    let server_mr = server
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-    let client_mr = client
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-
-    // Ping: client → server
-    unsafe {
-        std::ptr::copy_nonoverlapping(b"ping".as_ptr(), (*client_mr.as_raw()).addr as *mut u8, 4);
-    }
-
-    let recv_fut = server.aqp.recv(&server_mr, 0, 64, 10);
-    let send_fut = client.aqp.send(&client_mr, 0, 4, 11);
-    let (recv_wc, send_wc) = tokio::join!(recv_fut, send_fut);
-    assert!(recv_wc.unwrap().is_success());
-    assert!(send_wc.unwrap().is_success());
-    assert_eq!(&server_mr.as_slice()[..4], b"ping");
-
-    // Pong: server → client
-    unsafe {
-        std::ptr::copy_nonoverlapping(b"pong".as_ptr(), (*server_mr.as_raw()).addr as *mut u8, 4);
-    }
-
-    let recv_fut = client.aqp.recv(&client_mr, 0, 64, 20);
-    let send_fut = server.aqp.send(&server_mr, 0, 4, 21);
-    let (recv_wc, send_wc) = tokio::join!(recv_fut, send_fut);
-    assert!(recv_wc.unwrap().is_success());
-    assert!(send_wc.unwrap().is_success());
-    assert_eq!(&client_mr.as_slice()[..4], b"pong");
-
-    println!("async_qp_ping_pong passed!");
-}
-
-// --- Phase E: One-sided RDMA READ/WRITE tests ---
-
-/// Access flags for remote-accessible MRs.
-const REMOTE_ACCESS: AccessFlags = AccessFlags::LOCAL_WRITE
-    .union(AccessFlags::REMOTE_READ)
-    .union(AccessFlags::REMOTE_WRITE);
-
-/// Exchange remote MR info via SEND/RECV.
-async fn exchange_remote_mr(
-    sender: &AsyncQp,
-    sender_mr: &rdma_io::mr::OwnedMemoryRegion,
-    receiver: &AsyncQp,
-    receiver_mr: &rdma_io::mr::OwnedMemoryRegion,
-    remote: &RemoteMr,
-) -> RemoteMr {
-    // Serialize RemoteMr into sender_mr
-    let bytes = remote.addr.to_le_bytes();
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*sender_mr.as_raw()).addr as *mut u8, 8);
-        let rkey_bytes = remote.rkey.to_le_bytes();
-        std::ptr::copy_nonoverlapping(
-            rkey_bytes.as_ptr(),
-            ((*sender_mr.as_raw()).addr as *mut u8).add(8),
-            4,
-        );
-        let len_bytes = remote.len.to_le_bytes();
-        std::ptr::copy_nonoverlapping(
-            len_bytes.as_ptr(),
-            ((*sender_mr.as_raw()).addr as *mut u8).add(12),
-            4,
-        );
-    }
-
-    let recv_fut = receiver.recv(receiver_mr, 0, 64, 50);
-    let send_fut = sender.send(sender_mr, 0, 16, 51);
-    let (recv_wc, send_wc) = tokio::join!(recv_fut, send_fut);
-    assert!(recv_wc.unwrap().is_success());
-    assert!(send_wc.unwrap().is_success());
-
-    // Deserialize from receiver_mr
-    let buf = receiver_mr.as_slice();
-    let addr = u64::from_le_bytes(buf[..8].try_into().unwrap());
-    let rkey = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-    let len = u32::from_le_bytes(buf[12..16].try_into().unwrap());
-    RemoteMr { addr, rkey, len }
-}
-
-/// Test: RDMA WRITE then RDMA READ roundtrip.
-///
-/// Client writes data to server's MR via RDMA WRITE (one-sided),
-/// then reads it back via RDMA READ to verify.
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn async_qp_rdma_write_read() {
-    let (server, client) = setup_connection().await;
-
-    // Server MR with remote access
-    let server_data_mr = server
-        .pd
-        .reg_mr_owned(vec![0u8; 256], REMOTE_ACCESS)
-        .unwrap();
-    let server_remote = server_data_mr.to_remote();
-
-    // Messaging MRs for exchanging remote MR info
-    let server_msg_mr = server
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-    let client_msg_mr = client
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-
-    // Client's local buffer for RDMA ops
-    let mut client_buf_mr = client
-        .pd
-        .reg_mr_owned(vec![0u8; 256], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-
-    // Exchange server's remote MR info → client
-    let remote_info = exchange_remote_mr(
-        &server.aqp,
-        &server_msg_mr,
-        &client.aqp,
-        &client_msg_mr,
-        &server_remote,
-    )
-    .await;
-
-    // Client RDMA WRITE "hello rdma write" to server
-    let write_data = b"hello rdma write";
-    client_buf_mr.as_mut_slice()[..write_data.len()].copy_from_slice(write_data);
-
-    let wc = client
-        .aqp
-        .write_remote(&client_buf_mr, 0, write_data.len(), &remote_info, 0, 100)
-        .await
-        .unwrap();
-    assert!(wc.is_success(), "RDMA WRITE failed: {:?}", wc.status());
-
-    // Verify server MR has the data
-    assert_eq!(&server_data_mr.as_slice()[..write_data.len()], write_data);
-
-    // Client RDMA READ back from server
-    client_buf_mr.as_mut_slice()[..write_data.len()].fill(0); // clear local
-
-    let wc = client
-        .aqp
-        .read_remote(&client_buf_mr, 0, write_data.len(), &remote_info, 0, 101)
-        .await
-        .unwrap();
-    assert!(wc.is_success(), "RDMA READ failed: {:?}", wc.status());
-    assert_eq!(&client_buf_mr.as_slice()[..write_data.len()], write_data);
-
-    println!("async_qp_rdma_write_read passed!");
-}
-
 /// Access flags for remote-accessible MRs including atomics.
 const REMOTE_ATOMIC_ACCESS: AccessFlags = AccessFlags::LOCAL_WRITE
     .union(AccessFlags::REMOTE_READ)
@@ -336,33 +133,13 @@ async fn async_qp_atomic_compare_and_swap() {
         .pd
         .reg_mr_owned(vec![0u8; 8], REMOTE_ATOMIC_ACCESS)
         .unwrap();
-    let server_remote = server_data_mr.to_remote();
-
-    // Messaging MRs for exchanging remote MR info
-    let server_msg_mr = server
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-    let client_msg_mr = client
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
+    let remote_info = server_data_mr.to_remote();
 
     // Client's local buffer for atomic result (must hold 8 bytes)
     let client_result_mr = client
         .pd
         .reg_mr_owned(vec![0u8; 8], AccessFlags::LOCAL_WRITE)
         .unwrap();
-
-    // Exchange server's remote MR info → client
-    let remote_info = exchange_remote_mr(
-        &server.aqp,
-        &server_msg_mr,
-        &client.aqp,
-        &client_msg_mr,
-        &server_remote,
-    )
-    .await;
 
     // CAS #1: compare=0, swap=42 → should succeed (remote is 0)
     let wc = client
@@ -406,10 +183,9 @@ async fn async_qp_atomic_compare_and_swap() {
 /// FAA(add=100) should return 15 and set remote to 115.
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn async_qp_atomic_fetch_and_add() {
-    let (server, client) = setup_connection().await;
-
     require_no_iwarp!();
     require_atomics!();
+    let (server, client) = setup_connection().await;
 
     // Server MR initialized to 10 (little-endian u64)
     let mut init_data = vec![0u8; 8];
@@ -418,33 +194,13 @@ async fn async_qp_atomic_fetch_and_add() {
         .pd
         .reg_mr_owned(init_data, REMOTE_ATOMIC_ACCESS)
         .unwrap();
-    let server_remote = server_data_mr.to_remote();
-
-    // Messaging MRs
-    let server_msg_mr = server
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
-    let client_msg_mr = client
-        .pd
-        .reg_mr_owned(vec![0u8; 64], AccessFlags::LOCAL_WRITE)
-        .unwrap();
+    let remote_info = server_data_mr.to_remote();
 
     // Client result buffer
     let client_result_mr = client
         .pd
         .reg_mr_owned(vec![0u8; 8], AccessFlags::LOCAL_WRITE)
         .unwrap();
-
-    // Exchange remote MR info
-    let remote_info = exchange_remote_mr(
-        &server.aqp,
-        &server_msg_mr,
-        &client.aqp,
-        &client_msg_mr,
-        &server_remote,
-    )
-    .await;
 
     // FAA #1: add 5 → should return 10, remote becomes 15
     let wc = client
@@ -474,11 +230,30 @@ async fn async_qp_atomic_fetch_and_add() {
     let server_val = u64::from_le_bytes(server_data_mr.as_slice()[..8].try_into().unwrap());
     assert_eq!(server_val, 115, "Server should be 115 after FAA(+100)");
 
+    let other = client
+        .pd
+        .reg_mr_owned(vec![0u8; 8], AccessFlags::LOCAL_WRITE)
+        .unwrap();
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::try_join!(
+            client
+                .aqp
+                .fetch_and_add(&client_result_mr, 0, &remote_info, 0, 1, 302),
+            client.aqp.fetch_and_add(&other, 0, &remote_info, 0, 1, 303),
+        )
+    })
+    .await
+    .expect("concurrent atomics lost a completion")
+    .unwrap();
+    assert!(a.is_success() && b.is_success());
+    assert_eq!((a.wr_id(), b.wr_id()), (302, 303));
+    let mut old = [&client_result_mr, &other]
+        .map(|mr| u64::from_le_bytes(mr.as_slice()[..8].try_into().unwrap()));
+    old.sort_unstable();
+    assert_eq!(old, [115, 116]);
+
     println!("async_qp_atomic_fetch_and_add passed!");
 }
-
-// Note: RDMA WRITE with Immediate is NOT supported by iWARP/siw.
-// The API method exists and is correct for InfiniBand/RoCE hardware.
 
 // --- Async CM lifecycle tests ---
 

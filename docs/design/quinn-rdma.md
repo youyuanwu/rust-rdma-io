@@ -90,7 +90,7 @@ pub struct RdmaUdpPoller<B: TransportBuilder> {
 
 ```
 1. poll_accept(cx) — drive pending accept state machine
-   - None: poll_get_request(cx) → start accept future
+   - None: start builder.accept(&listener) future
    - Some(fut): poll future → insert transport into connections
 
 2. For each (addr, transport) in connections.read():
@@ -130,7 +130,8 @@ pub struct RdmaUdpPoller<B: TransportBuilder> {
     └── Listener → AsyncCmListener (stashes interleaved ConnectRequests)
 ```
 
-**Server:** `poll_recv` → `poll_get_request` → accept future → insert  
+**Server:** `poll_recv` → poll the transport builder's accept future → insert
+
 **Client:** `poll_send` to unknown addr → `SendRecvTransport::connect()` → lazy connect
 
 ## Comparison with msquic

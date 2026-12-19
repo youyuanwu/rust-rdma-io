@@ -2,6 +2,9 @@
 //!
 //! Provides RAII wrappers for RDMA resources with `Arc`-based ownership
 //! to enforce correct destruction order.
+//!
+//! Prefer [`v3`] for async operations and streams. The legacy async API is
+//! being retired; its transport adapters and atomic verbs remain available.
 
 pub mod cm;
 pub mod comp_channel;
