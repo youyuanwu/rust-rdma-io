@@ -84,7 +84,7 @@ Do not spin, retry provider errors as `Error::WouldBlock` or introduce an overfl
 | Registered slot | Buffer pool | Last lease released after DMA has stopped |
 | Outstanding operation budget | Per-QP shared state | Result collected, or detached operation retired |
 | Send or receive WR | QP | Corresponding completion reaped |
-| Completion capacity | CQ owner across all attached QPs | Entry reaped; keep separate space for any queued delivery |
+| Completion capacity | CQ owner across all attached QPs | Within a QP after reaping; across QPs after retirement |
 | Outstanding READ | QP | READ completes |
 
 For example, an uncollected READ result still holds a buffer and counts
@@ -96,7 +96,8 @@ the route cannot charge the old ticket to the new generation.
 
 Keep send and receive budgets separate, including operation cells, so
 pre-posted receives cannot exhaust send capacity. Reserve each QP's share
-of a shared CQ at QP creation. A transport separately budgets peer credits, remote space
+of a shared CQ at QP creation. See [shared FD sizing](completion-modes.md#sizing-shared-fd-queues)
+for driver-wide admission limits. A transport separately budgets peer credits, remote space
 and headroom for protocol messages; these are not driver admission rules.
 
 ## Error scope

@@ -12,7 +12,8 @@ The internal [completion driver](../../../rdma-io/src/v3/completion.rs)
 polls a CQ pair in bounded sweeps and routes batches to per-QP registries.
 The [FD backend](../../../rdma-io/src/v3/completion/fd.rs) can park on a
 completion channel using the [reactor interface](../../../rdma-io/src/v3/reactor.rs).
-The [progress task](../../../rdma-io/src/v3/driver.rs) supports FD and
+The [progress task](../../../rdma-io/src/v3/driver.rs) supports dedicated FD
+(default), [shared FD](completion-modes.md#sizing-shared-fd-queues) and
 busy-poll modes, [device events](execution.md#device-event-handling),
 shutdown and abort. Only the Tokio adapter requires the `tokio` feature.
 [CM setup](../../../rdma-io/src/v3/cm.rs) and the public
@@ -231,7 +232,7 @@ Verbs                post work           dispatch completions
 ## Incremental scope
 
 1. **Standalone RDMA library.** Start with reliable-connected (RC) QPs,
-   registered pools, SEND/RECV and RDMA READ/WRITE in both completion modes.
+   registered pools, SEND/RECV and RDMA READ/WRITE in all completion modes.
    A direct caller must be able to connect, exchange data and shut down
    without constructing a transport. Resolve safety and progress for each
    operation before exposing it, not every [open question](open-questions.md)
@@ -252,11 +253,11 @@ The cell and routing tests inject completions without posting work. Tokio
 readiness tests use Unix socket pairs. Registration, empty CQ polling,
 FD arming and recording-backend tests use a local RDMA device. The live
 loopback tests use RXE to post SEND and RECV, both with direct sweeps and
-with an externally spawned task in both modes. The latter also verifies that
+with an externally spawned task in all modes. The latter also verifies that
 shutdown flushes an unmatched receive before the task exits.
 `cargo test -p rdma-io-tests --test safe_api_tests safe_v3_`
 exercises the public CM handshake, preposted receives, echo, disconnect
-isolation and abort in both modes on SIW or RXE by default. Set
+isolation and abort in all modes on SIW or RXE by default. Set
 `RDMA_V3_TEST_DEVICE` to select an exact CM device for all `safe_v3_` tests
 and a local device for v3 unit tests that do not specifically require RXE.
 An unknown name fails the test. Tests requiring InfiniBand or RoCE check
@@ -274,12 +275,12 @@ Device-dependent tests
 log `SKIPPED` and return when the required device is absent; failures on
 a selected device fail the test.
 
-Run the same direct operation and buffer tests in both modes: concurrent requests
+Run the same direct operation and buffer tests in all modes: concurrent requests
 on one QP, mixed completion batches, queue and pool exhaustion, posting and
 completion errors, dropped futures, echo without early reposting, and shutdown
 with pending receives. Verify that shutdown wakes an idle driver and that
 detached operations drain with no active waiters. Separately test the fd
-arm/park race, queued CM events in both modes, and busy-poll routing,
+arm/park race, queued CM events in all modes, and shared CQ routing,
 fairness and teardown across QPs sharing a CQ. Validate the transport library
 separately against its [protocol acceptance criteria](transport-migration.md#acceptance-criteria).
 

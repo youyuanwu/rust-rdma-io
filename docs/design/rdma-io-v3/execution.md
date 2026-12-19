@@ -24,9 +24,9 @@ The driver owns the routes; endpoints keep the control channel open without
 keeping retired QPs alive. Closing the last factory handle cannot invalidate
 active endpoints. Explicit shutdown and abort do not require dropping handles.
 
-Each turn sweeps the shared CQ pair once in busy-poll mode, or checks the
-dedicated FD pairs for progress. The task self-wakes and returns `Pending`
-when more work is needed. An idle FD task relies on the notifier and control
+Each turn checks one shared CQ pair (`SharedFd` or `BusyPoll`) or each
+dedicated pair (`Fd`). The task self-wakes and returns `Pending` when
+more work is needed. An idle FD task relies on the notifier and control
 wakers. There is no hidden executor, per-QP task or Tokio-specific yield.
 
 Current progress covers completions, device events, CM setup, managed
@@ -57,7 +57,7 @@ Reactor selection is independent of [completion mode](completion-modes.md).
 Busy-poll bypasses the reactor for data completions, not for connection
 management (CM) or asynchronous device events.
 
-| Event source | `Fd` | `BusyPoll` |
+| Event source | `Fd` and `SharedFd` | `BusyPoll` |
 |---|---|---|
 | Completion channel | Register fd and wait for CQ notifications | Poll CQs directly; no completion fd |
 | CM event channel | Register fd for connect, accept and disconnect | Same as `Fd` |
@@ -156,14 +156,14 @@ follow the [quarantine policy](teardown.md#driver-loss-or-unusable-cq).
 
 ## Multithreaded execution
 
-Both modes use thread-safe shared state. Driver handles and QP handles are
+All modes use thread-safe shared state. Driver handles and QP handles are
 `Send + Sync`. Operation futures, tickets and built-in buffer leases are
 `Send` so a task can submit on one worker and resume on another. A ticket
 still has one consumer. The Tokio driver future is `Send` and has exclusive
 responsibility for draining its CQs; it does not need to be `Sync`.
 
 Use the same [spawn and supervision pattern](README.md#using-the-core-directly)
-for either mode. Only the completion mode changes:
+for every mode. Only the completion mode changes:
 
 ```rust
 let (handle, driver) = RdmaDriver::builder()
@@ -209,7 +209,7 @@ On termination, stop admission and publish the reason before waking all
 observers, without waiting for DMA reclamation. Each waiter registers and
 rechecks the state to avoid missing a concurrent close. Dropping a waiter
 does not cancel the QP or other waiters. This needs no extra task or CQ
-polling in either completion mode.
+polling in any completion mode.
 
 Apply the [fault scope](resources.md#error-scope) to every affected QP.
 For example, a failed shared CQ closes all its QPs but not those on

@@ -1,4 +1,4 @@
-//! Arm-and-park progress for a dedicated CQ pair on one completion channel.
+//! Arm-and-park progress for one dedicated or shared CQ pair.
 
 use std::os::fd::AsFd;
 use std::sync::Arc;
@@ -10,11 +10,6 @@ use crate::cq::CompletionQueue;
 use crate::device;
 use crate::v3::{FdNotifier, Reactor};
 use crate::{Error, Result};
-
-pub(crate) enum FdProgress {
-    Work,
-    QpFault,
-}
 
 pub(crate) struct FdCompletion<N> {
     notifier: N,
@@ -34,9 +29,13 @@ impl<N: FdNotifier> FdCompletion<N> {
         let notifier = reactor.register(channel.as_fd())?;
         let send = CompletionQueue::with_shared_channel(ctx.clone(), send_depth, channel.clone())?;
         let recv = CompletionQueue::with_shared_channel(ctx, recv_depth, channel.clone())?;
+        let mut driver = CompletionDriver::new(send, recv)?;
+        // Provider rounding must not silently increase the configured admission budget.
+        driver.send.available = driver.send.available.min(send_depth as usize);
+        driver.recv.available = driver.recv.available.min(recv_depth as usize);
         Ok(Self {
             notifier,
-            driver: CompletionDriver::new(send, recv)?,
+            driver,
             channel,
             waiting: false,
         })
@@ -48,31 +47,23 @@ impl<N: FdNotifier> FdCompletion<N> {
         self.waiting = false;
     }
 
-    /// A ready result accounts for one bounded batch. Poll again after
-    /// processing it; only Pending permits the outer driver to park.
-    pub(crate) fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Result<FdProgress>> {
+    /// Poll one bounded batch. Only a zero count permits the outer driver to park.
+    pub(crate) fn poll_progress(
+        &mut self,
+        cx: &mut Context<'_>,
+        fail_qp: impl FnMut(u32, Error) -> Result<()>,
+    ) -> Result<usize> {
         if let Err(error) = self.poll_events(cx) {
             self.driver.stop();
-            return Poll::Ready(Err(error));
+            return Err(error);
         }
         if self.waiting {
-            return Poll::Pending;
+            return Ok(0);
         }
-        let mut progress = FdProgress::Work;
-        let count = self.driver.sweep_or_arm(|_, _| {
-            // The only identifiable QP on this pair has stopped admission.
-            // Its queues are still usable for terminal completions.
-            progress = FdProgress::QpFault;
-            Ok(())
-        })?;
-        match count {
-            0 => {
-                // poll_events installed the waker before arming and rechecking.
-                self.waiting = true;
-                Poll::Pending
-            }
-            _ => Poll::Ready(Ok(progress)),
-        }
+        let count = self.driver.sweep_or_arm(fail_qp)?;
+        // poll_events installed the waker before arming and rechecking.
+        self.waiting = count == 0;
+        Ok(count)
     }
 
     fn poll_events(&mut self, cx: &mut Context<'_>) -> Result<()> {
@@ -155,10 +146,10 @@ pub(crate) mod tests {
         let ctx = require_rdma_device!();
         let mut fd = FdCompletion::new(ctx, 16, 16, &TestReactor).unwrap();
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(fd.poll_progress(&mut cx).is_pending());
+        assert_eq!(fd.poll_progress(&mut cx, |_, e| Err(e)).unwrap(), 0);
         fd.recheck();
         assert!(fd.driver.send.armed && fd.driver.recv.armed);
-        assert!(fd.poll_progress(&mut cx).is_pending());
+        assert_eq!(fd.poll_progress(&mut cx, |_, e| Err(e)).unwrap(), 0);
 
         assert!(fd.on_event(std::ptr::null_mut()).is_err());
         assert!(fd.waiting && fd.driver.send.armed && fd.driver.recv.armed);
@@ -173,14 +164,14 @@ pub(crate) mod tests {
         let ctx = require_rdma_device!();
         let mut fd = FdCompletion::new(ctx, 16, 16, &TestReactor).unwrap();
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(fd.poll_progress(&mut cx).is_pending());
+        assert_eq!(fd.poll_progress(&mut cx, |_, e| Err(e)).unwrap(), 0);
         assert!(fd.notifier.waker.take().is_some());
-        assert!(fd.poll_progress(&mut cx).is_pending());
+        assert_eq!(fd.poll_progress(&mut cx, |_, e| Err(e)).unwrap(), 0);
         assert!(fd.notifier.waker.take().is_some());
         fd.notifier.failed = true;
         assert!(matches!(
-            fd.poll_progress(&mut cx),
-            Poll::Ready(Err(Error::ConnectionFault("test notifier failed")))
+            fd.poll_progress(&mut cx, |_, e| Err(e)),
+            Err(Error::ConnectionFault("test notifier failed"))
         ));
         assert!(fd.driver.stopped);
 

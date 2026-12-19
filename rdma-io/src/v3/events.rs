@@ -402,29 +402,31 @@ mod tests {
             .unwrap();
         let mut other = Box::pin(other.run());
         assert!(other.as_mut().now_or_never().is_none());
-        let (_handle, shared) = RdmaDriver::builder()
-            .reactor(TestReactor)
-            .completion_mode(CompletionMode::BusyPoll)
-            .build(ctx)
-            .unwrap();
-        let mut shared = Box::pin(shared.run());
-        assert!(shared.as_mut().now_or_never().is_none());
-        let Resource::Cq(cq) = *hub.resources.lock().unwrap().keys().next().unwrap() else {
-            panic!("expected the shared CQ pair");
-        };
-        let mut event = ibv_async_event {
-            event_type: IBV_EVENT_CQ_ERR,
-            ..Default::default()
-        };
-        event.element.cq = std::ptr::without_provenance_mut(cq);
-        hub.deliver(&mut event, |_| {});
-        assert!(matches!(
-            shared.now_or_never(),
-            Some(Err(Error::ConnectionFault(
-                "shared completion queue failed"
-            )))
-        ));
-        assert!(other.as_mut().now_or_never().is_none());
+        for mode in [CompletionMode::SHARED_FD, CompletionMode::BusyPoll] {
+            let (_handle, shared) = RdmaDriver::builder()
+                .reactor(TestReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let mut shared = Box::pin(shared.run());
+            assert!(shared.as_mut().now_or_never().is_none());
+            let Resource::Cq(cq) = *hub.resources.lock().unwrap().keys().next().unwrap() else {
+                panic!("expected the shared CQ pair");
+            };
+            let mut event = ibv_async_event {
+                event_type: IBV_EVENT_CQ_ERR,
+                ..Default::default()
+            };
+            event.element.cq = std::ptr::without_provenance_mut(cq);
+            hub.deliver(&mut event, |_| {});
+            assert!(matches!(
+                shared.now_or_never(),
+                Some(Err(Error::ConnectionFault(
+                    "shared completion queue failed"
+                )))
+            ));
+            assert!(other.as_mut().now_or_never().is_none());
+        }
         other_handle.shutdown();
         assert!(matches!(other.now_or_never(), Some(Ok(()))));
     }
@@ -488,11 +490,11 @@ mod tests {
     }
 
     #[test_log::test]
-    fn device_fatal_wakes_both_modes_without_cq_or_control_work() {
+    fn device_fatal_wakes_all_modes_without_cq_or_control_work() {
         let ctx = require_rdma_device!();
         let hub = Hub::for_context(&ctx);
         let mut running = Vec::new();
-        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        for mode in CompletionMode::TEST_MODES {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TestReactor)
                 .completion_mode(mode)
