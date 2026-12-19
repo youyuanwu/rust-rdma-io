@@ -10,7 +10,7 @@ use rdma_io::transport_common::MemoryWindowMode;
 use rdma_io::wr::QpType;
 
 use rdma_io_bench::common::{ClientOpts, require_read_ring};
-use rdma_io_bench::streams::{self, ApiVersion};
+use rdma_io_bench::streams::{self, ApiVersion, FdMode};
 use rdma_io_bench::{echo, grpc, h1};
 
 #[derive(Parser)]
@@ -25,6 +25,10 @@ struct Args {
     /// RDMA byte-stream implementation (rh1, rh2 and stream-echo).
     #[arg(long, value_enum, default_value = "v1")]
     api_version: ApiVersion,
+
+    /// V3 completion queues: per connection (fd, default) or per driver (shared-fd).
+    #[arg(long, value_enum)]
+    completion_mode: Option<FdMode>,
 
     /// RDMA transport: send-recv, read-ring, or credit-ring.
     /// Works with both rh2 and rh3 modes.
@@ -128,6 +132,7 @@ impl Args {
     fn client_opts(&self) -> ClientOpts {
         ClientOpts {
             api_version: self.api_version,
+            completion_mode: self.completion_mode.unwrap_or_default(),
             connect: self.connect,
             connections: self.connections,
             threads: self.threads,
@@ -184,6 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.require_mw,
         args.ring_max_msg,
         args.ring_queue_depth,
+        args.completion_mode,
     )?;
 
     // `--target-rps` (open-loop) is only meaningful for the echo and HTTP/1.1

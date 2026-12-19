@@ -189,6 +189,12 @@ just deploy-bench
 just run-bench mode=rh2 transport=send-recv api_version=v1 threads=1 connections=1 in_flight=8
 just run-bench mode=rh2 transport=send-recv api_version=v3 threads=1 connections=1 in_flight=8
 
+for completion in fd shared-fd; do
+    just run-bench mode=stream-echo transport=send-recv api_version=v3 \
+        completion_mode="$completion" threads=1 connections=16 in_flight=1 \
+        payload=64 warmup=2 duration=5
+done
+
 just bench-collect profile=smoke api_versions=v1,v3 transports=send-recv \
     in_flight=8 repeats=3 duration=5 warmup=2
 ```
@@ -204,6 +210,16 @@ just bench-collect profile=smoke api_versions=v1,v3 transports=send-recv \
   OpenSSL v1-style flush semantics for writes already posted to the NIC; it
   still delegates shutdown to the underlying v3 stream. `stream-echo` compares ordered
   bytes without TLS. It is distinct from the existing message-based `echo`.
+- For v3, `run-bench` passes `completion_mode=fd|shared-fd` to **both** endpoints.
+  `fd` (default) uses one CQ pair per connection; `shared-fd` uses one pair
+  per driver. Both park on notifications. Use multiple connections to measure
+  batching. When invoking the binaries directly, match `--completion-mode`,
+  `--connections`, `--in-flight` and ring settings on both ends. Each shared
+  CQ must fit the sum of its per-connection queue depths, including the extra
+  READ and token receive for read-ring. See [queue sizing](../../docs/design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues).
+  V3 JSON records the effective `completion_mode`; an explicit selection also
+  appends `-fd` or `-shared-fd` to result and log filenames. Omit the option
+  for v1. `bench-collect` still uses dedicated FD for v3.
 - Explicit `api_versions` selects `stream-echo` for the collector's `echo`
   scenario. TCP, if requested, is measured once per coordinate, not per API.
   Paired sweeps disable adaptive pruning. The report compares per-metric medians

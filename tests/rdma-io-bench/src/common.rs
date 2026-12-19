@@ -17,6 +17,7 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct ClientOpts {
     pub api_version: crate::streams::ApiVersion,
+    pub completion_mode: crate::streams::FdMode,
     pub connect: SocketAddr,
     pub connections: usize,
     pub threads: usize,
@@ -40,6 +41,8 @@ pub struct ClientOpts {
 #[derive(Clone, Debug)]
 pub struct ServerOpts {
     pub bind: SocketAddr,
+    pub connections: usize,
+    pub completion_mode: crate::streams::FdMode,
     pub cert: PathBuf,
     pub key: PathBuf,
 }

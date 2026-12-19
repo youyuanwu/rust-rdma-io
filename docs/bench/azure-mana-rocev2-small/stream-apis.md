@@ -1,5 +1,109 @@
 # Stream APIs: v1 vs v3 on single-core MANA
 
+## 2026-12-19: dedicated vs shared FD
+
+**At 64 connections, sharing the v3 completion queues cut client CPU per
+echo by 31-34% and increased throughput by 40-43% over dedicated FD.**
+At one connection the two modes used almost the same CPU. At four,
+sharing saved about 5% CPU but did not improve median throughput.
+The [RXE results](../local-rxe-streams.md#public-sharedfd-implementation)
+also show better scaling with more connections, but not the same gains.
+
+Two [single-core MANA VMs](README.md), `e2d8cec` plus the benchmark selector,
+same release binaries on both hosts. One Tokio worker per endpoint, 64 B
+payload, 2 s warmup, 5 s measured. Each load ran four passes in order
+**v1 / v3 FD / v3 SharedFd**, reversed on even passes. Each triple below
+uses that column order and shows the median of accepted runs. Changes are
+ratios of medians, **shared vs dedicated v3**, not vs v1. No peak tuning.
+
+### Stream echo
+
+118 of 120 attempts accepted, including all 40 SharedFd attempts. Three
+samples instead of four for dedicated FD at 16 SEND/RECV connections
+and v1 at 64 read-ring connections.
+
+| Transport | Connections × depth | req/s | Change | Client CPU µs/op | Change | p99 µs |
+|---|---:|---:|---:|---:|---:|---:|
+| SEND/RECV | 1 × 4 | 11,489.1 / 12,331.1 / 12,484.7 | +1.2% | 5.658 / 5.006 / 5.117 | +2.2% | 356 / 342 / 343.5 |
+| SEND/RECV | 4 × 1 | 11,729.1 / 12,603.6 / 11,495.1 | -8.8% | 9.365 / 12.448 / 11.831 | -5.0% | 372.5 / 369 / 395 |
+| SEND/RECV | 16 × 1 | 46,947.7 / 46,013.8 / 48,152.1 | +4.6% | 7.780 / 11.909 / 9.083 | -23.7% | 432 / 413 / 402.5 |
+| SEND/RECV | 32 × 1 | 93,816.6 / 88,630.5 / 96,683.5 | +9.1% | 6.737 / 10.044 / 7.583 | -24.5% | 405 / 468 / 403 |
+| SEND/RECV | 64 × 1 | 181,235.4 / 134,750.4 / 192,655.7 | +43.0% | 5.197 / 7.340 / 5.087 | -30.7% | 458.5 / 718.5 / 405 |
+| Read-ring | 1 × 4 | 12,121.4 / 11,140.0 / 11,737.5 | +5.4% | 3.127 / 4.637 / 4.664 | +0.6% | 336.5 / 370 / 352 |
+| Read-ring | 4 × 1 | 12,151.6 / 12,191.7 / 12,061.7 | -1.1% | 6.355 / 12.253 / 11.690 | -4.6% | 370.5 / 368.5 / 377 |
+| Read-ring | 16 × 1 | 48,685.4 / 47,431.0 / 48,030.3 | +1.3% | 5.447 / 11.317 / 8.499 | -24.9% | 404.5 / 409 / 514.5 |
+| Read-ring | 32 × 1 | 95,294.3 / 90,681.7 / 96,618.5 | +6.5% | 5.006 / 9.551 / 6.780 | -29.0% | 406.5 / 451 / 402.5 |
+| Read-ring | 64 × 1 | 184,493.6 / 136,171.8 / 190,113.7 | +39.6% | 4.228 / 7.278 / 4.807 | -33.9% | 422 / 701.5 / 401.5 |
+
+At 64 connections shared FD was slightly cheaper than v1 for SEND/RECV,
+but still cost more CPU than v1 for read-ring. Latency varied: one shared
+SEND/RECV run had a 1,050 µs p99 vs 402-406 µs in the other three.
+
+### TLS follow-up and tail latency at 64 × 1
+
+All 24 TLS SEND/RECV attempts passed. **Read-ring TLS was unreliable in
+both v3 modes.** The last two rows are incomplete; do not infer speedups.
+
+| Workload | Transport | Accepted (of 4 each) | req/s | Client CPU µs/op | p99 µs |
+|---|---|---:|---:|---:|---:|
+| gRPC | SEND/RECV | 4 / 4 / 4 | 53,596.4 / 53,473.2 / 75,690.1 | 17.713 / 18.519 / 13.053 | 3330 / 1644.5 / 1207.5 |
+| HTTP/1.1 | SEND/RECV | 4 / 4 / 4 | 118,974.3 / 93,897.1 / 160,584.8 | 8.469 / 10.554 / 6.190 | 687.5 / 957 / 495 |
+| gRPC | Read-ring | 3 / 0 / 0 | 70,494.4 / — / — | 14.072 / — / — | 1252 / — / — |
+| HTTP/1.1 | Read-ring | 4 / 2 / 1 | 141,101.1 / 97,331.7 / 168,011.0 | 7.023 / 10.130 / 5.845 | 580 / 1017 / 595 |
+
+For the comparable 64-connection loads, median per-run p99.9 and maximum
+latency (µs), **not** percentiles of a pooled histogram:
+
+| Workload | Transport | p99.9 | Maximum |
+|---|---|---:|---:|
+| Stream echo | SEND/RECV | 1221 / 1228 / 682.5 | 2231 / 2920 / 1767.5 |
+| Stream echo | Read-ring | 815 / 1096.5 / 794 | 1429 / 2465 / 1829 |
+| gRPC | SEND/RECV | 5839 / 2955 / 2142 | 113247 / 17035 / 13191 |
+| HTTP/1.1 | SEND/RECV | 1687 / 1564.5 / 1034 | 390399 / 3165 / 2702 |
+
+### Rejections and reproduction
+
+**152/168 accepted**, 55,803,173 measured requests, zero request errors in
+accepted samples. Rejected runs were not replaced. Smoke tests and isolated
+rechecks are excluded.
+
+- Echo: the dedicated SEND/RECV client timed out at 16 connections. The v1
+  read-ring server timed out waiting for the peer token at 64 connections.
+  Both passed separately after rebooting the pair.
+- Read-ring gRPC: v1 timed out waiting for a token and dedicated FD lost
+  a connection during setup. On separate clean boots v1 passed and dedicated
+  FD instead reported server WC 21/1023. Two accepted SEND/RECV gRPC runs
+  (one per v3 mode) retried a connection before warmup.
+- Twelve scheduled v3 read-ring TLS runs reported server work completion
+  status 21, vendor error 1023: seven gRPC (three dedicated, four shared)
+  and five HTTP/1.1 (two dedicated, three shared). Nine clients exited
+  successfully; three shared gRPC clients reported ring failure after
+  warmup. Neither the cause nor the precise failure phase is established.
+
+From the deployment workspace, run `just deploy-bench` once. Example pass:
+
+```sh
+for variant in v1 fd shared-fd; do
+    set -- api_version=v1
+    if [ "$variant" != v1 ]; then
+        set -- api_version=v3 completion_mode="$variant"
+    fi
+    just BENCH_OUT="$PWD/build/shared-fd/echo-send-recv-64/pass1/$variant" \
+        run-bench "$@" mode=stream-echo transport=send-recv connections=64 \
+        threads=1 in_flight=1 payload=64 warmup=2 duration=5 save_logs=true
+done
+```
+
+Use a fresh output directory per attempt. Repeat for the loads above with
+`transport=send-recv|read-ring`, `mode=stream-echo|rh2|rh1`. Both endpoints
+use the same mode. [Shared CQ budgets](../../design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues)
+sum the per-QP depths: at 64 × 1, 128 send and 512 receive entries for
+SEND/RECV, 1,088 each for read-ring. Server logs confirmed the mode and
+budgets. SHA-256 on both VMs:
+
+- Client: `0374259163424dc921f3fec8895e553bdf53afa4ee77daf5d0d74ac22201d078`
+- Server: `c668f85940c7cdb3c197fbdcbeceb70ed9106906b380a855557f6459e440c253`
+
 ## 2026-12-19: per-CQ notification tracking
 
 **Date:** 2026-12-19 UTC · **Environment:** [Two Standard_F1als_v7 VMs](README.md) ·
