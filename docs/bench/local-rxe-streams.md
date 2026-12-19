@@ -117,12 +117,13 @@ They do not include all ownership costs such as reference counting.
   and v3 requests queues matching its pools. This is headroom for echo,
   not flow control for arbitrary byte streams.
 - **Drain before arming (`e8d4090`).** The [FD driver](../../rdma-io/src/v3/completion/fd.rs)
-  polls both queues first. Only after an empty sweep does it arm both
+  polled both queues first. Only after an empty sweep did it arm both
   queues and immediately recheck them before parking. The recheck catches
   completions racing with arming. Compared with the previous v3 read-ring
   sweep at depth eight, throughput rose from 132,529 to 168,187 req/s and
   CPU fell from 7.395 to 5.831 µs/op. Tracking each queue's armed state
-  separately did not consistently improve on this approach.
+  separately did not consistently improve these single-connection results,
+  but [proved necessary on MANA](#per-cq-notification-tracking).
 - **Not retained.** Suppressing writer wakeups after successful writes
   gave no consistent benefit in 16 paired trials. In a separate runtime
   comparison, switching both processes from Tokio's one-worker multithread
@@ -130,15 +131,370 @@ They do not include all ownership costs such as reference counting.
   21% at depth one and 14% at depth four. Neither experiment changed the
   shipped runtime or protocol.
 
-Next, measure [registry dispatch and receipt release](../../rdma-io/src/v3/registry.rs)
-and [ticket collection](../../rdma-io/src/v3/submitted.rs) separately.
-Check any optimization against cancellation, early completion and teardown
-tests. Repeat on hardware and with larger payloads and multiple connections
-before generalizing these results.
+## Follow-up: operation costs and FD scheduling
+
+**2026-12-19 UTC, `a3fee21`, same RXE host.** Neither bypassing the
+ticket lock nor changing when the FD driver checks for more work gave
+a consistent CPU improvement. The following probes were temporary.
+
+### Operation bookkeeping
+
+A release-mode test pinned to CPU 6 used real registered buffers and
+synthetic successful completions. It timed the [registry](../../rdma-io/src/v3/registry.rs)
+and [ticket](../../rdma-io/src/v3/submitted.rs) paths on one thread without
+calling verbs, polling hardware or scheduling tasks. Each number is the
+median of seven trials after warmup, with 320,000 operations per trial
+in batches of 32. The WRITE used immediate data, and RECV used a
+64-byte message.
+
+| Stage | WRITE ns/op | RECV ns/op |
+|---|---:|---:|
+| Register operation and allocate cell | 56.9 | 51.5 |
+| Confirm successful post | 26.1 | 24.7 |
+| Poll pending ticket with a no-op waker | 8.4 | 8.4 |
+| Dispatch completion | 27.8 | 27.2 |
+| Collect ready ticket, excluding receipt release | 38.1 | 45.3 |
+| Release receipt and return result capacity | 13.7 | 13.6 |
+| **Whole operation, collected after dispatch** | **156.2** | **153.9** |
+
+The last row is a separate end-to-end timing of the bookkeeping path,
+not the sum of the rows above. It skips the pending poll and releases
+the receipt normally. One WRITE and one RECV together cost about
+0.31 µs in this test, of which isolated receipt releases cost about
+0.03 µs. These are not savings estimates: the test excludes contention,
+real wakeups, provider calls and the rest of the live stream path.
+
+Trying `Arc::try_unwrap` before locking a completed cell increased the
+whole-operation times to 172.2 and 164.2 ns. Inlining just the posting
+resolution reduced its isolated time to about 16 ns but barely changed
+the whole-operation times (153.3 and 154.4 ns). Neither result justifies
+changing ownership, cancellation or result accounting.
+
+### When to recheck the completion queues
+
+Two independent experiments used the [local runner's](../../tests/benchv3/local.py)
+v3 read-ring workload on CPUs 4 and 6. Each compared an unmodified release
+build, an instrumented control and two variants. Four repeats per depth
+rotated the order of the four builds/settings, with 1 s warmup and 3 s
+measurement. All 128 attempts completed without RNR errors.
+
+The table shows **change in median client CPU per reply** relative to
+each experiment's own unmodified build. Positive means more CPU.
+
+| Depth | Recheck immediately after one CQE | Recheck after any work | Defer arming one empty turn | Defer two empty turns |
+|---|---:|---:|---:|---:|
+| 1 | +2.0% | +11.3% | -0.1% | -0.5% |
+| 4 | +4.3% | +18.9% | +2.4% | +1.7% |
+| 8 | +4.4% | +25.5% | -0.5% | -1.7% |
+| 32 | -1.1% | -3.3% | -2.7% | +1.3% |
+
+The immediate variants ran one extra sweep-or-arm pass in the same driver
+turn instead of yielding first. At depth one, rechecking after any work
+reduced driver polls from about 3.7 to 2.0 per reply versus the instrumented
+control, but throughput fell from 17,914 to 13,550 req/s versus stock.
+The deferred variants self-woke after an empty sweep before returning to
+the normal arm-and-recheck sequence. Their small gains varied by depth.
+**Keep the existing drain-first policy.** Fewer driver polls alone are
+not a reliable proxy for lower CPU cost.
+
+### Registering ring completions earlier
+
+The [ring writer](../../rdma-io/src/v3/stream/ring_io.rs) normally requests
+a progress wake after posting. Progress polls the oldest WRITE ticket to
+register its waker. Two temporary variants tested whether that scheduling
+step accounts for the CPU gap:
+
+- **First only:** request a wake only when the outstanding WRITE queue
+  changes from empty to nonempty. Keep control and ledger-restoration
+  wakeups independent.
+- **Direct:** also register the last progress waker on that first ticket
+  immediately after submission. Fall back to a wake if the ticket already
+  completed or progress had not yet supplied a waker.
+
+The counter below is **client progress polls with no data WRITE or receive
+completion, per local WRITE**, including warmup. A poll can still perform
+control work. The CPU columns compare the three instrumented versions,
+not the earlier uninstrumented release numbers. Each value is a median of
+four read-ring runs (1 s warmup, 3 s measurement, one connection).
+
+| Depth | Normal polls | First only | Direct | Normal CPU µs/op | First only | Direct |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 1.000 | 1.000 | 0.001 | 31.152 | 30.515 | 29.279 |
+| 4 | 0.626 | 0.194 | 0.001 | 10.714 | 10.475 | 10.821 |
+| 8 | 0.565 | 0.029 | 0.001 | 5.844 | 5.791 | 5.836 |
+| 32 | 0.473 | 0.003 | 0.001 | 4.694 | 4.689 | 4.656 |
+
+Direct registration removed nearly all such polls, but the depth-one
+CPU improvement shrank to 2% in eight longer paired repeats and only
+four pairs improved. With four connections on one worker it saved about
+1% at depths one and four. Registering credit SENDs immediately also
+gave no consistent gain. With counters removed, the first-only variant
+changed median CPU by -1.0% to +0.4% across 30 stock/candidate pairs
+(read-ring depths 4, 8, 32; credit-ring depths 4, 8). Neither change was
+retained. The number of wake requests is not the number of task switches.
+
+### Client worker count
+
+**Changing only the number of client workers had a much larger effect.**
+These measurements used stock `a3fee21`, one connection, 64-byte stream
+echo, depth four and a fixed one-worker server on CPU 2. The client
+process could use CPUs 4 and 6 in both cases. Each cell is the median
+of four runs with 1 s warmup and 4 s measurement. Paired values are
+**one / two Tokio client workers**, not v1 / v3. The runner's usual
+one-worker setup was overridden by a temporary harness.
+
+| Transport | API | Client CPU µs/op | CPU change | req/s | Voluntary switches/reply |
+|---|---|---:|---:|---:|---:|
+| SEND/RECV | v1 | 9.337 / 9.491 | +1.6% | 52,447 / 52,150 | 0.477 / 0.472 |
+| SEND/RECV | v3 | 10.520 / 18.107 | +72.1% | 76,984 / 65,403 | 0.194 / 0.716 |
+| Read-ring | v1 | 8.651 / 8.704 | +0.6% | 61,196 / 61,239 | 0.341 / 0.338 |
+| Read-ring | v3 | 10.451 / 17.362 | +66.1% | 78,463 / 63,285 | 0.177 / 0.725 |
+
+Voluntary switches were sampled from client thread status over 3 s and
+normalized by the measured rate. One RNR error occurred across the four
+two-worker v3 SEND/RECV runs; none occurred in read-ring. Restricting
+the one-worker read-ring client to CPU 6 alone made little difference
+(10.544 µs/op on v3).
+
+In separate process-scoped `perf stat` runs, v3 went from effectively
+zero `futex` calls per reply with one worker to 0.54–0.55 with two.
+Both v1 configurations stayed near zero. In a two-worker v3 read-ring
+trace, over 99% of recorded futex stacks included `parking_lot` condition
+variable waits or notifications. This points to worker parking and waking,
+not primarily contention on the registry mutex. It does not establish
+how much CPU time each wake costs. SEND/RECV has no separate ring progress
+task, so changing ring wakeups alone cannot explain the shared penalty.
+
+Treat the two-worker result as a runtime scheduling diagnostic, not the
+v1/v3 baseline. Keep one pinned Tokio worker per endpoint for API comparisons.
+The runner uses the multithread runtime with `--threads 1`; measure Tokio's
+`current_thread` runtime separately rather than mixing the two in a series.
+
+### One worker, four requests in flight
+
+On `a3fee21` (2026-12-19 UTC), both endpoints used the original release
+binaries, one worker each, server CPU 4 and client CPU 6. Only documentation
+was dirty. The total request limit stayed at four while the number of
+connections increased and the depth per connection decreased. All 36
+attempts completed without request errors or RNR retries. Values are
+medians of three runs per API (64 B, 2 s warmup, 5 s measurement).
+Paired cells are **v1 / v3**.
+
+| Transport | Connections × depth | v1 req/s | v3 req/s | Change | Client CPU µs/op | p99 µs |
+|---|---:|---:|---:|---:|---:|---:|
+| SEND/RECV | 1 × 4 | 51,861.6 | 76,437.2 | +47.4% | 9.550 / 10.800 | 111 / 92 |
+| SEND/RECV | 2 × 2 | 68,635.2 | 64,676.6 | -5.8% | 12.094 / 13.761 | 93 / 108 |
+| SEND/RECV | 4 × 1 | 64,527.2 | 52,129.8 | -19.2% | 14.116 / 18.531 | 99 / 135 |
+| Read-ring | 1 × 4 | 61,168.0 | 75,637.4 | +23.7% | 8.926 / 10.676 | 94 / 95 |
+| Read-ring | 2 × 2 | 60,322.2 | 64,116.6 | +6.3% | 10.546 / 13.881 | 100 / 109 |
+| Read-ring | 4 × 1 | 64,277.2 | 52,860.0 | -17.8% | 13.718 / 18.350 | 101 / 131 |
+
+V3 led at 1 × 4 but trailed on both transports at 4 × 1, without adding
+workers. This comparison alone cannot separate the cost of servicing
+more QPs from the loss of batching at smaller per-connection depths.
+The [queue layout experiment](#sharing-fd-completion-queues) below
+separates idle connections from active ones.
+
+```sh
+just bench-local transport=send-recv,read-ring connections=1 in_flight=4 device=rxe0
+just bench-local transport=send-recv,read-ring connections=2 in_flight=2 device=rxe0
+just bench-local transport=send-recv,read-ring connections=4 in_flight=1 device=rxe0
+```
+
+Local archives in order under `build/bench/local-rxe/`:
+`20261219T025259.384183Z`, `20261219T025424.393140Z`, `20261219T025549.675278Z`.
+
+### Sharing FD completion queues
+
+**2026-12-19 UTC, `a3fee21` plus temporary probes.** The single-worker
+slowdown came mainly from servicing multiple **active** CQ pairs, not
+from iterating over four routes. Sharing a send CQ, receive CQ and
+completion channel across QPs recovered the lost throughput without busy
+polling. This was an experiment, not a change to the default FD driver.
+
+The following three experiments used the same pinned CPUs (server 4,
+client 6), one worker per endpoint, 64-byte echoes, 1 s warmup and 3 s
+measurement. Each result is the median of three runs, rotating variant
+order. All 312 attempts completed without request errors or RNR retries.
+
+**Idle vs active (96 runs).** Open the idle connections before warmup,
+keep them established without sending data and close them after sampling.
+With four QPs and four requests in flight in each row, changing only the
+distribution of work gave these v3 read-ring results:
+
+| Active × depth | Idle QPs | CPU µs/op | CQ polls/reply | Arms/reply | Events/reply | CQEs/nonempty poll |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 × 4 | 3 | 10.95 | 3.76 | 1.08 | 0.73 | 1.66 |
+| 2 × 2 | 2 | 14.02 | 5.60 | 1.80 | 1.09 | 1.52 |
+| 4 × 1 | 0 | 18.35 | 9.43 | 3.14 | 1.93 | 1.00 |
+
+Counters cover the active client QPs over the connection lifetime, including
+warmup. Parked QPs still incur route and readiness checks but rarely poll
+the hardware queues. At 1 × 4, increasing idle QPs from 0 to 3 to 31
+raised read-ring CPU from 10.70 to 10.95 to 12.00 µs/op. Idle scanning
+is measurable at larger counts but does not explain the 4 × 1 regression.
+
+**Notification policy vs sharing (108 runs).** Deferring rearming of empty
+dedicated pairs while other QPs made progress helped some deeper pipelines,
+but at 4 × 1 read-ring CPU barely changed (18.37 to 18.29 µs/op).
+Instead, the shared FD prototype routed CQEs by QP number and direction,
+retained per-QP admission limits and used the existing drain, arm and
+recheck sequence once per shared pair. At 4 × 1 this cut client arms
+from 3.19 to 0.65 and CQ polls from 9.55 to 3.21 per reply. At 16 × 4
+the average nonempty poll grew from 3.28 to 6.34 completions.
+
+**Capacity-matched confirmation (108 runs).** Remove the counters and
+compare stock v1, stock v3 and the shared FD prototype. Request the sum
+of the dedicated v3 depths in each direction for the shared CQs, rather
+than the initial fixed 1,024-entry budget. Both endpoints use the same
+variant. Each cell lists **v1 / dedicated v3 / shared v3**.
+
+| Transport | Connections × depth | req/s | Client CPU µs/op | p99 µs |
+|---|---:|---:|---:|---:|
+| SEND/RECV | 1 × 4 | 50,921 / 76,700 / 76,291 | 9.885 / 10.689 / 10.583 | 111 / 93 / 93 |
+| SEND/RECV | 2 × 2 | 68,613 / 65,439 / 82,540 | 12.056 / 13.662 / 10.944 | 93 / 107 / 94 |
+| SEND/RECV | 4 × 1 | 64,777 / 52,158 / 85,641 | 14.048 / 18.469 / 11.221 | 99 / 134 / 93 |
+| SEND/RECV | 4 × 4 | 153,688 / 144,778 / 225,091 | 6.495 / 6.792 / 4.413 | 185 / 279 / 119 |
+| SEND/RECV | 16 × 1 | 83,730 / 68,203 / 168,038 | 12.034 / 14.662 / 5.919 | 246 / 449 / 168 |
+| SEND/RECV | 16 × 4 | 179,908 / 173,424 / 246,842 | 5.561 / 5.709 / 3.991 | 508 / 879 / 468 |
+| Read-ring | 1 × 4 | 61,374 / 79,503 / 77,776 | 8.877 / 10.471 / 10.843 | 94 / 90 / 92 |
+| Read-ring | 2 × 2 | 60,739 / 65,402 / 79,623 | 10.537 / 13.710 / 11.158 | 100 / 107 / 95 |
+| Read-ring | 4 × 1 | 64,603 / 53,183 / 84,009 | 13.717 / 18.214 / 11.467 | 101 / 131 / 92 |
+| Read-ring | 4 × 4 | 189,811 / 144,771 / 222,999 | 5.181 / 6.769 / 4.425 | 160 / 273 / 114 |
+| Read-ring | 16 × 1 | 85,198 / 67,617 / 161,657 | 11.726 / 14.740 / 6.124 | 246 / 471 / 155 |
+| Read-ring | 16 × 4 | 211,053 / 174,151 / 251,810 | 4.605 / 5.685 / 3.932 | 493 / 892 / 418 |
+
+Shared FD used less CPU than dedicated v3 in all 30 multi-connection
+pairs. There was no consistent single-connection advantage. Sharing also
+makes CQ capacity a driver-wide budget, and a CQ failure can affect every
+attached QP. Before adopting it, test capacity exhaustion and reuse,
+QP-local vs CQ-wide failures, teardown and fairness between hot and quiet
+connections. Validate on hardware separately. The temporary variants
+are not options in `bench-local`.
+
+## Per-CQ notification tracking
+
+**2026-12-19 UTC, `a3fee21` vs `59b9d2f` (merged as `a454d6c`).**
+An event consumes only the emitting CQ's one-shot notification request.
+The driver now leaves the other CQ armed, even if polling already reaped
+its completions. On [MANA](azure-mana-rocev2-small/stream-apis.md#lost-cq-notifications-on-mana),
+the parent produced 0/27 valid v3 runs, compared with 26/27 before
+drain-first polling and 25/27 after the fix. There is no valid direct
+parent CPU comparison on those hosts.
+
+On RXE, 56 alternating v3 runs with one pinned worker per endpoint
+showed lower client CPU cost particularly with multiple active connections.
+Changes compare medians against the immediate parent, not v1.
+
+| Transport | Connections × depth | Before µs/op | After µs/op | CPU change | req/s change |
+|---|---:|---:|---:|---:|---:|
+| SEND/RECV | 1 × 8 | 5.614 | 5.660 | +0.8% | -3.9% |
+| SEND/RECV | 4 × 1 | 18.352 | 17.162 | -6.5% | +4.5% |
+| Read-ring | 1 × 1 | 29.610 | 29.464 | -0.5% | -7.6% |
+| Read-ring | 1 × 4 | 10.587 | 10.545 | -0.4% | -10.5% |
+| Read-ring | 4 × 1 | 18.322 | 17.099 | -6.7% | +4.9% |
+| Read-ring | 4 × 4 | 6.781 | 6.063 | -10.6% | +10.5% |
+| Read-ring | 16 × 1 | 14.797 | 13.202 | -10.8% | +11.4% |
+
+Six longer read-ring 1 × 4 pairs confirmed lower throughput in every
+pair: median 78,265 to 69,870 req/s (-10.7%), despite CPU falling from
+10.611 to 10.465 µs/op. Median p50 rose from 44 to 52 µs and p99 from
+93 to 97 µs. All 68 attempts completed without request errors or RNR
+retries. The cause of the extra latency remains open.
+
+### Shared FD after per-CQ tracking
+
+**2026-12-19 UTC, `a454d6c`, same RXE host.** Sharing still helped with
+multiple active connections. Against dedicated v3, the prototype used
+less client CPU, delivered more replies per second and had lower p99 in
+**all 30 multi-connection pairs**. Across those ten workloads, median
+CPU/op fell 13–55% and throughput rose 15–124%. Against v1, shared v3
+won 30/30 on throughput and 27/30 on CPU. One connection showed no
+consistent gain.
+
+The prototype shared one send CQ, one receive CQ and their channel per
+driver. It kept independent one-shot requests per CQ, bounded sweeps,
+FD parking, QP-number routing and per-QP reservations. As in the
+[earlier experiment](#sharing-fd-completion-queues), each shared CQ
+requested the sum of the dedicated depths in its direction. Both peers
+used the same variant. No polling thread or extra worker was added.
+
+**Uninstrumented comparison (126 runs).** Stock v1 and dedicated v3
+used the same merged release binaries. Each cell shows **v1 / dedicated
+v3 / shared v3**, medians of three runs rotating the starting variant.
+One Tokio worker per endpoint (server CPU 4, client CPU 6), 64 B echoes,
+1 s warmup, 3 s measurement.
+
+| Transport | Connections × depth | req/s | Client CPU µs/op | p50 µs | p99 µs |
+|---|---:|---:|---:|---:|---:|
+| SEND/RECV | 1 × 1 | 15,480 / 16,838 / 16,166 | 26.206 / 30.090 / 31.047 | 55 / 47 / 49 | 83 / 87 / 88 |
+| SEND/RECV | 1 × 4 | 51,406 / 69,531 / 71,068 | 9.722 / 10.386 / 10.592 | 74 / 51 / 51 | 113 / 94 / 95 |
+| SEND/RECV | 2 × 2 | 69,268 / 64,215 / 74,978 | 12.031 / 13.063 / 11.070 | 50 / 54 / 44 | 92 / 106 / 95 |
+| SEND/RECV | 4 × 1 | 65,029 / 54,542 / 82,246 | 14.045 / 17.274 / 11.348 | 51 / 64 / 38 | 99 / 125 / 97 |
+| SEND/RECV | 4 × 4 | 152,875 / 158,994 / 222,816 | 6.454 / 6.180 / 4.430 | 96 / 90 / 65 | 185 / 232 / 123 |
+| SEND/RECV | 16 × 1 | 82,407 / 75,141 / 168,465 | 12.256 / 13.213 / 5.896 | 200 / 198 / 87 | 251 / 409 / 170 |
+| SEND/RECV | 16 × 4 | 178,709 / 181,979 / 246,994 | 5.558 / 5.449 / 3.981 | 364 / 318 / 244 | 514 / 844 / 478 |
+| Read-ring | 1 × 1 | 15,992 / 17,751 / 17,568 | 17.509 / 28.542 / 29.237 | 55 / 48 / 48 | 84 / 82 / 84 |
+| Read-ring | 1 × 4 | 62,162 / 71,290 / 70,004 | 8.761 / 10.310 / 10.142 | 59 / 51 / 52 | 93 / 95 / 96 |
+| Read-ring | 2 × 2 | 61,011 / 63,594 / 72,858 | 10.416 / 13.022 / 11.325 | 59 / 55 / 46 | 100 / 107 / 99 |
+| Read-ring | 4 × 1 | 65,051 / 55,945 / 81,437 | 13.743 / 17.048 / 11.502 | 53 / 63 / 39 | 100 / 121 / 95 |
+| Read-ring | 4 × 4 | 189,569 / 158,625 / 224,794 | 5.170 / 6.157 / 4.374 | 75 / 91 / 66 | 160 / 227 / 116 |
+| Read-ring | 16 × 1 | 85,317 / 75,189 / 160,765 | 11.760 / 13.211 / 6.172 | 195 / 194 / 89 | 245 / 424 / 159 |
+| Read-ring | 16 × 4 | 213,318 / 185,368 / 249,989 | 4.623 / 5.325 / 3.934 | 306 / 309 / 245 | 457 / 849 / 422 |
+
+The extreme tail needs a separate check. Shared v3 improved p99.9 over
+dedicated v3 in 29/30 multi-connection pairs, but improved the maximum
+in only 6/30. The median of those 30 per-run maxima rose from 1.47 to
+4.02 ms. Faster runs also sample more requests in three seconds. Compare
+equal request counts and per-connection tails under mixed hot and quiet
+traffic before attributing these spikes to unfairness.
+
+**Read-ring counters (32 separate runs).** Four alternating pairs per
+row, 1 s warmup and 2 s measurement. Client counters and reply counts
+cover the whole connection lifetime including warmup. Medians are
+**dedicated v3 / shared v3**.
+
+| Connections × depth | CQ polls/reply | Arms/reply | Events/reply | CQEs/nonempty poll |
+|---|---:|---:|---:|---:|
+| 1 × 4 | 3.949 / 3.917 | 0.611 / 0.610 | 0.611 / 0.610 | 1.756 / 1.792 |
+| 4 × 1 | 9.590 / 3.401 | 1.905 / 0.390 | 1.905 / 0.390 | 1.001 / 1.244 |
+| 16 × 1 | 8.384 / 1.202 | 1.500 / 0.050 | 1.500 / 0.050 | 1.001 / 2.234 |
+| 16 × 4 | 2.070 / 0.439 | 0.329 / 0.019 | 0.329 / 0.019 | 3.324 / 6.324 |
+
+The savings coincide with fewer polls and notification requests per reply
+and larger batches. All 158 runs completed without request errors, RNR,
+completer retries or out-of-sequence requests. Local samples and logs:
+`build/bench/local-rxe/20261219-shared96/{clean,count}`. The prototype
+was removed. These results support testing an opt-in shared layout, not
+changing the default or assuming the same gains on MANA.
+
+### Public SharedFd implementation
+
+**2026-12-19 UTC, `1eb1103`, 48 RXE runs.** A temporary benchmark selector
+switched both endpoints between dedicated FD and the public
+[`SharedFd` mode](../design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues).
+The shared budgets matched the sum of the QP depths in each direction.
+Same pinned workers, 64 B echoes, 1 s warmup and 3 s measurement as above.
+Cells show **dedicated / shared** medians of four alternating pairs.
+
+| Transport | Connections × depth | req/s | Client CPU µs/op | CPU change | p99 µs |
+|---|---:|---:|---:|---:|---:|
+| SEND/RECV | 1 × 4 | 71,155 / 71,517 | 10.587 / 10.648 | +0.6% | 92 / 92 |
+| SEND/RECV | 4 × 1 | 54,937 / 82,198 | 17.202 / 11.343 | -34.1% | 125.5 / 95.5 |
+| SEND/RECV | 16 × 1 | 74,816 / 167,313 | 13.299 / 5.947 | -55.3% | 411 / 171.5 |
+| Read-ring | 1 × 4 | 70,863 / 68,952 | 10.397 / 10.445 | +0.5% | 95.5 / 96 |
+| Read-ring | 4 × 1 | 55,511 / 80,966 | 17.234 / 11.628 | -32.5% | 122.5 / 95 |
+| Read-ring | 16 × 1 | 75,310 / 159,343 | 13.168 / 6.208 | -52.9% | 423.5 / 155 |
+
+Shared FD used less CPU in all 16 multi-connection pairs. At 16 × 1,
+p99 improved but median per-run maxima rose from 0.91 to 5.56 ms for
+SEND/RECV and 0.70 to 4.63 ms for read-ring. No request errors or RXE
+retries occurred. Dedicated FD remains the default; the temporary selector
+is not part of the benchmark CLI.
 
 ## Reproduction and archives
 
-The four matched collections recorded these commands. The `baseline=`
+The original four matched collections recorded these commands. The `baseline=`
 arguments add a previous-v3 comparison; omit them on a fresh checkout.
 They do not affect the v1/v3 workload.
 
