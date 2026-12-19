@@ -233,6 +233,12 @@ async fn connect_v3(handle: &DriverHandle, addr: SocketAddr) -> rdma_io::Result<
     retry_addr_in_use("v3 connect", || handle.connect(addr)).await
 }
 
+const SHARED_FD: CompletionMode = CompletionMode::SharedFd(QueueDepths {
+    send: 256,
+    recv: 256,
+});
+const V3_MODES: [CompletionMode; 3] = [CompletionMode::Fd, SHARED_FD, CompletionMode::BusyPoll];
+
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_cm_send_recv_echo() {
     use futures_util::FutureExt;
@@ -240,7 +246,7 @@ async fn safe_v3_cm_send_recv_echo() {
     use rdma_io_tests::test_helpers::connect_addr_for;
 
     let ctx = require_v3_device!();
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+    for mode in V3_MODES {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TokioReactor)
@@ -326,63 +332,65 @@ async fn safe_v3_cm_send_recv_echo() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
-async fn safe_v3_busy_close_delivers_receives_beyond_one_batch() {
+async fn safe_v3_shared_close_delivers_receives_beyond_one_batch() {
     use rdma_io_tests::test_helpers::connect_addr_for;
 
     let ctx = require_v3_device!();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let (tx, sender) = RdmaDriver::builder()
-            .reactor(TokioReactor)
-            .build(ctx.clone())
-            .unwrap();
-        let send_task = tokio::spawn(sender.run());
-        let (rx, receiver) = RdmaDriver::builder()
-            .reactor(TokioReactor)
-            .completion_mode(CompletionMode::BusyPoll)
-            .build(ctx)
-            .unwrap();
-        let mut progress = std::pin::pin!(receiver.run());
-        let setup = async {
-            let listener = listen_v3(&rx).await;
-            let addr = connect_addr_for(Some(listener.local_addr()));
-            let mut pairs = Vec::new();
-            let options = ConnectionOptions::default().receive_pool(PoolConfig {
-                buffer_count: 16,
-                buffer_size: 8,
-            });
-            for _ in 0..5 {
-                pairs.push(
-                    tokio::try_join!(connect_v3(&tx, addr), listener.accept_with(options),)
-                        .unwrap(),
-                );
+    for mode in [SHARED_FD, CompletionMode::BusyPoll] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (tx, sender) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .build(ctx.clone())
+                .unwrap();
+            let send_task = tokio::spawn(sender.run());
+            let (rx, receiver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let mut progress = std::pin::pin!(receiver.run());
+            let setup = async {
+                let listener = listen_v3(&rx).await;
+                let addr = connect_addr_for(Some(listener.local_addr()));
+                let mut pairs = Vec::new();
+                let options = ConnectionOptions::default().receive_pool(PoolConfig {
+                    buffer_count: 16,
+                    buffer_size: 8,
+                });
+                for _ in 0..5 {
+                    pairs.push(
+                        tokio::try_join!(connect_v3(&tx, addr), listener.accept_with(options),)
+                            .unwrap(),
+                    );
+                }
+                pairs
+            };
+            let pairs = tokio::select! {
+                exit = &mut progress => panic!("receiver exited during setup: {exit:?}"),
+                pairs = setup => pairs,
+            };
+            // Pause only the receiving driver. Four QPs fill its first sweep;
+            // the last QP has one successful receive followed by unused slots.
+            for (index, (client, _)) in pairs.iter().enumerate() {
+                let mut buf = RegisteredBuf::register(client.pd(), vec![index as u8]).unwrap();
+                for _ in 0..if index == 4 { 1 } else { 16 } {
+                    let (result, returned) = client.send(buf).await;
+                    result.unwrap();
+                    buf = returned;
+                }
             }
-            pairs
-        };
-        let pairs = tokio::select! {
-            exit = &mut progress => panic!("receiver exited during setup: {exit:?}"),
-            pairs = setup => pairs,
-        };
-        // Pause only the receiving driver. Four QPs fill its first sweep;
-        // the last QP has one successful receive followed by unused slots.
-        for (index, (client, _)) in pairs.iter().enumerate() {
-            let mut buf = RegisteredBuf::register(client.pd(), vec![index as u8]).unwrap();
-            for _ in 0..if index == 4 { 1 } else { 16 } {
-                let (result, returned) = client.send(buf).await;
-                result.unwrap();
-                buf = returned;
-            }
-        }
-        rx.shutdown();
-        progress.await.unwrap();
-        let last = &pairs.last().unwrap().1;
-        assert_eq!(last.recv().await.unwrap().as_slice(), &[4]);
-        use futures_util::StreamExt;
-        assert!(last.receives().next().await.is_none());
-        tx.shutdown();
-        send_task.await.unwrap().unwrap();
-    })
-    .await
-    .expect("shared receive drain timed out");
+            rx.shutdown();
+            progress.await.unwrap();
+            let last = &pairs.last().unwrap().1;
+            assert_eq!(last.recv().await.unwrap().as_slice(), &[4]);
+            use futures_util::StreamExt;
+            assert!(last.receives().next().await.is_none());
+            tx.shutdown();
+            send_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} shared receive drain timed out"));
+    }
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
@@ -392,7 +400,7 @@ async fn safe_v3_driver_abort_overrides_pending_disconnect() {
     use rdma_io_tests::test_helpers::connect_addr_for;
 
     let ctx = require_v3_device!();
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+    for mode in V3_MODES {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (peer, server) = RdmaDriver::builder()
                 .reactor(TokioReactor)
@@ -466,7 +474,7 @@ async fn run_v3_modes(
     ctx: Arc<device::Context>,
     case: impl AsyncFn(DriverHandle, tokio::task::JoinHandle<rdma_io::Result<()>>),
 ) {
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+    for mode in V3_MODES {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TokioReactor)
@@ -1809,7 +1817,7 @@ async fn safe_v3_managed_receives_repost_after_echo() {
     use rdma_io::v3::{PostError, op};
 
     let ctx = require_v3_device!();
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+    for mode in V3_MODES {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TokioReactor)
@@ -1892,7 +1900,7 @@ async fn exchange_messages(
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_symmetric_forwarding_with_tiny_pools() {
     let ctx = require_v3_device!();
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+    for mode in V3_MODES {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TokioReactor)
@@ -1950,7 +1958,7 @@ async fn safe_v3_concurrent_senders_and_detached_tickets() {
 
     let ctx = require_v3_device!();
     const COUNT: usize = 16;
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+    for mode in V3_MODES {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TokioReactor)
@@ -2023,7 +2031,7 @@ async fn safe_v3_graceful_drain_reposts_returned_receives() {
 
     // RXE retries a SEND without a matching receive. iWARP need not do so.
     let ctx = require_v3_device!(ib);
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+    for mode in V3_MODES {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TokioReactor)

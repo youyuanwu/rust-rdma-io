@@ -359,10 +359,11 @@ copies partial records while registered and races further RXE WRITEs with
 copies. It accounts for the sole writer before teardown. This tests the
 software provider, **not** hardware DMA, key revocation or the Rust memory
 model. [Public integration tests](../../../rdma-io-tests/tests/safe_api_tests.rs)
-cover plain writes on RXE and SIW and credit-ring traffic on RXE in both
+cover plain writes on RXE and SIW and credit-ring traffic on RXE in all
 completion modes. On Linux `7.0.0-1020-azure`, `ibverbs-providers`
 `50.0-2ubuntu0.2`, MANA loopback tests also covered bidirectional wrap and
-final drain for both rings, READ credit and export reclamation in both modes.
+final drain for both rings, READ credit and export reclamation in dedicated FD
+and busy-poll modes.
 Set `RDMA_V3_TEST_DEVICE` to the routed CM device name from `rdma link show`
 when running these `safe_api_tests` cases on hardware. Ring tests check the
 selected context's transport, not other installed devices. By default the

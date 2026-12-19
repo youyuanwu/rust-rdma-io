@@ -3,22 +3,51 @@
 [v3 overview](README.md) | [Execution and thread placement](execution.md)
 
 The operation engine posts verbs directly. A completion backend owns CQ
-creation, notification and polling. Both modes ultimately call `ibv_poll_cq`;
-the main difference is what they do when no work is ready.
+creation, notification and polling. All modes call `ibv_poll_cq`; they
+differ in which QPs share queues and what happens when no work is ready.
 
-Choose `CompletionMode::Fd` or `CompletionMode::BusyPoll` at
-[driver construction](README.md), not per operation. In both modes the
+Choose a `CompletionMode` at [driver construction](README.md), not per
+operation. In all modes the
 application explicitly spawns `driver.run()` on its runtime. The mode
 determines how CQs are created and attached to QPs. It does not change
 result types, buffer ownership, cancellation or backpressure.
 
-| | `Fd` (default) | `BusyPoll` |
-|---|---|---|
-| CQ ownership | Send/receive pair per QP | Send/receive pair shared by QPs on one driver |
-| Empty CQ | Park on a completion-channel fd | Keep polling in bounded turns |
-| Routing | QP known from the CQ | Route by `qp_num` first |
-| Idle CPU | Sleeps | Occupies a polling core |
-| Best fit | Bursty traffic, shared runtimes | Latency-sensitive services with cores to spare |
+| | `Fd` (default) | `SharedFd(QueueDepths)` | `BusyPoll` |
+|---|---|---|---|
+| CQ ownership | Pair per QP | Pair per driver | Pair per driver |
+| Empty CQ | Park on per-QP channel | Park on driver channel | Keep polling in bounded turns |
+| CQ failure affects | One QP | All QPs on driver | All QPs on driver |
+| Best fit | Independent connections | Batching across active connections | Dedicated polling core |
+
+## Sizing shared FD queues
+
+For example, to admit eight concurrent QPs with 16 send and 32 receive
+entries each, configure the **sum** of their depths on the driver:
+
+```rust
+use rdma_io::v3::{CompletionMode, ConnectionOptions, QueueDepths, RdmaDriver, TokioReactor};
+
+let (handle, driver) = RdmaDriver::builder()
+    .reactor(TokioReactor)
+    .completion_mode(CompletionMode::SharedFd(QueueDepths {
+        send: 8 * 16,
+        recv: 8 * 32,
+    }))
+    .build(ctx)?;
+let progress = tokio::spawn(driver.run());
+let options = ConnectionOptions::default().depths(QueueDepths { send: 16, recv: 32 });
+let qp = handle.connect_with(addr, options).await?;
+```
+
+Build inside the reactor's runtime: `SharedFd` creates both CQs and
+registers the channel at build time. Both budgets must be positive and
+fit in `i32`. Provider rounding never increases these limits. Count every
+local QP, including prepared connections and both ends of loopback if
+they use the same driver. The setting does not change per-QP defaults.
+If either reservation would exceed the available budget, setup returns
+`Error::WouldBlock` rather than waiting or allocating another pair.
+Capacity returns on retirement, not on a close request or ticket drop.
+Use separate drivers or dedicated FD for independent CQ failure domains.
 
 ## One consumer per CQ
 
@@ -36,7 +65,7 @@ directions to drain before releasing either reservation. A completion that
 raced its posting call still occupies a slot; an uncollected ticket does not
 occupy CQ capacity.
 
-A stale ID stops admission for the identified QP in both modes. The driver
+A stale ID stops admission for the identified QP in all modes. The driver
 continues polling its usable queues for outstanding work, including flushes.
 An unknown QP or CQ poll failure stops admission for the pair.
 A failed CQ is not polled again, but
@@ -45,8 +74,8 @@ after processing the batch and the other direction. Ordinary failed WRs
 deliver their status to the owning ticket. Driver drop quarantines unresolved
 QPs and their registrations rather than treating an empty poll as a drain.
 
-**Fd: arm and park.** The [FD backend](../../../rdma-io/src/v3/completion/fd.rs)
-uses one private nonblocking completion channel for both CQs. Each CQ keeps
+**Fd and SharedFd: arm and park.** The [FD backend](../../../rdma-io/src/v3/completion/fd.rs)
+uses one private nonblocking completion channel per CQ pair. Each CQ keeps
 the channel alive even if the driver drops before the QP. The
 [reactor adapter](execution.md#fd-readiness-and-runtime-adapters) registers
 the task waker while polling for channel events. Acknowledge each retrieved
@@ -58,7 +87,8 @@ and poll again on the next driver turn without requesting notifications.
 After an empty sweep, request a one-shot notification on each CQ that
 has no request outstanding. Immediately sweep both queues again and park
 only if the recheck is empty. While parked, poll only the notifier until
-an event or forced recheck.
+an event or forced recheck. In `SharedFd` a forced recheck for any attached
+QP checks the shared pair, including software flushes after a QP state change.
 
 The channel is shared, but notification requests are per CQ. Consuming an
 event clears only that CQ's request, even if the associated completion was
