@@ -55,11 +55,16 @@ is exhausted.
 
 Sweep both CQs before arming. If work is ready, dispatch one bounded batch
 and poll again on the next driver turn without requesting notifications.
-Only after an empty sweep, arm both CQs and immediately sweep again to catch
-work that arrived before arming. Park only if that recheck is also empty.
-While parked, poll only the notifier until an event or forced recheck.
-An event may refer to an already reaped completion; the same sequence
-handles stale notifications.
+After an empty sweep, request a one-shot notification on each CQ that
+has no request outstanding. Immediately sweep both queues again and park
+only if the recheck is empty. While parked, poll only the notifier until
+an event or forced recheck.
+
+The channel is shared, but notification requests are per CQ. Consuming an
+event clears only that CQ's request, even if the associated completion was
+already reaped. Neither polling a completion nor forcing a recheck consumes
+a request. This avoids rearming an idle queue when only its peer fired,
+which can [lose notifications on MANA](../../bench/azure-mana-rocev2-small/stream-apis.md#lost-cq-notifications-on-mana).
 
 **Busy-poll: shared CQ per driver.** Borrow the single-consumer pattern from
 [`CoreDriver`](../../../rdma-io/src/core_driver.rs). One driver polls both

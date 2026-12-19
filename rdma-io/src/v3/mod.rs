@@ -18,13 +18,23 @@ macro_rules! require_rdma_device {
                 || devices.iter().any(software),
             "RDMA_REQUIRE_PROVIDER=1 but no rxe/siw software RDMA device is available"
         );
-        let Some(device) = devices
-            .iter()
-            .filter(|d| d.name().starts_with($prefix))
-            .min_by_key(|d| !software(d))
-        else {
-            tracing::warn!("SKIPPED: test requires {}", $requirement);
-            return;
+        let device = if $prefix.is_empty()
+            && let Some(name) = std::env::var_os("RDMA_V3_TEST_DEVICE")
+        {
+            devices
+                .iter()
+                .find(|d| d.name() == name)
+                .expect("RDMA_V3_TEST_DEVICE must name a local RDMA device")
+        } else {
+            let Some(device) = devices
+                .iter()
+                .filter(|d| d.name().starts_with($prefix))
+                .min_by_key(|d| !software(d))
+            else {
+                tracing::warn!("SKIPPED: test requires {}", $requirement);
+                return;
+            };
+            device
         };
         std::sync::Arc::new(device.open().expect("open RDMA device"))
     }};

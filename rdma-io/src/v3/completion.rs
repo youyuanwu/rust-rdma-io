@@ -35,6 +35,9 @@ struct Source<C> {
     cq: C,
     available: usize,
     failed: bool,
+    // A one-shot request stays outstanding until we consume this CQ's event,
+    // even if a poll already reaped the corresponding completion.
+    armed: bool,
 }
 
 impl<C> Source<C> {
@@ -43,7 +46,18 @@ impl<C> Source<C> {
             cq,
             available: capacity,
             failed: false,
+            armed: false,
         }
+    }
+}
+
+impl<C: PollCq> Source<C> {
+    fn arm_if_needed(&mut self) -> Result<()> {
+        if !self.armed {
+            self.cq.arm()?;
+            self.armed = true;
+        }
+        Ok(())
     }
 }
 
@@ -171,7 +185,11 @@ impl<C: PollCq, Q> CompletionDriver<C, Q> {
         if count != 0 {
             return Ok(count);
         }
-        if let Err(error) = self.send.cq.arm().and_then(|()| self.recv.cq.arm()) {
+        if let Err(error) = self
+            .send
+            .arm_if_needed()
+            .and_then(|()| self.recv.arm_if_needed())
+        {
             self.stop();
             return Err(error);
         }
@@ -276,12 +294,14 @@ mod tests {
     struct TestCq {
         entries: VecDeque<WorkCompletion>,
         polls: usize,
+        arms: usize,
         fail: bool,
         on_arm: Option<WorkCompletion>,
     }
 
     impl PollCq for TestCq {
         fn arm(&mut self) -> Result<()> {
+            self.arms += 1;
             if let Some(wc) = self.on_arm.take() {
                 self.entries.push_back(wc);
             }
@@ -434,6 +454,8 @@ mod tests {
         assert_eq!(driver.sweep_or_arm(|_, e| Err(e)).unwrap(), 1);
         assert_eq!(racing.now_or_never().unwrap().0.unwrap(), 2);
         assert_eq!(driver.sweep_or_arm(|_, e| Err(e)).unwrap(), 0);
+        // The racing completion was reaped, but its notification is still pending.
+        assert_eq!((driver.send.cq.arms, driver.recv.cq.arms), (1, 1));
         driver.retire(1).unwrap();
     }
 

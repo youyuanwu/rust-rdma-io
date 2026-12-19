@@ -87,14 +87,22 @@ impl<N: FdNotifier> FdCompletion<N> {
             let Poll::Ready(event) = event else {
                 return Ok(());
             };
-            let cq = event?;
-            if cq != self.driver.send.cq.as_raw() && cq != self.driver.recv.cq.as_raw() {
-                return Err(Error::ConnectionFault("unexpected CQ on private channel"));
-            }
-            self.waiting = false;
+            self.on_event(event?)?;
         }
         // We exhausted the event budget without polling to Pending.
         cx.waker().wake_by_ref();
+        Ok(())
+    }
+
+    fn on_event(&mut self, cq: *mut rdma_io_sys::ibv_cq) -> Result<()> {
+        if cq == self.driver.send.cq.as_raw() {
+            self.driver.send.armed = false;
+        } else if cq == self.driver.recv.cq.as_raw() {
+            self.driver.recv.armed = false;
+        } else {
+            return Err(Error::ConnectionFault("unexpected CQ on private channel"));
+        }
+        self.waiting = false;
         Ok(())
     }
 }
@@ -140,6 +148,24 @@ pub(crate) mod tests {
             self.waker = Some(cx.waker().clone());
             Poll::Pending
         }
+    }
+
+    #[test_log::test]
+    fn notification_only_releases_the_emitting_cq() {
+        let ctx = require_rdma_device!();
+        let mut fd = FdCompletion::new(ctx, 16, 16, &TestReactor).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(fd.poll_progress(&mut cx).is_pending());
+        fd.recheck();
+        assert!(fd.driver.send.armed && fd.driver.recv.armed);
+        assert!(fd.poll_progress(&mut cx).is_pending());
+
+        assert!(fd.on_event(std::ptr::null_mut()).is_err());
+        assert!(fd.waiting && fd.driver.send.armed && fd.driver.recv.armed);
+        fd.on_event(fd.driver.recv.cq.as_raw()).unwrap();
+        assert!(!fd.waiting && fd.driver.send.armed && !fd.driver.recv.armed);
+        fd.on_event(fd.driver.send.cq.as_raw()).unwrap();
+        assert!(!fd.driver.send.armed && !fd.driver.recv.armed);
     }
 
     #[test_log::test]
