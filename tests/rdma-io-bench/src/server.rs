@@ -11,7 +11,7 @@ use rdma_io::wr::QpType;
 use rdma_io_tonic::RdmaIncoming;
 
 use rdma_io_bench::common::{ServerOpts, require_read_ring};
-use rdma_io_bench::streams::{self, ApiVersion};
+use rdma_io_bench::streams::{self, ApiVersion, FdMode};
 use rdma_io_bench::{echo, grpc, h1};
 
 #[derive(Parser)]
@@ -26,6 +26,10 @@ struct Args {
     /// RDMA byte-stream implementation (rh1, rh2 and stream-echo).
     #[arg(long, value_enum, default_value = "v1")]
     api_version: ApiVersion,
+
+    /// V3 completion queues: per connection (fd, default) or per driver (shared-fd).
+    #[arg(long, value_enum)]
+    completion_mode: Option<FdMode>,
 
     /// RDMA transport: send-recv, read-ring, or credit-ring.
     /// Works with both rh2 and rh3 modes.
@@ -53,8 +57,7 @@ struct Args {
     /// client's --connections). The pool accepts exactly this many read-ring
     /// connections, sharded across the pinned cores, then serves each on its
     /// owning core until the peers disconnect or a shutdown signal arrives.
-    /// Ignored by the arm-park modes (which accept unbounded connections until
-    /// shutdown).
+    /// Also sizes the v3 shared-fd queues. Otherwise ignored.
     #[arg(long, default_value_t = 2)]
     connections: usize,
 
@@ -102,6 +105,8 @@ impl Args {
     fn server_opts(&self) -> ServerOpts {
         ServerOpts {
             bind: self.bind,
+            connections: self.connections,
+            completion_mode: self.completion_mode.unwrap_or_default(),
             cert: self.cert.clone(),
             key: self.key.clone(),
         }
@@ -178,6 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.require_mw,
         args.ring_max_msg,
         args.ring_queue_depth,
+        args.completion_mode,
     )?;
 
     // Busy-poll (`--mode echo-busy`) runs its data path on the BusyPool's pinned

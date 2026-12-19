@@ -17,9 +17,11 @@
   vars:
     # Allow setup time per connection (notably for HTTP/3 on MANA).
     client_timeout: "{{ (bench_duration | default(10) | int) + (bench_warmup | default(5) | int) + 30 + (bench_connections | default(1) | int) }}"
+    stream_suffix: "{{ ('-' ~ bench_api_version if bench_api_version is defined else '') ~ ('-' ~ bench_completion_mode if bench_completion_mode is defined else '') }}"
     stream_args: >-
       --mode {{ bench_mode | default('rh2') | quote }}
       {{ '--api-version ' ~ (bench_api_version | quote) if bench_api_version is defined else '' }}
+      {{ '--completion-mode ' ~ (bench_completion_mode | quote) if bench_completion_mode is defined else '' }}
       --transport {{ bench_transport | default('send-recv') | quote }}
       {{ '--require-mw' if (bench_require_mw | default(false) | bool) else '' }}
       --connections {{ bench_connections | default(1) | quote }}
@@ -28,6 +30,13 @@
       --ring-queue-depth {{ bench_ring_queue_depth | default(0) | quote }}
       --cert ~/certs/cert.pem --key ~/certs/key.pem
   tasks:
+    - name: Require a v3 stream for explicit FD selection
+      ansible.builtin.assert:
+        that:
+          - bench_api_version | default('v1') == 'v3'
+          - bench_completion_mode in ['fd', 'shared-fd']
+      when: bench_completion_mode is defined
+
     - name: Stop any existing server
       ansible.builtin.shell: &stop_server |
         if [ -f /tmp/bench-server.pid ]; then
@@ -118,7 +127,7 @@
         - name: Fetch server log after shutdown
           ansible.builtin.fetch:
             src: /tmp/bench-server.log
-            dest: "{{ bench_out_dir | default('/tmp') }}/server-{{ bench_transport | default('send-recv') }}-{{ bench_in_flight | default(1) }}if{{ '-' ~ bench_api_version if bench_api_version is defined else '' }}.log"
+            dest: "{{ bench_out_dir | default('/tmp') }}/server-{{ bench_transport | default('send-recv') }}-{{ bench_in_flight | default(1) }}if{{ stream_suffix }}.log"
             flat: true
           when: >-
             bench_save_logs | default(false) | bool or bench_result is undefined or
@@ -142,7 +151,7 @@
     - name: Save results to controller
       ansible.builtin.copy:
         content: "{{ bench_result.stdout }}"
-        dest: "{{ bench_out_dir | default('/tmp') }}/bench-{{ bench_mode | default('rh2') }}-{{ bench_transport | default('send-recv') }}-{{ bench_connections | default(1) }}conn-{{ bench_threads | default(1) }}thr-{{ bench_in_flight | default(1) }}if{{ '-' ~ bench_api_version if bench_api_version is defined else '' }}.json"
+        dest: "{{ bench_out_dir | default('/tmp') }}/bench-{{ bench_mode | default('rh2') }}-{{ bench_transport | default('send-recv') }}-{{ bench_connections | default(1) }}conn-{{ bench_threads | default(1) }}thr-{{ bench_in_flight | default(1) }}if{{ stream_suffix }}.json"
         mode: '0644'
       delegate_to: localhost
 
@@ -156,7 +165,7 @@
     - name: Save client log to controller
       ansible.builtin.copy:
         content: "{{ bench_result.stderr }}"
-        dest: "{{ bench_out_dir | default('/tmp') }}/client-{{ bench_mode | default('rh2') }}-{{ bench_transport | default('send-recv') }}-{{ bench_in_flight | default(1) }}if{{ '-' ~ bench_api_version if bench_api_version is defined else '' }}.log"
+        dest: "{{ bench_out_dir | default('/tmp') }}/client-{{ bench_mode | default('rh2') }}-{{ bench_transport | default('send-recv') }}-{{ bench_in_flight | default(1) }}if{{ stream_suffix }}.log"
         mode: '0644'
       delegate_to: localhost
       when: bench_save_logs | default(false) | bool

@@ -31,6 +31,14 @@ pub enum ApiVersion {
     V3,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FdMode {
+    #[default]
+    Fd,
+    SharedFd,
+}
+
 impl ApiVersion {
     pub fn validate(
         self,
@@ -39,7 +47,11 @@ impl ApiVersion {
         require_mw: bool,
         size: usize,
         queue: usize,
+        completion: Option<FdMode>,
     ) -> BenchResult {
+        if self != Self::V3 && completion.is_some() {
+            return Err("--completion-mode requires --api-version v3".into());
+        }
         if self == Self::V3 {
             if !matches!(mode, "rh1" | "rh2" | "stream-echo")
                 || !matches!(transport, "send-recv" | "read-ring" | "credit-ring")
@@ -71,12 +83,16 @@ fn send_config(depth: usize) -> SendRecvConfig {
     config
 }
 
-fn read_config(size: usize, queue: usize, depth: usize) -> ReadRingConfig {
-    let pipeline = if queue == 0 {
+fn read_pipeline(queue: usize, depth: usize) -> usize {
+    if queue == 0 {
         (depth * 2).max(16)
     } else {
         queue
-    };
+    }
+}
+
+fn read_config(size: usize, queue: usize, depth: usize) -> ReadRingConfig {
+    let pipeline = read_pipeline(queue, depth);
     ReadRingConfig {
         max_message_size: size,
         send_pipeline: pipeline,
@@ -100,6 +116,50 @@ fn credit_config(size: usize, queue: usize) -> rdma_io::Result<CreditRingConfig>
         recv_window: window,
         ..Default::default()
     })
+}
+
+impl FdMode {
+    fn driver_mode(
+        self,
+        transport: &str,
+        connections: usize,
+        depth: usize,
+        queue: usize,
+    ) -> BenchResult<CompletionMode> {
+        if self == Self::Fd {
+            return Ok(CompletionMode::Fd);
+        }
+        if depth > i32::MAX as usize / 2 {
+            return Err("--in-flight exceeds the CQ depth limit".into());
+        }
+        let (send, recv) = match transport {
+            "send-recv" => {
+                let config = send_config(depth);
+                (config.send.buffer_count, config.recv.buffer_count)
+            }
+            "read-ring" => {
+                // Each QP also reserves a head READ and a token receive.
+                let slots = read_pipeline(queue, depth) + 1;
+                (slots, slots)
+            }
+            "credit-ring" => {
+                let qp = QueueDepths::default();
+                (qp.send as usize, qp.recv as usize)
+            }
+            _ => return Err(format!("unsupported v3 transport: {transport}").into()),
+        };
+        let budget = |slots: usize| {
+            slots
+                .checked_mul(connections)
+                .filter(|&n| (1..=i32::MAX as usize).contains(&n))
+                .map(|n| n as u32)
+                .ok_or("shared-fd requires a total CQ depth in 1..=2147483647 per direction")
+        };
+        Ok(CompletionMode::SharedFd(QueueDepths {
+            send: budget(send)?,
+            recv: budget(recv)?,
+        }))
+    }
 }
 
 struct Protocols {
@@ -147,12 +207,13 @@ impl Protocols {
 
 async fn with_driver<T>(
     addr: SocketAddr,
+    completion: CompletionMode,
     work: impl AsyncFnOnce(DriverHandle, Arc<Protocols>) -> BenchResult<T>,
 ) -> BenchResult<T> {
     let (_probe, ctx) = echo::probe_device_context(addr).await?;
     let (handle, driver) = RdmaDriver::builder()
         .reactor(TokioReactor)
-        .completion_mode(CompletionMode::Fd)
+        .completion_mode(completion)
         .build(ctx)?;
     let protocols = Arc::new(Protocols::new());
     let mut progress = tokio::spawn(driver.run());
@@ -225,36 +286,49 @@ pub async fn v3_client(
     queue: usize,
 ) -> BenchResult {
     let addr = opts.connect;
-    let report = with_driver(addr, async |handle, protocols| match transport {
-        "send-recv" => {
-            let config = send_config(opts.in_flight);
-            let open = move || {
-                let driver = handle.clone();
-                async move { SendRecvStream::connect(&driver, addr, config).await }
-            };
-            client(Connector(open), opts, mode, transport).await
-        }
-        "read-ring" => {
-            let config = read_config(size, queue, opts.in_flight);
-            let open = move || {
-                let driver = handle.clone();
-                let protocols = protocols.clone();
-                async move { protocols.drive(ReadRingStream::connect(&driver, addr, config).await?) }
-            };
-            client(Connector(open), opts, mode, transport).await
-        }
-        "credit-ring" => {
-            let config = credit_config(size, queue)?;
-            let open = move || {
-                let driver = handle.clone();
-                let protocols = protocols.clone();
-                async move { protocols.drive(CreditRingStream::connect(&driver, addr, config).await?) }
-            };
-            client(Connector(open), opts, mode, transport).await
-        }
-        _ => Err(format!("unsupported v3 transport: {transport}").into()),
-    })
-    .await?;
+    let completion =
+        opts.completion_mode
+            .driver_mode(transport, opts.connections, opts.in_flight, queue)?;
+    let mut report =
+        with_driver(
+            addr,
+            completion,
+            async |handle, protocols| match transport {
+                "send-recv" => {
+                    let config = send_config(opts.in_flight);
+                    let open = move || {
+                        let driver = handle.clone();
+                        async move { SendRecvStream::connect(&driver, addr, config).await }
+                    };
+                    client(Connector(open), opts, mode, transport).await
+                }
+                "read-ring" => {
+                    let config = read_config(size, queue, opts.in_flight);
+                    let open = move || {
+                        let driver = handle.clone();
+                        let protocols = protocols.clone();
+                        async move {
+                            protocols.drive(ReadRingStream::connect(&driver, addr, config).await?)
+                        }
+                    };
+                    client(Connector(open), opts, mode, transport).await
+                }
+                "credit-ring" => {
+                    let config = credit_config(size, queue)?;
+                    let open = move || {
+                        let driver = handle.clone();
+                        let protocols = protocols.clone();
+                        async move {
+                            protocols.drive(CreditRingStream::connect(&driver, addr, config).await?)
+                        }
+                    };
+                    client(Connector(open), opts, mode, transport).await
+                }
+                _ => Err(format!("unsupported v3 transport: {transport}").into()),
+            },
+        )
+        .await?;
+    report.completion_mode = Some(opts.completion_mode);
     report.print(&opts.report);
     Ok(())
 }
@@ -389,10 +463,13 @@ pub async fn v3_server(
     queue: usize,
     shutdown: impl Future<Output = ()>,
 ) -> BenchResult {
-    with_driver(opts.bind, async |handle, protocols| {
+    let completion = opts
+        .completion_mode
+        .driver_mode(transport, opts.connections, depth, queue)?;
+    with_driver(opts.bind, completion, async |handle, protocols| {
         let listener = handle.listen(opts.bind).await?;
         eprintln!(
-            "v3 server listening on {} ({mode}/{transport})",
+            "v3 server listening on {} ({mode}/{transport}, {completion:?})",
             listener.local_addr()
         );
         match transport {
@@ -430,6 +507,42 @@ mod tests {
     use super::*;
     use tokio::io::DuplexStream;
 
+    #[test]
+    fn shared_fd_reserves_all_qp_slots() {
+        for (transport, depth, queue, send, recv) in [
+            ("send-recv", 1, 0, 8, 32),
+            ("send-recv", 8, 0, 36, 64),
+            ("read-ring", 1, 0, 68, 68),
+            ("read-ring", 1, 7, 32, 32),
+        ] {
+            assert_eq!(
+                FdMode::SharedFd
+                    .driver_mode(transport, 4, depth, queue)
+                    .unwrap(),
+                CompletionMode::SharedFd(QueueDepths { send, recv })
+            );
+        }
+    }
+
+    #[test]
+    fn reject_inapplicable_or_invalid_fd_budgets() {
+        assert!(
+            ApiVersion::V1
+                .validate(
+                    "stream-echo",
+                    "send-recv",
+                    false,
+                    1500,
+                    0,
+                    Some(FdMode::SharedFd)
+                )
+                .is_err()
+        );
+        for n in [0, i32::MAX as usize / 8 + 1, usize::MAX] {
+            assert!(FdMode::SharedFd.driver_mode("send-recv", n, 1, 0).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn protocol_panic_cancels_the_benchmark() {
         let protocols = Protocols::new();
@@ -465,8 +578,9 @@ mod tests {
 
     #[test]
     fn reject_invalid_v3_ring_settings_before_listening() {
-        let check =
-            |transport, size, queue| ApiVersion::V3.validate("rh2", transport, false, size, queue);
+        let check = |transport, size, queue| {
+            ApiVersion::V3.validate("rh2", transport, false, size, queue, None)
+        };
         for depth in [1, 2] {
             assert!(check("read-ring", 1500, depth).is_err());
         }
