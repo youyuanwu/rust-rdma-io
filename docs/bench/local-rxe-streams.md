@@ -9,7 +9,8 @@ This is a comparison of two APIs at the **same application load**, not a
 transport scoreboard. RXE implements RDMA in software on the same host.
 The kernel work measured here is not representative of hardware offload.
 The [single-core MANA comparison](azure-mana-rocev2-small/stream-apis.md)
-predates the receive sizing and FD changes below.
+covers both the earlier build and a rerun after the receive sizing and FD
+changes below. The v3 timeouts in that rerun did not occur on local RXE.
 
 ## Results
 

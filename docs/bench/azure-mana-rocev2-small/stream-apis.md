@@ -1,5 +1,166 @@
 # Stream APIs: v1 vs v3 on single-core MANA
 
+## 2026-12-19: per-CQ notification tracking
+
+**Date:** 2026-12-19 UTC · **Environment:** [Two Standard_F1als_v7 VMs](README.md) ·
+**Commit:** `a3fee21` plus the uncommitted per-CQ fix (`a3fee21-fd-tracking`).
+
+**V3 went from 0/27 to 25/27 valid runs, with no client timeouts.** The
+[FD driver](../../design/rdma-io-v3/completion-modes.md) still drains before
+arming, but it now tracks outstanding notification requests independently
+for each CQ. This release build used no watchdog, instrumentation or
+provider-specific workaround.
+
+V1 completed 27/27 attempts. The 52 valid samples contained 2,506,310
+measured requests with zero request errors. In two v3 credit-ring gRPC
+attempts the client finished but the server reported work completion
+status 21, vendor error 1023. The runner rejected both. This error also
+occurred in the [pre-optimization control](#completed-measurements-and-control).
+
+Medians of three runs per API, except for the single valid v3 credit-ring
+gRPC run. CPU and p99 pairs are **v1 / v3**. These are short, matched-load
+comparisons, not peak rates. V1 credit-ring echo still stalled; its median
+recorded CPU time was zero ticks, so CPU/op is not meaningful.
+
+| Workload | Transport | In flight | v1 req/s | v3 req/s | Change | Client CPU µs/op | p99 µs |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Stream echo | SEND/RECV | 8 | 21,801.8 | 23,611.6 | +8.3% | 4.217 / 4.121 | 375 / 349 |
+| Stream echo | Read-ring | 4 | 11,995.0 | 12,308.0 | +2.6% | 3.112 / 4.647 | 340 / 336 |
+| Stream echo | Credit-ring | 4 | 26.4 | 10,563.4 | v1 stalled | n/r / 12.524 | 657,919 / 565 |
+| gRPC | SEND/RECV | 8 | 18,448.2 | 18,265.4 | -1.0% | 22.291 / 22.118 | 508 / 523 |
+| gRPC | Read-ring | 4 | 10,071.4 | 11,596.8 | +15.1% | 11.753 / 12.935 | 422 / 376 |
+| gRPC | Credit-ring | 4 | 1,665.0 | 7,888.2 | Incomplete | 18.304 / 22.565 | 634 / 659 |
+| HTTP/1.1 | SEND/RECV | 1 | 2,944.4 | 2,706.4 | -8.1% | 14.944 / 17.736 | 373 / 376 |
+| HTTP/1.1 | Read-ring | 1 | 2,827.8 | 2,571.6 | -9.1% | 11.316 / 17.888 | 362 / 397 |
+| HTTP/1.1 | Credit-ring | 1 | 3,032.0 | 3,234.2 | +6.7% | 12.541 / 19.884 | 389 / 324 |
+
+**Command:** same single-connection, one-worker, 64 B loads and queue
+settings as [the original rerun](#reproducing-the-rerun), without reboots:
+
+```sh
+just deploy-bench
+just BENCH_OUT="$PWD/build/stream-apis-fd-track" bench-collect profile=smoke api_versions=v1,v3 transports=send-recv in_flight=8 repeats=3 duration=5 warmup=2 reboot=never commit=a3fee21-fd-tracking
+just BENCH_OUT="$PWD/build/stream-apis-fd-track" bench-collect profile=smoke api_versions=v1,v3 transports=read-ring in_flight=4 repeats=3 duration=5 warmup=2 reboot=never commit=a3fee21-fd-tracking
+just BENCH_OUT="$PWD/build/stream-apis-fd-track" bench-collect profile=smoke api_versions=v1,v3 transports=credit-ring in_flight=4 repeats=3 duration=5 warmup=2 reboot=never commit=a3fee21-fd-tracking
+```
+
+The credit-ring collection stopped at `00003-2`. The remaining seven
+attempts ran individually through the same playbook without replacing
+failures. The local `build/stream-apis-fd-track/attempts.csv` indexes all
+54 attempts. Release SHA-256 verified on both hosts before and after:
+
+- Client: `04ce37f6f6d43c91572a26da922124a602a29e725b605b87a0cb6fa1ae79d271`
+- Server: `3811bcac7e95035c058d5a8e2af7d6e41a6213cba34b25167688e9ffad602d87`
+
+## 2026-12-19: after receive sizing and FD notification changes
+
+**Date:** 2026-12-19 UTC · **Environment:** [Two Standard_F1als_v7 VMs](README.md) ·
+**Commit:** `a3fee21` · **Control:** `b990e50`
+
+**On `a3fee21`, v1 completed 27/27 attempts and v3 completed 0/27.**
+There is no valid v3 throughput or speedup for this revision. V1 completed
+1,158,677 measured requests with zero reported request errors, although
+credit-ring echo still stalled. On v3, three SEND/RECV echoes timed out,
+six ring echoes reported a connection failure, and all 18 TLS attempts
+hit the runner's 38 s client deadline.
+
+To isolate the change, we repeated the v3 workloads on `b990e50`, which
+includes the same SEND/RECV sizing fix but predates the [drain-before-arm
+change](https://github.com/youyuanwu/rust-rdma-io/commit/e8d409011812dca40fec736d9ddc75204f84cc0e).
+**The control completed 26/27 attempts** with 1,380,067 measured requests
+and zero reported request errors. One HTTP/1.1 credit-ring run failed the
+server exit check (work completion status 21, vendor error 1023).
+
+Two extra v3 SEND/RECV echo probes on `a3fee21` timed out at about 10 s:
+one immediately after rebooting both VMs and one after restoring `a3fee21`
+following the control. All three identical control probes completed.
+The only Rust differences between these builds were in [CQ polling](../../../rdma-io/src/v3/completion.rs)
+and [FD notifications](../../../rdma-io/src/v3/completion/fd.rs). The
+[notification investigation](#lost-cq-notifications-on-mana) below isolates
+the stall from the change to SEND/RECV queue sizes.
+
+### Lost CQ notifications on MANA
+
+The v3 FD driver shares one completion channel between the send and receive
+queues. Notification requests are one-shot **per queue**. An event on one
+queue does not consume the other queue's request. On `a3fee21`, after
+draining both queues to empty, `sweep_or_arm` requested notifications on
+both, even if one still had an outstanding request. The earlier arm-before-poll loop also rearmed
+both queues, but the change in polling order exposed the problem reliably.
+
+On these hosts, Ubuntu `ibverbs-providers` `50.0-2ubuntu0.2` includes the
+[MANA doorbell implementation](https://github.com/linux-rdma/rdma-core/commit/a8e4f0f77d4acd8ecf776f08ca6b3d1e3f220969)
+that can report `head + 1` when rearmed without consuming another entry.
+That can put the reported index ahead of the producer. Upstream describes
+the resulting rejected arm and missing event in its [lost-notification
+fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11).
+The immediate post-arm poll only catches completions already visible then.
+If one arrives later without an event, the driver stays parked.
+
+We tested two modes of a temporary diagnostic build on the same hosts,
+separately from the results above:
+
+- **Watchdog:** under the original arming policy, an extra 100 ms timer
+  checked queues parked for at least 50 ms. In one depth-eight SEND/RECV
+  echo run, 18 checks found work (11 client, 7 server). In all 17 captured
+  snapshots, the channel fd was not readable before or after the poll and
+  each queue that advanced had last been armed one entry ahead of its head.
+  The extra poll restored progress but introduced long pauses.
+- **Per-queue tracking, no timer:** keep the drain-first policy, request a
+  notification only if that CQ has none outstanding, and clear only the
+  emitting CQ's flag on event consumption. Keep the post-arm recheck.
+  Repeating the same nine loads three times produced **26/27 valid runs**,
+  1,322,086 measured requests and no client timeouts. One credit-ring gRPC
+  server returned work completion status 21, vendor error 1023. That error
+  also appeared in the earlier control and remains unexplained.
+
+These diagnostic runs are separate from the [uninstrumented fix](#2026-12-19-per-cq-notification-tracking).
+Raw probe logs are in the local `build/mana-fd-probe-7FNyk0Cr/runs/` archive.
+
+### Completed measurements and control
+
+The **v3 rates below are from the control only**, not `a3fee21`. CPU and
+p99 pairs are v1 on `a3fee21` / v3 on `b990e50`. Each value is the median
+of three completed runs except v3 HTTP/1.1 credit-ring (two). The stalled
+v1 credit-ring echo samples recorded zero CPU ticks, not zero work.
+
+| Workload | Transport | In flight | v1 main req/s | v3 main completed | v3 control req/s | Client CPU µs/op | p99 µs |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Stream echo | SEND/RECV | 8 | 22,931.0 | 0/3 | 22,280.4 | 4.197 / 6.044 | 406 / 371 |
+| Stream echo | Read-ring | 4 | 12,702.6 | 0/3 | 11,666.4 | 3.292 / 6.695 | 353 / 354 |
+| Stream echo | Credit-ring | 4 | 17.4 | 0/3 | 10,593.2 | n/r / 13.782 | 1,314,815 / 538 |
+| gRPC | SEND/RECV | 8 | 20,315.2 | 0/3 | 21,479.8 | 22.052 / 20.967 | 461 / 517 |
+| gRPC | Read-ring | 4 | 10,481.6 | 0/3 | 9,666.4 | 11.932 / 13.146 | 406 / 434 |
+| gRPC | Credit-ring | 4 | 1,872.4 | 0/3 | 7,112.4 | 18.159 / 23.638 | 697 / 726 |
+| HTTP/1.1 | SEND/RECV | 1 | 2,567.8 | 0/3 | 2,812.6 | 14.691 / 17.815 | 397 / 378 |
+| HTTP/1.1 | Read-ring | 1 | 2,828.4 | 0/3 | 2,958.4 | 10.631 / 18.929 | 359 / 346 |
+| HTTP/1.1 | Credit-ring | 1 | 2,969.8 | 0/3 | 3,002.6 | 13.262 / 22.647 | 461 / 347 |
+
+### Reproducing the rerun
+
+One worker per VM, one connection, 64 B, 2 s warmup and 5 s measurement.
+Both peers used the same revision and API. Read-ring used a pipeline of 16
+and credit-ring a window of seven. SEND/RECV now requests queues sized to
+the buffer pools: nine send and 16 receive entries at depth eight.
+
+**Command:** workload plans for `a3fee21`:
+
+```sh
+just deploy-bench
+just BENCH_OUT="$PWD/build/stream-apis-a3fee21" bench-collect profile=smoke api_versions=v1,v3 transports=send-recv in_flight=8 repeats=3 duration=5 warmup=2 reboot=never
+just BENCH_OUT="$PWD/build/stream-apis-a3fee21" bench-collect profile=smoke api_versions=v1,v3 transports=read-ring,credit-ring in_flight=4 repeats=3 duration=5 warmup=2 reboot=never
+```
+
+After the collector stopped at the first failure, a local driver ran the
+remaining points individually through the same [playbook](../../../tests/e2e/playbooks/bench_run.yml).
+The client VM was restarted before deployment to recover SSH. Both VMs
+were restarted between SEND/RECV and ring tests for the isolation probe.
+The control used the same v3 points on both peers. No failed measurement
+was replaced. The local `build/stream-apis-a3fee21/attempts.csv` indexes
+all 81 scheduled attempts; the two extra probes are excluded.
+
+## 2026-12-18: before receive sizing and FD notification changes
+
 **Date:** 2026-12-18 UTC · **Environment:** [Two Standard_F1als_v7 VMs](README.md) ·
 **Commit:** `614e1f3` plus the uncommitted stream benchmark, provider and server changes.
 
@@ -9,7 +170,7 @@ the three-run ranges overlapped for every workload. The clearest difference
 was credit-ring echo: v1 repeatedly stalled, while v3 sustained about 12,500
 requests/s. Neither version completed all three credit-ring gRPC runs.
 
-## Throughput
+### Throughput
 
 **51 of 54 attempts completed** with zero request errors: 1,098,005 requests
 on v1 and 1,301,774 on v3. The three timeouts produced no measurements.
@@ -29,7 +190,7 @@ differ across transports, so this is not a [peak throughput ranking](scoreboard.
 | HTTP/1.1 | Read-ring | 1 | 2,565.0 (2,441.4–2,807.0) | 2,714.8 (2,569.4–3,122.0) | +5.8% |
 | HTTP/1.1 | Credit-ring | 1 | 2,628.2 (2,612.6–3,048.8) | 3,207.6 (3,204.4–3,821.0) | +22.0% |
 
-## Latency and client resources
+### Latency and client resources
 
 Each cell is **v1 / v3**. Each metric is the median of the per-run values,
 not a percentile over pooled requests. CPU includes the v3 FD driver.
@@ -59,7 +220,7 @@ The credit-ring gRPC row describes only the completed runs.
   recorded individual requests lasting 657–670 ms. The median p99 alone
   does not capture these pauses.
 
-## Method and reproduction
+### Method and reproduction
 
 Each attempt used one worker per VM, one connection, a 64 B payload, 2 s
 warmup and 5 s measurement. Both endpoints ran the **same API**. Echo used
