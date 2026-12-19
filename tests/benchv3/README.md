@@ -18,6 +18,9 @@ contract), so the runner and the report agree on the path↔`(mode,transport)` m
 
 ## Local RXE stream comparison
 
+See the [v1/v3 results and CPU investigation](../../docs/bench/local-rxe-streams.md)
+for measured throughput, latency and retry counts at different depths.
+
 Use one Linux host for quick v1/v3 iterations. This is a separate `stream-echo`
 comparison, not the two-VM grid. It needs an existing active `rxe*` link with
 one global IPv4 address, two physical cores available to the process, Python 3,

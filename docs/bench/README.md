@@ -24,6 +24,13 @@ the directory is organized so results scale across **hardware environments** and
 | [scenarios/grpc.md](scenarios/grpc.md) | gRPC scenario — tonic `rh2` over the full TLS + HTTP/2 stack |
 | [scenarios/h1.md](scenarios/h1.md) | HTTP/1.1 scenario — hyper `http1`, one request in flight per connection |
 
+## Stream API investigations
+
+These compare v1 and v3 at matched loads, separately from the RDMA-vs-TCP scoreboards.
+
+- [Local RXE: stream performance and CPU cost](local-rxe-streams.md) — depth sweeps, receive retries, FD notifications and CPU profiles.
+- [Single-core Azure MANA: stream APIs](azure-mana-rocev2-small/stream-apis.md) — stream echo, gRPC and HTTP/1.1 on two VMs.
+
 ## Environments
 
 | Environment | Hardware / NIC era | Scoreboard | Environment README |
