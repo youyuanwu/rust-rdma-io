@@ -10,7 +10,7 @@ async fn run_modes(case: impl AsyncFn(&DriverHandle, &Listener)) {
     let device = require_rdma_device!(rxe);
     let _guard = CM_REMOVAL.lock().await;
     let (ctx, addr) = cm_fixture(&device);
-    for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+    for mode in CompletionMode::TEST_MODES {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TokioReactor)

@@ -15,17 +15,14 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::BoxFuture;
 
 use super::cm::{Connection, Resolving, Source, VerbsQp};
-use super::completion::{
-    CompletionDriver,
-    fd::{FdCompletion, FdProgress},
-};
+use super::completion::{CompletionDriver, fd::FdCompletion};
 use super::events::{DeviceEvents, Watch};
 use super::op::private::Direction;
 use super::post::Submitter;
 use super::qp::Lifecycle;
 use super::receive::{Inbox, Managed};
 use super::registry::Limits;
-use super::{CloseReason, PoolConfig, PreparedQueuePair, QueuePair, Reactor};
+use super::{CloseReason, FdNotifier, PoolConfig, PreparedQueuePair, QueuePair, Reactor};
 use crate::device;
 use crate::pd::ProtectionDomain;
 use crate::qp::QpInitAttr;
@@ -37,8 +34,22 @@ pub enum CompletionMode {
     /// Dedicated queues per QP. Park on completion notifications when idle.
     #[default]
     Fd,
+    /// One notification channel and CQ pair per driver. Park when idle.
+    /// Supply the aggregate send and receive budgets for all live QPs.
+    /// Setup returns [`Error::WouldBlock`] if either budget is exhausted.
+    /// A CQ failure affects every QP on this driver.
+    SharedFd(QueueDepths),
     /// Shared queues. Poll one bounded batch per direction and yield.
     BusyPoll,
+}
+
+#[cfg(test)]
+impl CompletionMode {
+    pub(super) const SHARED_FD: Self = Self::SharedFd(QueueDepths {
+        send: 128,
+        recv: 128,
+    });
+    pub(super) const TEST_MODES: [Self; 3] = [Self::Fd, Self::SHARED_FD, Self::BusyPoll];
 }
 
 /// The application must spawn or otherwise drive [`Self::run`] independently
@@ -118,11 +129,20 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
 
     fn build_progress(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, Progress<R>)> {
         let events = DeviceEvents::new(&ctx);
-        let shared = match self.mode {
-            CompletionMode::Fd => None,
+        let mut queues = match self.mode {
+            CompletionMode::Fd => Queues::Dedicated,
+            CompletionMode::SharedFd(depths) => {
+                let (send, recv) = depths.cq_depths()?;
+                Queues::SharedFd(Box::new(FdCompletion::new(
+                    ctx.clone(),
+                    send,
+                    recv,
+                    &self.reactor,
+                )?))
+            }
             CompletionMode::BusyPoll => {
                 let depth = ctx.query_device()?.max_cqe.min(1024);
-                Some(Box::new(CompletionDriver::new(
+                Queues::BusyPoll(Box::new(CompletionDriver::new(
                     ctx.create_cq(depth)?,
                     ctx.create_cq(depth)?,
                 )?))
@@ -135,11 +155,11 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
             shutdown: shutdown.clone(),
         };
         let state = Progress {
-            shared_faults: shared.as_ref().map(|pair| events.watch_cqs(pair.cqs())),
+            shared_faults: queues.shared().map(|pair| events.watch_cqs(pair.cqs())),
             events,
             ctx,
             reactor: self.reactor,
-            shared,
+            queues,
             listeners: Vec::new(),
             resolving: Vec::new(),
             routes: HashMap::new(),
@@ -160,9 +180,10 @@ const GRACEFUL: u8 = 1;
 pub(super) const ABORT: u8 = 2;
 const SETUP_BUDGET: usize = 32;
 
-/// Requested RC work queue depths. Each direction reserves the same number
-/// of completion entries and operation slots for the lifetime of the QP.
-#[derive(Clone, Copy, Debug)]
+/// Per-QP work queue depths, or aggregate CQ budgets for [`CompletionMode::SharedFd`].
+/// Each QP reserves its full depths until retirement. Both values must be
+/// positive and fit in an `i32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueDepths {
     pub send: u32,
     pub recv: u32,
@@ -179,13 +200,18 @@ impl Default for QueueDepths {
 }
 
 impl QueueDepths {
+    fn cq_depths(self) -> Result<(i32, i32)> {
+        let depth = |n| {
+            i32::try_from(n)
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| Error::InvalidArg("invalid queue depth".into()))
+        };
+        Ok((depth(self.send)?, depth(self.recv)?))
+    }
+
     fn attributes(self) -> Result<QpInitAttr> {
-        if [self.send, self.recv]
-            .iter()
-            .any(|&n| n == 0 || n > i32::MAX as u32)
-        {
-            return Err(Error::InvalidArg("invalid queue depth".into()));
-        }
+        self.cq_depths()?;
         Ok(QpInitAttr {
             max_send_wr: self.send,
             max_recv_wr: self.recv,
@@ -460,12 +486,40 @@ struct Listening<N> {
     pending: Option<Setup>,
 }
 
+enum Queues<N> {
+    Dedicated,
+    SharedFd(Box<FdCompletion<N>>),
+    BusyPoll(Box<CompletionDriver>),
+}
+
+impl<N: FdNotifier> Queues<N> {
+    fn shared(&mut self) -> Option<&mut CompletionDriver> {
+        match self {
+            Self::Dedicated => None,
+            Self::SharedFd(fd) => Some(&mut fd.driver),
+            Self::BusyPoll(driver) => Some(driver),
+        }
+    }
+
+    fn recheck(&mut self, route: &mut Route<N>) {
+        match self {
+            Self::Dedicated => route
+                .fd
+                .as_mut()
+                .expect("missing dedicated CQ pair")
+                .recheck(),
+            Self::SharedFd(fd) => fd.recheck(),
+            Self::BusyPoll(_) => {}
+        }
+    }
+}
+
 struct Progress<R: Reactor> {
     events: DeviceEvents<R::Notifier>,
     shared_faults: Option<[Watch; 2]>,
     ctx: Arc<device::Context>,
     reactor: R,
-    shared: Option<Box<CompletionDriver>>,
+    queues: Queues<R::Notifier>,
     listeners: Vec<Listening<R::Notifier>>,
     resolving: Vec<(Resolving<R::Notifier>, Setup)>,
     routes: HashMap<u32, Route<R::Notifier>>,
@@ -562,7 +616,7 @@ impl<R: Reactor> Drop for Progress<R> {
     fn drop(&mut self) {
         if self.events.lost_device() {
             self.fail_all(CloseReason::DeviceFailure);
-            if let Some(shared) = &mut self.shared {
+            if let Some(shared) = self.queues.shared() {
                 shared.device_removed();
             }
             for route in self.routes.values_mut() {
@@ -590,18 +644,15 @@ impl<R: Reactor> Progress<R> {
                 "expected an RC QP on the driver's context".into(),
             ));
         }
-        let depth = |n| {
-            i32::try_from(n)
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| Error::InvalidArg("invalid queue depth".into()))
-        };
-        let send_depth = depth(attr.max_send_wr)?;
-        let recv_depth = depth(attr.max_recv_wr)?;
+        let (send_depth, recv_depth) = QueueDepths {
+            send: attr.max_send_wr,
+            recv: attr.max_recv_wr,
+        }
+        .cq_depths()?;
         let mut fd = None;
         let mut cq_faults = None;
-        let driver = match &mut self.shared {
-            Some(driver) => driver.as_mut(),
+        let driver = match self.queues.shared() {
+            Some(driver) => driver,
             None => {
                 let pair =
                     FdCompletion::new(self.ctx.clone(), send_depth, recv_depth, &self.reactor)?;
@@ -845,9 +896,14 @@ impl<R: Reactor> Progress<R> {
                     route.submitter.stop();
                     route.phase = RoutePhase::CmEnded(reason);
                 }
-                if let Some(fd) = &mut route.fd {
-                    fd.recheck();
-                }
+                self.queues.recheck(route);
+            }
+            // A QP fault can generate software flushes on the shared pair.
+            // Defer publishing the cause until device and shared CQ checks finish.
+            if let Queues::SharedFd(fd) = &mut self.queues
+                && route.qp_fault.failed()
+            {
+                fd.recheck();
             }
         }
         if self
@@ -860,16 +916,18 @@ impl<R: Reactor> Progress<R> {
                 "shared completion queue failed",
             )));
         }
-        if let Some(driver) = &mut self.shared {
-            let reaped = driver
-                .sweep_with(|number, error| {
-                    let route = self.routes.get(&number).ok_or(error)?;
-                    route.terminate(CloseReason::QpFailure);
-                    Ok(())
-                })
-                .inspect_err(|_| self.fail_all(CloseReason::CqFailure))?;
-            more |= reaped != 0;
+        let fail_qp = |number, error| {
+            let route = self.routes.get(&number).ok_or(error)?;
+            route.terminate(CloseReason::QpFailure);
+            Ok(())
+        };
+        let reaped = match &mut self.queues {
+            Queues::Dedicated => Ok(0),
+            Queues::SharedFd(fd) => fd.poll_progress(cx, fail_qp),
+            Queues::BusyPoll(driver) => driver.sweep_with(fail_qp),
         }
+        .inspect_err(|_| self.fail_all(CloseReason::CqFailure))?;
+        more |= reaped != 0;
         let mut retired = Vec::new();
         let mut closing = Vec::new();
         for (&number, route) in &mut self.routes {
@@ -883,19 +941,25 @@ impl<R: Reactor> Progress<R> {
                     fd.recheck();
                 }
             }
-            if !cq_failed
-                && let Some(fd) = &mut route.fd
-                && let Poll::Ready(result) = fd.poll_progress(cx)
-            {
+            if !cq_failed && let Some(fd) = &mut route.fd {
+                let mut qp_failed = false;
+                let result = fd.poll_progress(cx, |_, _| {
+                    qp_failed = true;
+                    Ok(())
+                });
                 match result {
-                    Ok(FdProgress::Work) => {}
-                    Ok(FdProgress::QpFault) => route.terminate(CloseReason::QpFailure),
+                    Ok(count) => {
+                        more |= count != 0;
+                        if qp_failed {
+                            route.terminate(CloseReason::QpFailure);
+                        }
+                    }
                     Err(error) => {
                         tracing::error!(number, %error, "dedicated CQ progress failed");
                         cq_failed = true;
+                        more = true;
                     }
                 }
-                more = true;
             }
             if cq_failed {
                 // A dedicated CQ is unusable. Dropping its driver quarantines
@@ -994,7 +1058,7 @@ impl<R: Reactor> Progress<R> {
             if registry.drained() {
                 let driver = match &mut route.fd {
                     Some(fd) => &mut fd.driver,
-                    None => self.shared.as_deref_mut().expect("missing shared CQ pair"),
+                    None => self.queues.shared().expect("missing shared CQ pair"),
                 };
                 driver.retire(number)?;
                 if let Err(error) = route.life.retire_exports(&route.submitter.qp) {
@@ -1015,9 +1079,7 @@ impl<R: Reactor> Progress<R> {
                     continue;
                 }
                 route.phase = RoutePhase::Draining;
-                if let Some(fd) = &mut route.fd {
-                    fd.recheck();
-                }
+                self.queues.recheck(route);
                 more = true;
             }
         }
@@ -1049,15 +1111,13 @@ impl<R: Reactor> Progress<R> {
             }
             if self.expired {
                 for route in self.routes.values_mut() {
-                    if let Some(fd) = &mut route.fd {
-                        fd.recheck();
-                    }
+                    self.queues.recheck(route);
                 }
                 more = true;
             }
         }
         // Busy polling self-wakes even when the final sweep found no work.
-        if more || self.shared.is_some() {
+        if more || matches!(self.queues, Queues::BusyPoll(_)) {
             cx.waker().wake_by_ref();
         }
         Poll::Pending
@@ -1106,7 +1166,7 @@ pub(super) mod tests {
         let device = require_rdma_device!(rxe);
         let _guard = CM_REMOVAL.lock().await;
         let (ctx, addr) = cm_fixture(&device);
-        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        for mode in CompletionMode::TEST_MODES {
             for expected in [
                 CloseReason::PeerDisconnected,
                 CloseReason::QpFailure,
@@ -1161,9 +1221,7 @@ pub(super) mod tests {
                         // Flush real posted receives without a CM disconnect.
                         let route = state.routes.get_mut(&number).unwrap();
                         route.submitter.qp.to_error().unwrap();
-                        if let Some(fd) = &mut route.fd {
-                            fd.recheck();
-                        }
+                        state.queues.recheck(route);
                     }
                     poll_fn(|cx| {
                         assert!(state.poll(cx).is_pending());
@@ -1223,7 +1281,7 @@ pub(super) mod tests {
         use crate::wc::WorkCompletion;
 
         let ctx = require_rdma_device!(rxe);
-        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        for mode in CompletionMode::TEST_MODES {
             let (handle, mut state) = RdmaDriver::builder()
                 .reactor(TestReactor)
                 .completion_mode(mode)
@@ -1273,7 +1331,7 @@ pub(super) mod tests {
         use crate::wc::WorkCompletion;
 
         let ctx = require_rdma_device!(rxe);
-        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        for mode in CompletionMode::TEST_MODES {
             let timeout = Duration::from_millis(10);
             let (handle, mut state) = RdmaDriver::builder()
                 .reactor(TokioReactor)
@@ -1414,9 +1472,57 @@ pub(super) mod tests {
     }
 
     #[test_log::test]
+    fn shared_fd_rejects_invalid_budgets() {
+        let ctx = require_rdma_device!();
+        for depths in [
+            QueueDepths { send: 0, recv: 1 },
+            QueueDepths {
+                send: 1,
+                recv: u32::MAX,
+            },
+        ] {
+            assert!(matches!(
+                RdmaDriver::builder()
+                    .reactor(TestReactor)
+                    .completion_mode(CompletionMode::SharedFd(depths))
+                    .build(ctx.clone()),
+                Err(Error::InvalidArg(_))
+            ));
+        }
+    }
+
+    #[test_log::test]
+    fn shared_fd_reuses_both_reservations_only_after_retirement() {
+        let ctx = require_rdma_device!(rxe);
+        let (handle, mut state) = RdmaDriver::builder()
+            .reactor(TestReactor)
+            .completion_mode(CompletionMode::SharedFd(QueueDepths { send: 5, recv: 9 }))
+            .build_progress(ctx.clone())
+            .unwrap();
+        let pd = ctx.alloc_pd().unwrap();
+        let create = |state: &mut Progress<TestReactor>, send, recv| {
+            let attr = QueueDepths { send, recv }.attributes().unwrap();
+            state.create(pd.clone(), attr, handle.tx.clone(), None)
+        };
+        let first = create(&mut state, 3, 4).unwrap();
+        assert!(matches!(create(&mut state, 3, 1), Err(Error::WouldBlock)));
+        assert!(matches!(create(&mut state, 1, 6), Err(Error::WouldBlock)));
+        let second = create(&mut state, 2, 5).unwrap();
+        drop(first);
+        assert!(matches!(create(&mut state, 1, 1), Err(Error::WouldBlock)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(state.poll(&mut cx).is_pending());
+        let replacement = create(&mut state, 3, 4).unwrap();
+        assert!(matches!(create(&mut state, 1, 1), Err(Error::WouldBlock)));
+        drop((second, replacement));
+        handle.shutdown();
+        assert!(matches!(state.poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test_log::test]
     fn idle_driver_parks_or_yields_and_control_wakes_it() {
         let ctx = require_rdma_device!();
-        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        for mode in CompletionMode::TEST_MODES {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(TestReactor)
                 .completion_mode(mode)
@@ -1466,7 +1572,7 @@ pub(super) mod tests {
     async fn listener_survives_cancelled_accept_and_stops_with_driver() {
         use std::time::Duration;
         let ctx = require_rdma_device!();
-        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        for mode in CompletionMode::TEST_MODES {
             tokio::time::timeout(Duration::from_secs(5), async {
                 let (handle, driver) = RdmaDriver::builder()
                     .reactor(crate::v3::TokioReactor)
@@ -1498,7 +1604,7 @@ pub(super) mod tests {
     async fn spawned_driver_shares_the_executor_and_exits_on_request() {
         use std::time::Duration;
         let ctx = require_rdma_device!();
-        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        for mode in CompletionMode::TEST_MODES {
             let (handle, driver) = RdmaDriver::builder()
                 .reactor(crate::v3::TokioReactor)
                 .completion_mode(mode)

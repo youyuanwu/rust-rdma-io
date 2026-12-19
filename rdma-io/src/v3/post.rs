@@ -358,50 +358,75 @@ mod tests {
     #[test_log::test(tokio::test(flavor = "current_thread"))]
     async fn fd_stale_id_does_not_abandon_other_completions() {
         use crate::qp::QpInitAttr;
-        use crate::v3::{CloseReason, RdmaDriver, TokioReactor};
+        use crate::v3::{CloseReason, CompletionMode, RdmaDriver, TokioReactor};
         use crate::wr::WrOpcode;
 
         let ctx = require_rdma_device!(rxe);
         let pd = ctx.alloc_pd().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (handle, driver) = RdmaDriver::builder()
-                .reactor(TokioReactor)
-                .build(ctx)
-                .unwrap();
-            let progress = tokio::spawn(driver.run());
-            let endpoint = handle
-                .create_qp(pd.clone(), QpInitAttr::default())
-                .await
-                .unwrap();
-            let submitter = endpoint.submitter.upgrade().unwrap();
-            let VerbsQp::Raw(qp) = &submitter.qp else {
-                panic!("expected raw QP")
-            };
-            connect_loopback(qp, &pd);
-            let recv = || {
-                let buf = RegisteredBuf::register(&pd, vec![0; 8]).unwrap();
-                submitter.try_post(op::Recv::new(buf)).unwrap()
-            };
-            let first = recv();
-            let second = recv();
-            // A signaled empty SEND outside the registry produces an unknown
-            // WR ID on this known QP, without exposing any untracked memory.
-            qp.post_send(&mut SendWr::new(u64::MAX, WrOpcode::Send).flags(SendFlags::SIGNALED))
-                .unwrap();
-            assert_eq!(endpoint.life.closed().await, CloseReason::QpFailure);
-            first.await.0.unwrap();
-            assert!(matches!(
-                second.await.0,
-                Err(Error::WorkCompletion {
-                    status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
-                    ..
-                })
-            ));
-            handle.shutdown();
-            progress.await.unwrap().unwrap();
-        })
-        .await
-        .unwrap();
+        for mode in [CompletionMode::Fd, CompletionMode::SHARED_FD] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (handle, driver) = RdmaDriver::builder()
+                    .reactor(TokioReactor)
+                    .completion_mode(mode)
+                    .build(ctx.clone())
+                    .unwrap();
+                let progress = tokio::spawn(driver.run());
+                let endpoint = handle
+                    .create_qp(pd.clone(), QpInitAttr::default())
+                    .await
+                    .unwrap();
+                let other = handle
+                    .create_qp(pd.clone(), QpInitAttr::default())
+                    .await
+                    .unwrap();
+                let submitter = endpoint.submitter.upgrade().unwrap();
+                let VerbsQp::Raw(qp) = &submitter.qp else {
+                    panic!("expected raw QP")
+                };
+                connect_loopback(qp, &pd);
+                let recv = || {
+                    let buf = RegisteredBuf::register(&pd, vec![0; 8]).unwrap();
+                    submitter.try_post(op::Recv::new(buf)).unwrap()
+                };
+                let first = recv();
+                let second = recv();
+                // A signaled empty SEND outside the registry produces an unknown
+                // WR ID on this known QP, without exposing any untracked memory.
+                qp.post_send(&mut SendWr::new(u64::MAX, WrOpcode::Send).flags(SendFlags::SIGNALED))
+                    .unwrap();
+                assert_eq!(endpoint.life.closed().await, CloseReason::QpFailure);
+                first.await.0.unwrap();
+                assert!(matches!(
+                    second.await.0,
+                    Err(Error::WorkCompletion {
+                        status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+                        ..
+                    })
+                ));
+                assert!(other.life.closed().now_or_never().is_none());
+                let healthy = other.submitter.upgrade().unwrap();
+                let VerbsQp::Raw(qp) = &healthy.qp else {
+                    panic!("expected raw QP")
+                };
+                connect_loopback(qp, &pd);
+                let dst = RegisteredBuf::register(&pd, vec![0; 8]).unwrap();
+                let src = RegisteredBuf::register(&pd, b"live".to_vec()).unwrap();
+                let recv = healthy.try_post(op::Recv::new(dst)).unwrap();
+                healthy
+                    .try_post(op::Send::new(src))
+                    .unwrap()
+                    .await
+                    .0
+                    .unwrap();
+                let (result, data) = recv.await;
+                result.unwrap();
+                assert_eq!(data.as_slice(), b"live");
+                handle.shutdown();
+                progress.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[cfg(feature = "tokio")]
@@ -413,7 +438,7 @@ mod tests {
 
         let ctx = require_rdma_device!(rxe);
         let pd = ctx.alloc_pd().unwrap();
-        for mode in [CompletionMode::Fd, CompletionMode::BusyPoll] {
+        for mode in CompletionMode::TEST_MODES {
             tokio::time::timeout(Duration::from_secs(5), async {
                 let (handle, driver) = RdmaDriver::builder()
                     .reactor(TokioReactor)
