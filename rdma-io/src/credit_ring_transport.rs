@@ -43,7 +43,6 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
 use crate::async_cm::{AsyncCmId, AsyncCmListener};
-use crate::async_cq::AsyncCq;
 use crate::async_qp::AsyncQp;
 use crate::cm::{CmId, ConnParam, EventChannel, PortSpace};
 use crate::completion_source::CompletionSource;
@@ -460,14 +459,10 @@ fn prepare_pending_credit(
     // QP against those CQs. Declaring the sources before the QP makes the QP drop
     // before its CQs on a setup failure/cancellation — the verbs "destroy QP
     // before its CQ" order.
-    let send_src = CompletionSource::arm_park(AsyncCq::create_tokio(ctx.clone(), send_cq_depth)?);
-    let recv_src = CompletionSource::arm_park(AsyncCq::create_tokio(ctx, recv_cq_depth)?);
-    let cmqp = endpoint.create_qp_with_cq(
-        &pd,
-        &qp_attr,
-        Some(send_src.arm_park_cq()),
-        Some(recv_src.arm_park_cq()),
-    )?;
+    let send_src = CompletionSource::new(ctx.clone(), send_cq_depth)?;
+    let recv_src = CompletionSource::new(ctx, recv_cq_depth)?;
+    let cmqp =
+        endpoint.create_qp_with_cq(&pd, &qp_attr, Some(send_src.cq()), Some(recv_src.cq()))?;
 
     // In MR-rkey fallback mode we never bind a Memory Window, so omit the
     // MW_BIND access flag (some NICs reject it when max_mw == 0).

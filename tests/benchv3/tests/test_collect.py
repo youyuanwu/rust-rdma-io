@@ -93,17 +93,13 @@ class CollectionTests(unittest.TestCase):
         points = list(collect.plan(collect.settings({"connections": "2,16"}), HOSTS))
         for p in points:
             self.assertIn(p["connections"], (2, 16))
-            if p["mode"].endswith(("-busy", "-park")):
-                self.assertEqual((p["threads"], p["transport"], p["payload"]), (4, "read-ring", 64))
-            elif p["transport"] != "tcp":
-                self.assertEqual(p["threads"], 8)
+            self.assertEqual(p["threads"], 8)
             if p["mode"].startswith(("rh1", "tcp1")):
                 self.assertEqual(p["in_flight"], 1)
             if p["payload"] == 8192 and "ring" in p["transport"]:
                 self.assertEqual(p["ring_max_msg"], 8192 if p["mode"] == "echo" else 9216)
-        self.assertEqual({p["threads"] for p in points if p["mode"] == "tcp1"}, {4, 8})
         self.assertEqual({p["mode"] for p in points if p["transport"] == "read-ring"},
-                         {"echo", "echo-park", "echo-busy", "rh2", "rh1", "rh1-busy", "rh1-park"})
+                         {"echo", "rh2", "rh1"})
 
     def test_stream_api_pairs_keep_same_load_and_single_tcp_reference(self):
         cfg = collect.settings(dict(api_versions="v1,v3", connections=2, in_flight=4,

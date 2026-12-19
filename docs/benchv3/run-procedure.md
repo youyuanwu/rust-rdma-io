@@ -25,7 +25,7 @@ Every grid coordinate maps to this fixed set of tool inputs, whatever launcher a
 
 | Grid axis | Client/server flag | Playbook var |
 |---|---|---|
-| scenario/path | `--mode` (`echo`/`rh2`/`rh1`/`tcp`/`tcp1`, or `echo-busy`/`echo-park`/`rh1-busy`/`rh1-park`) | `bench_mode` |
+| scenario/path | `--mode` (`echo`/`rh2`/`rh1`/`tcp`/`tcp1`) | `bench_mode` |
 | transport | `--transport` (`send-recv`/`read-ring`/`credit-ring`; `tcp` for echo baseline) | `bench_transport` |
 | connections = mult × vCPU | `--connections` | `bench_connections` |
 | threads = vCPU | `--threads` | `bench_threads` |
@@ -161,34 +161,11 @@ ansible-playbook -i tests/e2e/inventory_local.py tests/e2e/playbooks/bench_run.y
 # gRPC / HTTP-1.1 ring rows at 8 KiB: use -e bench_ring_max_msg=9216 instead.
 ```
 
-### Read-ring completion topologies (busy-poll / park)
+### Read-ring completion topologies
 
-`read-ring` has two pinned-core completion topologies that bench v3 records as **separate
-transport paths** (echo & HTTP/1.1 only — there is no gRPC busy/park variant). They are selected
-by **mode**, always with `--transport read-ring`, and `--threads` is the number of **pinned
-cores** (set to the vCPU count, same on both peers):
-
-| Path | echo mode | HTTP/1.1 mode |
-|---|---|---|
-| `read-ring` (arm-park, default) | `echo` | `rh1` |
-| `read-ring` (busy-poll) | `echo-busy` | `rh1-busy` |
-| `read-ring` (thread-per-core park) | `echo-park` | `rh1-park` |
-
-Example — echo busy-poll at 1× connections, in-flight 64 (via the direct playbook so warmup /
-in-flight are explicit):
-
-```
-ansible-playbook -i tests/e2e/inventory_local.py tests/e2e/playbooks/bench_run.yml \
-  -e bench_mode=echo-busy -e bench_transport=read-ring \
-  -e bench_connections=64 -e bench_threads=64 \
-  -e bench_in_flight=64 \
-  -e bench_duration=10 -e bench_warmup=3 \
-  -e bench_payload=64
-```
-
-Swap `bench_mode` to `echo-park` (echo) or `rh1-busy` / `rh1-park` (HTTP/1.1) for the other
-topology/scenario. gRPC (`rh2`) has no busy/park mode, so a gRPC board carries only the single
-arm-park `read-ring` path.
+The pinned v1 executors were retired. Use `echo` or `rh1` for the regular
+read-ring path. For v3 stream comparisons see the [dedicated and shared FD
+commands](../../tests/e2e/README.md#compare-the-v1-and-v3-stream-apis).
 
 ### Deep in-flight (512) — ring queue sizing
 
@@ -249,8 +226,8 @@ coordinate at a time.
 | `tests/e2e/run_bench.sh` | in this repo | Single run (mode/transport/connections/threads/duration/payload) or `--matrix` (in-flight 1); no `--in-flight`/`--warmup`/`--ring-max-msg`. |
 | raw `ansible-playbook … bench_run.yml -e bench_*` | in this repo | Full control of every `bench_*` var (the examples above). |
 
-The `tests/benchv3/` runner already handles the whole grid — including the HTTP/1.1 (`rh1`) and
-read-ring busy-poll/park paths and the 8 KiB ring-sizing rule — so you do not need to hand-assemble
+The `tests/benchv3/` runner already handles the whole grid — including HTTP/1.1 (`rh1`)
+and the 8 KiB ring-sizing rule — so you do not need to hand-assemble
 per-path runs. The lower-level launchers remain useful for one-off single coordinates; when using
 them, keep every cell on the fixed coordinates and hold duration/warmup constant.
 

@@ -41,13 +41,9 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
 use crate::async_cm::{AsyncCmId, AsyncCmListener};
-use crate::async_cq::AsyncCq;
 use crate::async_qp::AsyncQp;
 use crate::cm::{CmId, ConnParam, EventChannel, PortSpace};
 use crate::completion_source::CompletionSource;
-use crate::conn_slot::{ConnSlot, Dir, SlotState, WorkerToken};
-use crate::core_driver::CoreDriverHandle;
-use crate::cq::CompletionQueue;
 use crate::mr::{AccessFlags, OwnedMemoryRegion};
 use crate::mw::MemoryWindow;
 use crate::pd::ProtectionDomain;
@@ -196,51 +192,6 @@ impl ReadRingConfig {
         self.max_in_flight = Some(n);
         self
     }
-
-    /// Per-connection shared-CQ WR budget on `ctx`'s device (Slice D3 admission
-    /// arithmetic).
-    ///
-    /// Mirrors the send/recv CQ depths [`connect`](ReadRingTransport::connect) /
-    /// [`accept`](ReadRingTransport::accept) size internally, so a busy-poll pool
-    /// sharing one CQ pair per core can size those CQs and cap admission without
-    /// overrunning them: a per-core shared CQ must hold the **sum** of
-    /// [`send_wrs`](ReadRingWrBudget::send_wrs) (resp.
-    /// [`recv_wrs`](ReadRingWrBudget::recv_wrs)) over the connections it admits,
-    /// plus reserved flush headroom, and no more than the device `max_cqe`.
-    pub fn wr_budget(&self, ctx: &Arc<crate::device::Context>) -> ReadRingWrBudget {
-        let device_limit = ctx
-            .query_device()
-            .ok()
-            .map(|a| (a.max_qp_wr as usize).min(a.max_cqe as usize))
-            .unwrap_or(usize::MAX);
-        let max_outstanding = clamp_max_outstanding(
-            self.ring_capacity,
-            self.max_message_size,
-            self.max_in_flight,
-            READ_RING_SQ_HEADROOM,
-            device_limit,
-        );
-        ReadRingWrBudget {
-            max_outstanding,
-            send_wrs: (max_outstanding + READ_RING_SQ_HEADROOM) as i32,
-            recv_wrs: (max_outstanding + 2) as i32,
-        }
-    }
-}
-
-/// Per-connection shared-CQ WR budget for a busy-poll read-ring connection
-/// (returned by [`ReadRingConfig::wr_budget`]). See that method for how a pool
-/// uses it to size shared CQs and cap admission (Slice D3).
-#[derive(Debug, Clone, Copy)]
-pub struct ReadRingWrBudget {
-    /// Effective in-flight message budget after clamping to device limits.
-    pub max_outstanding: usize,
-    /// Send-CQ WRs this connection can have outstanding (data Write+Imm +
-    /// padding + one RDMA Read): `max_outstanding + READ_RING_SQ_HEADROOM`.
-    pub send_wrs: i32,
-    /// Recv-CQ WRs this connection keeps posted (doorbell recvs):
-    /// `max_outstanding + 2`.
-    pub recv_wrs: i32,
 }
 
 impl Default for ReadRingConfig {
@@ -253,14 +204,11 @@ impl Default for ReadRingConfig {
 // ReadRingTransport
 // ---------------------------------------------------------------------------
 
-/// The RDMA-owning half of [`ReadRingTransport`]: every verbs/CM object plus the
-/// transport's live protocol state. Held behind an `Option` in the wrapper so
-/// teardown can `take()` it out (arm-park drains it inline; busy-poll hands it
-/// to the driver's reclaim queue — §6.2 / §10).
+/// Ring-buffer RDMA transport using RDMA Read-based flow control.
 ///
 /// Field ordering is critical: Rust drops fields in declaration order.
 /// MW2 → MW1 → QP → MRs → PD.
-struct ReadRingInner {
+pub struct ReadRingTransport {
     // -- Connection state --
     disconnected: bool,
     peer_disconnected: bool,
@@ -345,87 +293,7 @@ struct ReadRingInner {
     event_channel: EventChannel,
 }
 
-/// Ring-buffer RDMA transport using RDMA Read–based flow control.
-///
-/// A thin wrapper over `ReadRingInner`: the RDMA/CM resources and live
-/// protocol state live in `inner`, held behind an `Option` so teardown can move
-/// them out (`Drop` `take()`s it). See §6.2 / §10 for the reclaim protocol.
-pub struct ReadRingTransport {
-    inner: Option<ReadRingInner>,
-    /// Which completion mode this connection runs in, and (for busy-poll) the
-    /// driver-facing teardown handles. One explicit owner replaces the former
-    /// three independent `Option`s (`slot`/`reclaim`/`admission`), which admitted
-    /// invalid combinations and forced a wildcard `Drop` arm.
-    lifecycle: ConnectionLifecycle,
-}
-
-/// The completion mode of a [`ReadRingTransport`] (and [`PendingReadRing`]) plus,
-/// for busy-poll, everything `Drop` needs to hand the connection to its core
-/// driver. Exactly two valid states — no representable invalid combination.
-enum ConnectionLifecycle {
-    /// Per-connection CQs owned by the transport; teardown drains them inline.
-    ArmPark,
-    /// Shared-CQ busy-poll: teardown hands the resources to the core driver.
-    Busy {
-        /// Routing slot, retired by the driver on reclaim.
-        slot: Arc<ConnSlot>,
-        /// Handle used to hand `inner` to the driver's reclaim queue on `Drop`.
-        driver: CoreDriverHandle,
-        /// Opaque **admission lease** the pool attaches after setup. It travels
-        /// into the reclaim bundle on `Drop` and is dropped by the driver only
-        /// after the QP is drained + retired — so the pool's admission count
-        /// (and thus the shared-CQ budget) is released at retirement, not when
-        /// the app task ends (review #2). `None` until the pool attaches it.
-        lease: Option<Box<dyn Send + Sync>>,
-    },
-}
-
 impl ReadRingTransport {
-    /// Whether an RDMA-Read is currently outstanding on the send stream.
-    /// Test/observability hook; delegates to [`ReadRingInner`].
-    #[doc(hidden)]
-    pub fn read_in_flight(&self) -> bool {
-        self.inner.as_ref().is_some_and(|i| i.read_in_flight())
-    }
-
-    /// Attach an opaque **admission lease** (busy-poll pools only): a droppable
-    /// the transport carries into its reclaim bundle so it is dropped only after
-    /// the driver retires the connection (review #2). Called on the owning core
-    /// after setup, before the app loop. Rejects a double-set and panics on a
-    /// non-busy transport (the pools only call it on busy connections).
-    pub fn set_reclaim_lease(&mut self, lease: Box<dyn Send + Sync>) {
-        match &mut self.lifecycle {
-            ConnectionLifecycle::Busy {
-                lease: slot_lease, ..
-            } => {
-                assert!(
-                    slot_lease.is_none(),
-                    "reclaim lease already set on this ReadRingTransport"
-                );
-                *slot_lease = Some(lease);
-            }
-            ConnectionLifecycle::ArmPark => {
-                panic!("set_reclaim_lease called on an arm-park ReadRingTransport")
-            }
-        }
-    }
-
-    #[inline]
-    fn inner(&self) -> &ReadRingInner {
-        self.inner
-            .as_ref()
-            .expect("ReadRingInner used after teardown take()")
-    }
-
-    #[inline]
-    fn inner_mut(&mut self) -> &mut ReadRingInner {
-        self.inner
-            .as_mut()
-            .expect("ReadRingInner used after teardown take()")
-    }
-}
-
-impl ReadRingInner {
     /// Returns a reference to the local offset buffer (AtomicU32).
     ///
     /// The offset buffer lives inside `_offset_mr`, which is pinned by ibverbs
@@ -524,117 +392,25 @@ fn bind_offset_mw(
 }
 
 // ---------------------------------------------------------------------------
-// Completion backend (arm-park vs busy-poll) — the only setup-time difference
-// between the two completion modes (§3, Appendix A of the busy-poll design).
-// ---------------------------------------------------------------------------
-
-/// How a connection's completions are produced during setup. Selected by the
-/// public `connect`/`accept` (arm-park) vs `connect_busy`/`accept_busy` (busy).
-enum SetupBackend<'a> {
-    /// Per-connection CQs owned by the transport (today's default).
-    ArmPark { send_cq: AsyncCq, recv_cq: AsyncCq },
-    /// Shared per-core CQs owned by a [`CoreDriver`](crate::core_driver); the
-    /// transport reads its inbox on a registered [`ConnSlot`].
-    Busy {
-        handle: &'a CoreDriverHandle,
-        send_cap: usize,
-        recv_cap: usize,
-    },
-}
-
-impl<'a> SetupBackend<'a> {
-    /// Build the backend. For arm-park this allocates the per-connection CQs
-    /// exactly as before; for busy it just records the shared handle + inbox
-    /// sizes (the [`ConnSlot`] is created and registered in [`into_sources`]).
-    ///
-    /// [`into_sources`]: SetupBackend::into_sources
-    fn new(
-        driver: Option<&'a CoreDriverHandle>,
-        ctx: &Arc<crate::device::Context>,
-        send_depth: i32,
-        recv_depth: i32,
-    ) -> crate::Result<Self> {
-        match driver {
-            None => Ok(SetupBackend::ArmPark {
-                send_cq: AsyncCq::create_tokio(ctx.clone(), send_depth)?,
-                recv_cq: AsyncCq::create_tokio(ctx.clone(), recv_depth)?,
-            }),
-            Some(handle) => Ok(SetupBackend::Busy {
-                handle,
-                send_cap: send_depth as usize,
-                recv_cap: recv_depth as usize,
-            }),
-        }
-    }
-
-    /// The send/recv CQs to build the QP against.
-    fn cqs(&self) -> (&Arc<CompletionQueue>, &Arc<CompletionQueue>) {
-        match self {
-            SetupBackend::ArmPark { send_cq, recv_cq } => (send_cq.cq(), recv_cq.cq()),
-            SetupBackend::Busy { handle, .. } => (handle.send_cq(), handle.recv_cq()),
-        }
-    }
-
-    /// Finalize into the transport's `send_src`/`recv_src`. For busy this creates
-    /// the [`ConnSlot`] for `qp_num` and **registers it with the driver before
-    /// any WR is posted** (§6.1), returning it so setup can mark it `Established`.
-    fn into_sources(
-        self,
-        qp_num: u32,
-    ) -> crate::Result<(CompletionSource, CompletionSource, Option<Arc<ConnSlot>>)> {
-        match self {
-            SetupBackend::ArmPark { send_cq, recv_cq } => Ok((
-                CompletionSource::arm_park(send_cq),
-                CompletionSource::arm_park(recv_cq),
-                None,
-            )),
-            SetupBackend::Busy {
-                handle,
-                send_cap,
-                recv_cap,
-            } => {
-                let slot = Arc::new(ConnSlot::new(
-                    qp_num,
-                    send_cap,
-                    recv_cap,
-                    WorkerToken::current(),
-                ));
-                // Rejects a stale/quarantined qp_num still in the routing map
-                // (§4.2) instead of clobbering it.
-                handle.register(slot.clone())?;
-                Ok((
-                    CompletionSource::driver(slot.clone(), Dir::Send),
-                    CompletionSource::driver(slot.clone(), Dir::Recv),
-                    Some(slot),
-                ))
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // PendingReadRing — cancellation-safe setup transaction (review P0 #1)
 // ---------------------------------------------------------------------------
 
 /// The CM connection once the handshake has completed and it has been decomposed
 /// into the pieces the steady-state transport holds. Field order = drop order:
 /// `cm_id` before `event_channel` (`rdma_destroy_id` needs the channel fd open),
-/// matching [`ReadRingInner`].
+/// matching [`ReadRingTransport`].
 struct PendingCm {
     cm_async_fd: AsyncFd<RawFd>,
     cm_id: CmId,
     event_channel: EventChannel,
 }
 
-/// The transferable RDMA resource bundle a connection owns *during setup*, in
-/// verbs drop order (MWs → QP → CQs → MRs → CM). On busy rollback it is boxed
-/// whole and handed to the driver's reclaim queue, so it must be `Send` and its
-/// field order must destroy the QP before its CQs and its CM id.
+/// Resources held during setup in verbs drop order (MWs → QP → CQs → MRs → CM).
 ///
-/// It intentionally mirrors the ordering constraints of [`ReadRingInner`] but
+/// It intentionally mirrors the ordering constraints of [`ReadRingTransport`] but
 /// holds only *resources* (no protocol state), because the protocol state
 /// (remote ring addrs, trackers) is not known until the peer token arrives —
-/// [`PendingReadRing::commit`] assembles the full `ReadRingInner` at that point.
+/// [`PendingReadRing::commit`] assembles the full `ReadRingTransport` at that point.
 struct PendingResources {
     // MW2 (offset), MW1 (recv) — unbound before the QP.
     offset_mw: Option<MemoryWindow>,
@@ -658,12 +434,7 @@ struct PendingResources {
     cm: Option<PendingCm>,
 }
 
-/// A connection under construction. Owns every resource created after the QP so
-/// that **any** `?`/cancellation between slot registration and `commit()` rolls
-/// back through the same ownership protocol as steady-state `Drop` — closing the
-/// window where a half-built busy connection would leak its `ConnSlot` (and
-/// quarantine its `qp_num` forever) or an arm-park connection would drop its CQs
-/// before its QP (review P0 #1).
+/// Rolls back posted setup work on error or cancellation before `commit()`.
 ///
 /// Declared **after** the caller's `async_cm` local so that on an early return
 /// before the CM is attached, this guard drops *first* — destroying the QP while
@@ -672,78 +443,12 @@ struct PendingResources {
 struct PendingReadRing {
     /// The resource bundle; `take`n by `commit` (disarms rollback) or by `Drop`.
     res: Option<PendingResources>,
-    /// Completion mode + (busy) driver teardown handles. `lease` is always `None`
-    /// during setup (the pool attaches it after `commit`).
-    lifecycle: ConnectionLifecycle,
     max_outstanding: usize,
     use_mr_rkey: bool,
     config: ReadRingConfig,
 }
 
 impl PendingReadRing {
-    /// Begin the transaction: build the completion sources (registering the busy
-    /// `ConnSlot` with the driver **before any WR is posted**, §6.1) and take
-    /// ownership of the freshly-created QP and MRs. Infallible after
-    /// `into_sources` succeeds, so the register→guard handoff is atomic (no
-    /// `.await`/`?` in between): once the slot is registered, rollback is owned.
-    #[allow(clippy::too_many_arguments)]
-    fn begin(
-        backend: SetupBackend<'_>,
-        qp_num: u32,
-        mut qp: AsyncQp,
-        pd: Arc<ProtectionDomain>,
-        send_mr: OwnedMemoryRegion,
-        recv_mr: OwnedMemoryRegion,
-        offset_mr: OwnedMemoryRegion,
-        read_buf: OwnedMemoryRegion,
-        token_recv_mr: OwnedMemoryRegion,
-        doorbell_bufs: Box<[OwnedMemoryRegion]>,
-        driver: Option<&CoreDriverHandle>,
-        max_outstanding: usize,
-        use_mr_rkey: bool,
-        config: ReadRingConfig,
-    ) -> crate::Result<Self> {
-        let (send_src, recv_src, slot) = backend.into_sources(qp_num)?;
-        // Busy mode iff `into_sources` registered a slot (which happens iff the
-        // backend was built with a driver handle). Set accounting before the
-        // first post so the driver's teardown drain counts every WR (§6.2).
-        let lifecycle = match slot {
-            Some(slot) => {
-                qp.set_accounting(slot.clone());
-                let driver = driver
-                    .expect("busy backend registered a slot but has no driver handle")
-                    .clone();
-                ConnectionLifecycle::Busy {
-                    slot,
-                    driver,
-                    lease: None,
-                }
-            }
-            None => ConnectionLifecycle::ArmPark,
-        };
-        Ok(Self {
-            res: Some(PendingResources {
-                offset_mw: None,
-                recv_mw: None,
-                qp,
-                send_src,
-                recv_src,
-                send_mr,
-                recv_mr,
-                offset_mr,
-                read_buf,
-                token_recv_mr,
-                doorbell_bufs,
-                pd,
-                cm: None,
-            }),
-            lifecycle,
-            max_outstanding,
-            use_mr_rkey,
-            config,
-        })
-    }
-
     #[inline]
     fn res(&self) -> &PendingResources {
         self.res
@@ -759,7 +464,7 @@ impl PendingReadRing {
     }
 
     /// Post the 32-byte peer-token recv WR (before the CM connect, so the buffer
-    /// is ready the instant the peer sends its token). Counted for busy mode.
+    /// is ready the instant the peer sends its token).
     fn post_token_recv(&mut self) -> crate::Result<()> {
         let res = self.res();
         let sge = Sge::new(
@@ -774,9 +479,7 @@ impl PendingReadRing {
     /// Take ownership of the established CM connection's decomposed parts (fd +
     /// CM id + event channel). Infallible: the fallible `AsyncFd::register` is done by
     /// the caller on a borrow *before* this call (so the CM handle stays intact —
-    /// and thus the QP's CM id stays alive — if it fails). After this returns,
-    /// busy rollback can defer to the driver reclaim queue because the CM id now
-    /// travels inside the bundle.
+    /// and thus the QP's CM id stays alive — if it fails).
     fn attach_cm(&mut self, cm_async_fd: AsyncFd<RawFd>, cm_id: CmId, event_channel: EventChannel) {
         self.res_mut().cm = Some(PendingCm {
             cm_async_fd,
@@ -788,7 +491,7 @@ impl PendingReadRing {
     /// Finish setup on the now-RTS QP: bind Memory Windows, exchange tokens,
     /// drain the setup send completions, and post the doorbell recvs. Returns the
     /// validated peer token for `commit`. Any error here rolls back through
-    /// `Drop` (the CM is attached, so busy defers to the reclaim queue).
+    /// `Drop`.
     async fn finish(&mut self) -> crate::Result<ReadRingToken> {
         let use_mr_rkey = self.use_mr_rkey;
         let ring_capacity = self.config.ring_capacity;
@@ -826,7 +529,7 @@ impl PendingReadRing {
             offset_rkey: mw2_rkey,
         };
 
-        // Token exchange (async — waits for CQ/inbox notification).
+        // Token exchange waits for a CQ notification.
         let peer_token = complete_read_ring_token_exchange(
             &res.qp,
             &mut res.recv_src,
@@ -850,7 +553,7 @@ impl PendingReadRing {
         crate::transport_common::drain_ring_setup_sends(&mut res.send_src, setup_wrs, deadline)
             .await?;
 
-        // Post doorbell recv WRs (before marking the slot `Established`).
+        // Post doorbell recv WRs before exposing the connection.
         for (i, mr) in res.doorbell_bufs.iter().enumerate() {
             let sge = Sge::new(mr.addr(), 4, mr.lkey());
             let mut wr = RecvWr::new(i as u64).sg(sge);
@@ -860,17 +563,9 @@ impl PendingReadRing {
         Ok(peer_token)
     }
 
-    /// Commit: transition the busy slot to `Established` (now that doorbells are
-    /// posted), assemble the full [`ReadRingInner`] from the resource bundle plus
-    /// the peer token, and hand ownership to a steady-state [`ReadRingTransport`].
-    /// Disarms the rollback `Drop`.
+    /// Transfer the resources to the transport and disarm rollback.
     fn commit(mut self, peer_token: ReadRingToken) -> ReadRingTransport {
         let res = self.res.take().expect("commit called twice");
-        let lifecycle = std::mem::replace(&mut self.lifecycle, ConnectionLifecycle::ArmPark);
-        // Established only after doorbells are posted (finding 3).
-        if let ConnectionLifecycle::Busy { slot, .. } = &lifecycle {
-            slot.set_state(SlotState::Established);
-        }
         let PendingResources {
             offset_mw,
             recv_mw,
@@ -894,7 +589,7 @@ impl PendingReadRing {
             event_channel,
         } = cm.expect("commit before attach_cm");
 
-        let inner = ReadRingInner::from_parts(
+        ReadRingTransport::from_parts(
             qp,
             send_src,
             recv_src,
@@ -916,11 +611,7 @@ impl PendingReadRing {
             peer_token.offset_rkey,
             self.max_outstanding,
             self.config.clone(),
-        );
-        ReadRingTransport {
-            inner: Some(inner),
-            lifecycle,
-        }
+        )
     }
 }
 
@@ -930,44 +621,8 @@ impl Drop for PendingReadRing {
         let Some(mut res) = self.res.take() else {
             return;
         };
-        let lifecycle = std::mem::replace(&mut self.lifecycle, ConnectionLifecycle::ArmPark);
-        match lifecycle {
-            // Busy-poll with the CM attached: hand the whole bundle (CM id
-            // included) to the driver's reclaim queue, exactly like steady-state
-            // `Drop`. Owner-agnostic ops only: mark `Closing`, notify the peer,
-            // force the QP to `ERR` so the driver's drain terminates.
-            ConnectionLifecycle::Busy {
-                slot,
-                driver,
-                lease,
-            } if res.cm.is_some() => {
-                slot.set_state(SlotState::Closing);
-                if let Some(cm) = &res.cm {
-                    let _ = cm.cm_id.disconnect();
-                }
-                let _ = res.qp.to_error();
-                driver.reclaim(slot, Box::new(res), lease);
-            }
-            // Busy-poll *before* the CM is attached (setup cancelled during the
-            // connect handshake): the CM id is still owned by the caller's
-            // `async_cm`, so the QP cannot be deferred to the driver (it would be
-            // destroyed later with a dangling cm_id). Retire synchronously:
-            // unregister the slot (no reclaim barrier — nothing was exchanged) and
-            // drop the bundle here, which destroys the QP while `async_cm` (this
-            // guard drops before it) still holds a live CM id.
-            ConnectionLifecycle::Busy { slot, driver, .. } => {
-                let _ = res.qp.to_error();
-                driver.unregister(slot.qp_num());
-                drop(res);
-            }
-            // Arm-park: private CQs, synchronous bounded drain (force `ERR` so the
-            // flush terminates), then drop in field order (QP before its CQs).
-            ConnectionLifecycle::ArmPark => {
-                let _ = res.qp.to_error();
-                crate::transport_common::drain_flushed(&mut res.send_src, &mut res.recv_src);
-                drop(res);
-            }
-        }
+        let _ = res.qp.to_error();
+        crate::transport_common::drain_flushed(&mut res.send_src, &mut res.recv_src);
     }
 }
 
@@ -976,8 +631,8 @@ impl Drop for PendingReadRing {
 // ---------------------------------------------------------------------------
 
 /// Build the QP + resource bundle and open the setup transaction, shared by
-/// `connect` and `accept`. On return the busy slot (if any) is registered and
-/// the 32-byte peer-token recv WR is posted; the caller performs its
+/// `connect` and `accept`. On return the 32-byte peer-token recv WR is posted;
+/// the caller performs its
 /// role-specific CM handshake, then [`PendingReadRing::attach_cm`] +
 /// [`finish`](PendingReadRing::finish) + [`commit`](PendingReadRing::commit).
 ///
@@ -988,7 +643,6 @@ impl Drop for PendingReadRing {
 fn prepare_pending(
     endpoint: &impl CmSetupEndpoint,
     config: &ReadRingConfig,
-    driver: Option<&CoreDriverHandle>,
 ) -> crate::Result<PendingReadRing> {
     let ctx = endpoint
         .verbs_context()
@@ -1011,7 +665,8 @@ fn prepare_pending(
     let send_cq_depth = (max_outstanding + READ_RING_SQ_HEADROOM) as i32;
     let recv_cq_depth = (max_outstanding + 2) as i32;
 
-    let backend = SetupBackend::new(driver, &ctx, send_cq_depth, recv_cq_depth)?;
+    let send_src = CompletionSource::new(ctx.clone(), send_cq_depth)?;
+    let recv_src = CompletionSource::new(ctx, recv_cq_depth)?;
 
     let qp_attr = QpInitAttr {
         qp_type: QpType::Rc,
@@ -1023,10 +678,8 @@ fn prepare_pending(
         sq_sig_all: true,
     };
 
-    let (setup_send_cq, setup_recv_cq) = backend.cqs();
     let cmqp =
-        endpoint.create_qp_with_cq(&pd, &qp_attr, Some(setup_send_cq), Some(setup_recv_cq))?;
-    let qp_num = cmqp.qp_num();
+        endpoint.create_qp_with_cq(&pd, &qp_attr, Some(send_src.cq()), Some(recv_src.cq()))?;
 
     // In MR-rkey fallback mode we never bind a Memory Window, so omit the
     // MW_BIND access flag (some NICs reject it when max_mw == 0).
@@ -1036,8 +689,6 @@ fn prepare_pending(
         AccessFlags::MW_BIND
     };
 
-    // Allocate ring MRs. All fallible allocation happens here, before the setup
-    // transaction registers the busy slot.
     let send_mr = pd.reg_mr_owned(vec![0u8; config.ring_capacity], AccessFlags::LOCAL_WRITE)?;
     let recv_mr = pd.reg_mr_owned(
         vec![0u8; config.ring_capacity],
@@ -1058,26 +709,26 @@ fn prepare_pending(
     let token_recv_mr =
         pd.reg_mr_owned(vec![0u8; READ_RING_TOKEN_SIZE], AccessFlags::LOCAL_WRITE)?;
 
-    let qp = AsyncQp::new_poster(cmqp);
-
-    // Open the setup transaction (registers the busy slot, takes ownership of the
-    // QP + MRs), then post the token recv before the handshake.
-    let mut pending = PendingReadRing::begin(
-        backend,
-        qp_num,
-        qp,
-        pd,
-        send_mr,
-        recv_mr,
-        offset_mr,
-        read_buf,
-        token_recv_mr,
-        doorbell_bufs,
-        driver,
+    let mut pending = PendingReadRing {
+        res: Some(PendingResources {
+            offset_mw: None,
+            recv_mw: None,
+            qp: AsyncQp::new_poster(cmqp),
+            send_src,
+            recv_src,
+            send_mr,
+            recv_mr,
+            offset_mr,
+            read_buf,
+            token_recv_mr,
+            doorbell_bufs,
+            pd,
+            cm: None,
+        }),
         max_outstanding,
         use_mr_rkey,
-        config.clone(),
-    )?;
+        config: config.clone(),
+    };
     pending.post_token_recv()?;
     Ok(pending)
 }
@@ -1085,25 +736,6 @@ fn prepare_pending(
 impl ReadRingTransport {
     /// Connect to a remote RDMA endpoint (client side), arm-park mode.
     pub async fn connect(addr: &SocketAddr, config: ReadRingConfig) -> crate::Result<Self> {
-        Self::connect_inner(addr, config, None).await
-    }
-
-    /// Connect in **busy-poll** mode: the connection's QP is created against the
-    /// driver's shared CQs and its completions are delivered through `driver`
-    /// (Phase 1). The `driver`'s reaper task must be running on this worker.
-    pub async fn connect_busy(
-        addr: &SocketAddr,
-        config: ReadRingConfig,
-        driver: &CoreDriverHandle,
-    ) -> crate::Result<Self> {
-        Self::connect_inner(addr, config, Some(driver)).await
-    }
-
-    async fn connect_inner(
-        addr: &SocketAddr,
-        config: ReadRingConfig,
-        driver: Option<&CoreDriverHandle>,
-    ) -> crate::Result<Self> {
         if crate::device::any_device_is_iwarp() {
             return Err(crate::Error::InvalidArg(
                 "ring transport requires InfiniBand/RoCE (iWARP detected)".into(),
@@ -1118,7 +750,7 @@ impl ReadRingTransport {
         // declared *after* `async_cm` so an early return before `attach_cm` drops
         // the QP while `async_cm`'s CM id is still live (the QP was created
         // against it).
-        let mut pending = prepare_pending(&async_cm, &config, driver)?;
+        let mut pending = prepare_pending(&async_cm, &config)?;
 
         // Handshake: `connect` borrows `async_cm` (does not consume it), so a
         // cancellation here drops `pending` first (QP destroyed) then `async_cm`.
@@ -1142,25 +774,6 @@ impl ReadRingTransport {
 
     /// Accept an incoming connection (server side), arm-park mode.
     pub async fn accept(listener: &AsyncCmListener, config: ReadRingConfig) -> crate::Result<Self> {
-        Self::accept_inner(listener, config, None).await
-    }
-
-    /// Accept in **busy-poll** mode (Phase 1): the QP is created against the
-    /// driver's shared CQs and completions are delivered through `driver`, whose
-    /// reaper task must be running on this worker.
-    pub async fn accept_busy(
-        listener: &AsyncCmListener,
-        config: ReadRingConfig,
-        driver: &CoreDriverHandle,
-    ) -> crate::Result<Self> {
-        Self::accept_inner(listener, config, Some(driver)).await
-    }
-
-    async fn accept_inner(
-        listener: &AsyncCmListener,
-        config: ReadRingConfig,
-        driver: Option<&CoreDriverHandle>,
-    ) -> crate::Result<Self> {
         if crate::device::any_device_is_iwarp() {
             return Err(crate::Error::InvalidArg(
                 "ring transport requires InfiniBand/RoCE (iWARP detected)".into(),
@@ -1173,7 +786,7 @@ impl ReadRingTransport {
         // declared *after* `conn_id` so an early return before `attach_cm` drops
         // the QP while `conn_id`'s CM id is still live (the QP was created
         // against it).
-        let mut pending = prepare_pending(&conn_id, &config, driver)?;
+        let mut pending = prepare_pending(&conn_id, &config)?;
 
         // Phased accept handshake so `conn_id` is never moved into a consuming
         // future: send the reply (sync), await ESTABLISHED (this borrows only the
@@ -1201,7 +814,7 @@ impl ReadRingTransport {
     }
 }
 
-impl ReadRingInner {
+impl ReadRingTransport {
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
         qp: AsyncQp,
@@ -1331,7 +944,7 @@ impl ReadRingInner {
     }
 }
 
-impl Transport for ReadRingInner {
+impl Transport for ReadRingTransport {
     /// Copy data into the send ring and post an RDMA Write + Immediate Data.
     ///
     /// Returns the number of bytes accepted, or `Ok(0)` if the transport
@@ -1783,61 +1396,7 @@ impl Transport for ReadRingInner {
     }
 }
 
-impl Transport for ReadRingTransport {
-    fn send_copy(&mut self, data: &[u8]) -> crate::Result<usize> {
-        self.inner_mut().send_copy(data)
-    }
-
-    fn send_gather(&mut self, bufs: &[std::io::IoSlice<'_>]) -> crate::Result<usize> {
-        self.inner_mut().send_gather(bufs)
-    }
-
-    fn poll_send_completion(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
-        self.inner_mut().poll_send_completion(cx)
-    }
-
-    fn sends_in_flight(&self) -> usize {
-        self.inner().sends_in_flight()
-    }
-
-    fn recv_window(&self) -> usize {
-        self.inner().recv_window()
-    }
-
-    fn poll_recv(
-        &mut self,
-        cx: &mut Context<'_>,
-        out: &mut [RecvCompletion],
-    ) -> Poll<crate::Result<usize>> {
-        self.inner_mut().poll_recv(cx, out)
-    }
-
-    fn recv_buf(&self, buf_idx: usize) -> &[u8] {
-        self.inner().recv_buf(buf_idx)
-    }
-
-    fn repost_recv(&mut self, buf_idx: usize) -> crate::Result<()> {
-        self.inner_mut().repost_recv(buf_idx)
-    }
-
-    fn poll_disconnect(&mut self, cx: &mut Context<'_>) -> bool {
-        self.inner_mut().poll_disconnect(cx)
-    }
-
-    fn disconnect(&mut self) -> crate::Result<()> {
-        self.inner_mut().disconnect()
-    }
-
-    fn local_addr(&self) -> Option<SocketAddr> {
-        self.inner().local_addr()
-    }
-
-    fn peer_addr(&self) -> Option<SocketAddr> {
-        self.inner().peer_addr()
-    }
-}
-
-impl ReadRingInner {
+impl ReadRingTransport {
     /// Bounded, synchronous teardown drain (arm-park path). Forces the QP to
     /// `ERR` so every outstanding WR flushes a CQE, then reaps those flushes so
     /// the QP releases its MR references before `self` is dropped (whose field
@@ -1868,9 +1427,7 @@ impl ReadRingInner {
         //            `max_outstanding` (each reaped recv reposts inline).
         // `ibv_destroy_qp` (in the subsequent `qp` field drop) is the backstop if
         // the poll budget is exhausted, so the loop is strictly bounded and never
-        // waits on a wall clock. Fully deferring teardown to a spawned reclaim
-        // task is the ResourceBundle work (see the busy-poll design): that
-        // requires moving these resources out of `Drop`, so it is done there.
+        // waits on a wall clock.
         let mut send_expected = self.send_in_flight + usize::from(self.read_in_flight);
         let mut recv_expected = self.max_outstanding;
         let mut wc = [WorkCompletion::default(); 16];
@@ -1916,37 +1473,7 @@ impl ReadRingInner {
 
 impl Drop for ReadRingTransport {
     fn drop(&mut self) {
-        let Some(mut inner) = self.inner.take() else {
-            return;
-        };
-        let lifecycle = std::mem::replace(&mut self.lifecycle, ConnectionLifecycle::ArmPark);
-        match lifecycle {
-            // Busy-poll: non-blocking handoff to the driver's reclaim queue
-            // (§6.2 / §10). Only owner-agnostic ops run here — mark the slot
-            // `Closing`, optionally notify the peer, and force the QP to `ERR`
-            // so every outstanding WR flushes a CQE the driver will reap. The
-            // driver drains those to zero, frees `inner` (MW2 → MW1 → QP → MRs →
-            // PD via field order), and retires the `qp_num`. We must NOT drain
-            // here: the CQ is shared (only the driver may poll it) and this
-            // `Drop` may run on a worker whose runtime is already shutting down.
-            ConnectionLifecycle::Busy {
-                slot,
-                driver,
-                lease,
-            } => {
-                slot.set_state(SlotState::Closing);
-                if !inner.disconnected {
-                    let _ = inner.cm_id.disconnect();
-                }
-                let _ = inner.qp.to_error();
-                driver.reclaim(slot, Box::new(inner), lease);
-            }
-            // Arm-park: private CQs, synchronous bounded drain, then drop `inner`
-            // (MW2 → MW1 → QP → MRs → PD via field order).
-            ConnectionLifecycle::ArmPark => {
-                inner.drain_teardown();
-            }
-        }
+        self.drain_teardown();
     }
 }
 

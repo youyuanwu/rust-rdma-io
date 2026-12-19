@@ -176,8 +176,7 @@ let mut progress = tokio::spawn(driver.run());
 
 An fd driver parks when idle. A busy-poll driver remains runnable even when
 idle, so the application may place it on a dedicated core instead. Pinning is
-a scheduling choice, not a correctness requirement. Unlike the existing
-[`ConnSlot`](../../../rdma-io/src/conn_slot.rs) path, v3 cannot rely on the
+a scheduling choice, not a correctness requirement. V3 cannot rely on the
 submitter, completion dispatcher and lease return running on the same worker.
 Synchronize posting with shutdown and publish results before waking remote
 tasks. Never hold a posting lock across `.await`.

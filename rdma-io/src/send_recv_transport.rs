@@ -12,7 +12,6 @@ use std::task::{Context, Poll};
 use tokio::io::unix::AsyncFd;
 
 use crate::async_cm::{AsyncCmId, AsyncCmListener};
-use crate::async_cq::AsyncCq;
 use crate::async_qp::AsyncQp;
 use crate::cm::{CmId, ConnParam, EventChannel, PortSpace};
 use crate::completion_source::CompletionSource;
@@ -141,15 +140,10 @@ impl SendRecvTransport {
         // Sources own the CQs; the QP is created from them and declared after
         // them so it drops before its CQs on a setup failure (the verbs "destroy
         // QP before its CQ" rule).
-        let send_src =
-            CompletionSource::arm_park(AsyncCq::create_tokio(ctx.clone(), send_cq_depth)?);
-        let recv_src = CompletionSource::arm_park(AsyncCq::create_tokio(ctx, recv_cq_depth)?);
-        let cmqp = async_cm.create_qp_with_cq(
-            &pd,
-            &qp_attr,
-            Some(send_src.arm_park_cq()),
-            Some(recv_src.arm_park_cq()),
-        )?;
+        let send_src = CompletionSource::new(ctx.clone(), send_cq_depth)?;
+        let recv_src = CompletionSource::new(ctx, recv_cq_depth)?;
+        let cmqp =
+            async_cm.create_qp_with_cq(&pd, &qp_attr, Some(send_src.cq()), Some(recv_src.cq()))?;
 
         let (send_bufs, recv_bufs) = alloc_buffers(&pd, &config)?;
         // QP poster declared *after* the sources (see above).
@@ -207,15 +201,10 @@ impl SendRecvTransport {
         let qp_attr = make_qp_attr(&config);
         // Sources own the CQs; the QP is created from them and declared after
         // them so it drops before its CQs on a setup failure (verbs order).
-        let send_src =
-            CompletionSource::arm_park(AsyncCq::create_tokio(ctx.clone(), send_cq_depth)?);
-        let recv_src = CompletionSource::arm_park(AsyncCq::create_tokio(ctx, recv_cq_depth)?);
-        let cmqp = conn_id.create_qp_with_cq(
-            &pd,
-            &qp_attr,
-            Some(send_src.arm_park_cq()),
-            Some(recv_src.arm_park_cq()),
-        )?;
+        let send_src = CompletionSource::new(ctx.clone(), send_cq_depth)?;
+        let recv_src = CompletionSource::new(ctx, recv_cq_depth)?;
+        let cmqp =
+            conn_id.create_qp_with_cq(&pd, &qp_attr, Some(send_src.cq()), Some(recv_src.cq()))?;
 
         let (send_bufs, recv_bufs) = alloc_buffers(&pd, &config)?;
         // QP poster declared *after* the sources (see above).

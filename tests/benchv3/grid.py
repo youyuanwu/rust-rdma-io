@@ -64,22 +64,21 @@ class Path:
     transport: str
 
 
-# The full path table. Order within a scenario matches the row order of Table A
-# in docs/benchv3/results-template.md so the report renders rows in place.
-PATHS: Tuple[Path, ...] = (
-    # echo — 6 paths
+# Keep historical modes in their original row order for archived reports only.
+_ALL_PATHS: Tuple[Path, ...] = (
+    # echo
     Path("echo", "send-recv", "echo", "send-recv"),
     Path("echo", "read-ring (arm-park)", "echo", "read-ring"),
     Path("echo", "read-ring (busy-poll)", "echo-busy", "read-ring"),
     Path("echo", "read-ring (thread-per-core park)", "echo-park", "read-ring"),
     Path("echo", "credit-ring", "echo", "credit-ring"),
     Path("echo", "kernel baseline", "echo", "tcp"),
-    # gRPC (rh2) — 4 paths, NO busy/park variant
+    # gRPC (rh2)
     Path("grpc", "send-recv", "rh2", "send-recv"),
     Path("grpc", "read-ring (arm-park)", "rh2", "read-ring"),
     Path("grpc", "credit-ring", "rh2", "credit-ring"),
     Path("grpc", "kernel baseline", "tcp", "tcp"),
-    # HTTP/1.1 (rh1) — 6 paths
+    # HTTP/1.1 (rh1)
     Path("http1", "send-recv", "rh1", "send-recv"),
     Path("http1", "read-ring (arm-park)", "rh1", "read-ring"),
     Path("http1", "read-ring (busy-poll)", "rh1-busy", "read-ring"),
@@ -88,14 +87,16 @@ PATHS: Tuple[Path, ...] = (
     Path("http1", "kernel baseline", "tcp1", "tcp"),
 )
 
+PATHS = tuple(p for p in _ALL_PATHS if not p.mode.endswith(("-busy", "-park")))
+
 # (mode, transport) -> Path, the inverse mapping shared with report.py so a
 # result's mode/transport reconstructs exactly the same path label. This must be
 # unambiguous: arm/busy/park all report transport=read-ring but differ by mode;
 # baselines differ by mode (echo+tcp / tcp / tcp1).
 _PATH_BY_MODE_TRANSPORT: Dict[Tuple[str, str], Path] = {
-    (p.mode, p.transport): p for p in PATHS
+    (p.mode, p.transport): p for p in _ALL_PATHS
 }
-assert len(_PATH_BY_MODE_TRANSPORT) == len(PATHS), "ambiguous (mode,transport) mapping"
+assert len(_PATH_BY_MODE_TRANSPORT) == len(_ALL_PATHS), "ambiguous (mode,transport) mapping"
 
 
 def paths_for(scenario: str) -> List[Path]:
@@ -103,6 +104,12 @@ def paths_for(scenario: str) -> List[Path]:
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario {scenario!r}; expected one of {SCENARIOS}")
     return [p for p in PATHS if p.scenario == scenario]
+
+
+def report_paths(scenario: str, recorded_modes: Iterable[str]) -> List[Path]:
+    """Include retired pinned pools only when their results are present."""
+    modes = set(recorded_modes)
+    return [p for p in _ALL_PATHS if p.scenario == scenario and (p in PATHS or p.mode in modes)]
 
 
 def lookup_path(mode: str, transport: str) -> Optional[Path]:

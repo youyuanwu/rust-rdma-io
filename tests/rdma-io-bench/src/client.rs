@@ -9,7 +9,7 @@ use rdma_io::transport::TransportBuilder;
 use rdma_io::transport_common::MemoryWindowMode;
 use rdma_io::wr::QpType;
 
-use rdma_io_bench::common::{ClientOpts, require_read_ring};
+use rdma_io_bench::common::ClientOpts;
 use rdma_io_bench::streams::{self, ApiVersion, FdMode};
 use rdma_io_bench::{echo, grpc, h1};
 
@@ -43,17 +43,8 @@ struct Args {
     #[arg(long, default_value_t = false)]
     require_mw: bool,
 
-    /// Executor budget — how many CPUs this process uses. In the arm-park modes
-    /// (`rh2`/`rh3`/`rh1`/`tcp`/`tcp1`/`echo`) it is the number of tokio
-    /// multi-thread worker threads (`0` = tokio default, one per core); it is
-    /// NOT a load dimension (offered load is `--connections` × `--in-flight`).
-    /// In `--mode echo-busy` / `--mode rh1-busy` it is the number of **pinned
-    /// busy-poll cores** in the pool (each runs one `CoreDriver` spinning
-    /// `ibv_poll_cq`; connections are sharded round-robin and are core-affine for
-    /// life). `--mode echo-park` / `--mode rh1-park` use it the same way — pinned
-    /// thread-per-core cores — but the cores park in `epoll_wait` when idle
-    /// (per-connection armed CQ) instead of spinning. Both peers should use the
-    /// same value for a fair CPU comparison.
+    /// Tokio worker threads (0 = runtime default). Match both peers for
+    /// CPU comparisons. Offered load is --connections times --in-flight.
     #[arg(long, default_value_t = 2)]
     threads: usize,
 
@@ -197,15 +188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // up front rather than silently running closed-loop or emitting a
     // zero-request result.
     if let Some(rps) = args.target_rps {
-        const OPEN_LOOP_MODES: &[&str] = &[
-            "echo",
-            "echo-busy",
-            "echo-park",
-            "rh1",
-            "rh1-busy",
-            "rh1-park",
-            "tcp1",
-        ];
+        const OPEN_LOOP_MODES: &[&str] = &["echo", "rh1", "tcp1"];
         if rps == 0 {
             eprintln!("--target-rps must be greater than 0");
             std::process::exit(1);
@@ -218,31 +201,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             std::process::exit(1);
         }
-    }
-
-    // Busy-poll (`--mode echo-busy`) has its own runtime topology: the data path
-    // runs on the BusyPool's N pinned `current_thread` runtimes, so `main` uses
-    // only a small single-threaded orchestration runtime (probe + awaiting the
-    // pool's per-connection handles + the resource sampler) rather than the
-    // multi-thread worker pool the arm-park modes drive. `--mode echo-park` uses
-    // the same thread-per-core topology (an ArmParkPool of N pinned runtimes),
-    // so it shares the small orchestration runtime. The `rh1-busy` / `rh1-park`
-    // HTTP/1.1 modes use the same pinned pools, so they share it too.
-    if matches!(
-        args.mode.as_str(),
-        "echo-busy" | "echo-park" | "rh1-busy" | "rh1-park"
-    ) {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        return rt.block_on(async move {
-            match args.mode.as_str() {
-                "echo-busy" => run_echo_busy_client(&args).await,
-                "echo-park" => run_echo_park_client(&args).await,
-                "rh1-busy" => run_rh1_busy_client(&args).await,
-                _ => run_rh1_park_client(&args).await,
-            }
-        });
     }
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -310,107 +268,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "echo" => run_echo_bench(&args).await,
         other => {
             eprintln!(
-                "Unknown mode: {other}. Supported: rh2, rh3, tcp, rh1, rh1-busy, rh1-park, tcp1, \
-                 echo, echo-busy, echo-park"
+                "Unknown mode: {other}. Supported: rh2, rh3, tcp, rh1, tcp1, echo, stream-echo"
             );
             std::process::exit(1);
         }
     }
-}
-
-/// Busy-poll read-ring echo client (`--mode echo-busy`). Builds the read-ring
-/// config from the same ring knobs as `echo`, then drives it through the
-/// thread-per-core [`BusyPool`](rdma_io_busy::BusyPool). Only the read-ring
-/// transport is supported (busy-poll is a read-ring completion mode).
-async fn run_echo_busy_client(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    require_read_ring("echo-busy", &args.transport)?;
-    warn_ring_payload(args.payload, args.ring_max_msg);
-    let mut config = ReadRingConfig::datagram().with_memory_window_mode(mw_mode(args.require_mw));
-    config.max_message_size = args.ring_max_msg;
-    config.max_in_flight = ring_max_in_flight(args.ring_queue_depth, args.in_flight);
-    echo::run_read_ring_busy_client(
-        args.connect,
-        config,
-        args.threads,
-        args.connections,
-        args.in_flight,
-        args.payload,
-        args.warmup,
-        args.duration,
-        args.target_rps,
-        &args.report,
-    )
-    .await
-}
-
-/// Thread-per-core arm-park read-ring echo client (`--mode echo-park`). Same
-/// read-ring config as `echo-busy`, but driven through the interrupt-driven
-/// [`ArmParkPool`](rdma_io_busy::ArmParkPool) (per-connection armed CQ, cores
-/// park when idle) instead of the busy-poll [`BusyPool`]. Only the read-ring
-/// transport is supported.
-async fn run_echo_park_client(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    require_read_ring("echo-park", &args.transport)?;
-    warn_ring_payload(args.payload, args.ring_max_msg);
-    let mut config = ReadRingConfig::datagram().with_memory_window_mode(mw_mode(args.require_mw));
-    config.max_message_size = args.ring_max_msg;
-    config.max_in_flight = ring_max_in_flight(args.ring_queue_depth, args.in_flight);
-    echo::run_read_ring_park_client(
-        args.connect,
-        config,
-        args.threads,
-        args.connections,
-        args.in_flight,
-        args.payload,
-        args.warmup,
-        args.duration,
-        args.target_rps,
-        &args.report,
-    )
-    .await
-}
-
-/// Busy-poll HTTP/1.1 client (`--mode rh1-busy`). Same read-ring config as `rh1`
-/// but each connection's hyper HTTP/1.1 + TLS stack and its RDMA completion
-/// handling run on a pinned busy-poll core ([`BusyPool`](rdma_io_busy::BusyPool)).
-/// Only the read-ring transport is supported.
-async fn run_rh1_busy_client(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    require_read_ring("rh1-busy", &args.transport)?;
-    warn_ring_payload(args.payload, args.ring_max_msg);
-    h1::run_h1_busy_client(
-        args.connect,
-        ring_config_read(args),
-        args.threads,
-        args.connections,
-        args.payload,
-        args.warmup,
-        args.duration,
-        &args.cert,
-        args.target_rps,
-        &args.report,
-    )
-    .await
-}
-
-/// Thread-per-core arm-park HTTP/1.1 client (`--mode rh1-park`). Same pinned
-/// per-core topology as `rh1-busy`, but driven through the interrupt-armed
-/// [`ArmParkPool`](rdma_io_busy::ArmParkPool) (cores park when idle). Only the
-/// read-ring transport is supported.
-async fn run_rh1_park_client(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    require_read_ring("rh1-park", &args.transport)?;
-    warn_ring_payload(args.payload, args.ring_max_msg);
-    h1::run_h1_park_client(
-        args.connect,
-        ring_config_read(args),
-        args.threads,
-        args.connections,
-        args.payload,
-        args.warmup,
-        args.duration,
-        &args.cert,
-        args.target_rps,
-        &args.report,
-    )
-    .await
 }
 
 /// Build the selected RDMA transport for `rh2` and drive the gRPC client.

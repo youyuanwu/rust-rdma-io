@@ -227,9 +227,8 @@ def report(directory: Path):
                 if group:
                     boards.extend(board("grpc CPU and memory (fixed configuration)", group, True))
             elif payload == 64:
-                for path in grid.paths_for(scenario):
-                    if path.mode.endswith(("-busy", "-park")):
-                        state = "collected" if any(r["mode"] == path.mode for r in group) else "pending"
-                        lines.append(f"| {path.mode} | N/A | {state} | N/A | {cells[-1]} |")
+                for path in grid.report_paths(scenario, (r["mode"] for r in group)):
+                    if path not in grid.PATHS:
+                        lines.append(f"| {path.mode} | N/A | collected | N/A | {cells[-1]} |")
     (directory / "report.md").write_text("\n".join(lines + [""] + boards))
     print(f"Report: {directory / 'report.md'}")

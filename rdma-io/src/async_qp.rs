@@ -2,15 +2,12 @@
 //!
 //! Use [`crate::v3::QueuePair`] for SEND, RECV, READ and WRITE.
 
-use std::sync::Arc;
-
 use futures::lock::Mutex;
 use rdma_io_sys::*;
 
 use crate::Result;
 use crate::async_cq::AsyncCq;
 use crate::cm::CmQueuePair;
-use crate::conn_slot::{ConnSlot, Dir};
 use crate::error::from_ret;
 use crate::mr::{OwnedMemoryRegion, RemoteMr};
 use crate::wc::WorkCompletion;
@@ -24,12 +21,6 @@ pub struct AsyncQp {
     qp: CmQueuePair,
     send_cq: Option<Mutex<AsyncCq>>,
     _recv_cq: Option<AsyncCq>,
-    /// Busy-poll WR accounting (§6.2). When set, every successful post
-    /// increments the slot's outstanding-WR counter for that direction; the
-    /// [`CoreDriver`](crate::core_driver) decrements it on each reaped CQE. The
-    /// teardown barrier drains to zero before destroying the QP. `None` for the
-    /// arm-park path (its teardown drains its own CQ against exact counts).
-    accounting: Option<Arc<ConnSlot>>,
 }
 
 impl AsyncQp {
@@ -39,7 +30,6 @@ impl AsyncQp {
             qp,
             send_cq: Some(Mutex::new(send_cq)),
             _recv_cq: Some(recv_cq),
-            accounting: None,
         }
     }
 
@@ -49,28 +39,12 @@ impl AsyncQp {
             qp,
             send_cq: None,
             _recv_cq: None,
-            accounting: None,
         }
-    }
-
-    /// Attach a busy-poll [`ConnSlot`] so every subsequent successful post is
-    /// counted for the teardown barrier (§6.2). Must be called before the first
-    /// post; no-op accounting (arm-park) simply never calls this.
-    pub(crate) fn set_accounting(&mut self, slot: Arc<ConnSlot>) {
-        self.accounting = Some(slot);
     }
 
     /// Access the raw QP pointer.
     pub fn as_raw(&self) -> *mut ibv_qp {
         self.qp.as_raw()
-    }
-
-    /// The QP number assigned by the HCA.
-    ///
-    /// Used by the busy-poll [`CoreDriver`](crate::core_driver) to register the
-    /// connection's routing key before any WR is posted.
-    pub fn qp_num(&self) -> u32 {
-        self.qp.qp_num()
     }
 
     /// Transition the underlying QP to the ERROR state, flushing outstanding WRs.
@@ -88,22 +62,14 @@ impl AsyncQp {
     pub(crate) fn post_send_wr(&self, wr: &mut SendWr) -> Result<()> {
         let mut raw = wr.build_raw();
         let mut bad_wr: *mut ibv_send_wr = std::ptr::null_mut();
-        from_ret(unsafe { rdma_wrap_ibv_post_send(self.qp.as_raw(), &mut raw, &mut bad_wr) })?;
-        if let Some(slot) = &self.accounting {
-            slot.inc_posted(Dir::Send);
-        }
-        Ok(())
+        from_ret(unsafe { rdma_wrap_ibv_post_send(self.qp.as_raw(), &mut raw, &mut bad_wr) })
     }
 
     /// Post an arbitrary recv WR to the QP.
     pub(crate) fn post_recv_wr(&self, wr: &mut RecvWr) -> Result<()> {
         let mut raw = wr.build_raw();
         let mut bad_wr: *mut ibv_recv_wr = std::ptr::null_mut();
-        from_ret(unsafe { rdma_wrap_ibv_post_recv(self.qp.as_raw(), &mut raw, &mut bad_wr) })?;
-        if let Some(slot) = &self.accounting {
-            slot.inc_posted(Dir::Recv);
-        }
-        Ok(())
+        from_ret(unsafe { rdma_wrap_ibv_post_recv(self.qp.as_raw(), &mut raw, &mut bad_wr) })
     }
 
     // --- Fire-and-forget post methods ---

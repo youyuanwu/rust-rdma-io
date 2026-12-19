@@ -20,9 +20,9 @@ from collection_report import read_sample, report
 ROOT = Path(__file__).resolve().parents[2]
 PROFILES = {
     "smoke": dict(duration=3, warmup=1, repeats=1, payload=[64],
-                  transports=["read-ring", "tcp"], completion=False),
+                  transports=["read-ring", "tcp"]),
     "standard": dict(duration=10, warmup=3, repeats=3, payload=list(grid.PAYLOADS),
-                     transports=["send-recv", "read-ring", "credit-ring", "tcp"], completion=True),
+                     transports=["send-recv", "read-ring", "credit-ring", "tcp"]),
 }
 PROFILES["full"] = PROFILES["standard"]
 
@@ -92,12 +92,8 @@ def settings(overrides):
         if key in cfg:
             minimum = 1 if key in ("duration", "repeats", "ring_max_msg", "patience") else 0
             cfg[key] = positive(cfg[key], key, minimum)
-    for key in ("completion", "adaptive"):
-        cfg[key] = boolean(cfg[key], key)
+    cfg["adaptive"] = boolean(cfg["adaptive"], "adaptive")
     if "api_versions" in cfg:
-        if "completion" in overrides and cfg["completion"]:
-            raise ValueError("API sweeps use FD-driven streams; set completion=false")
-        cfg["completion"] = False
         if len(cfg["api_versions"]) > 1:
             if "adaptive" in overrides and cfg["adaptive"]:
                 raise ValueError("paired API sweeps require adaptive=false for matched loads")
@@ -148,22 +144,12 @@ def connections(cfg, scenario, threads):
 
 def plan(cfg, hosts):
     logical = min(h["vcpus"] for h in hosts.values())
-    physical = min(h["cores"] for h in hosts.values())
     for scenario in cfg["scenarios"]:
         for payload in cfg["payload"]:
             for path in grid.paths_for(scenario):
                 if path.transport not in cfg["transports"]:
                     continue
-                pinned = path.mode.endswith(("-busy", "-park"))
-                study = cfg["completion"] and scenario != "grpc" and payload == 64
-                if pinned and not study:
-                    continue
-                workers = [physical if pinned else logical]
-                if study and "read-ring" in cfg["transports"] and path.transport == "tcp" and physical != logical:
-                    workers.append(physical)
-                for threads in cfg.get("threads", workers):
-                    if pinned and threads > logical:
-                        raise ValueError(f"{path.mode}: cannot pin {threads} threads to {logical} CPUs")
+                for threads in cfg.get("threads", [logical]):
                     for depth in depths(cfg, scenario, payload):
                         for count in connections(cfg, scenario, threads):
                             point = dict(mode=path.mode, transport=path.transport, payload=payload,

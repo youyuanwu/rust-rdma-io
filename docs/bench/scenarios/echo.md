@@ -13,19 +13,9 @@ Tokio byte streams and counts a response only after reading its full payload.
 Do not compare it with the raw message-mode numbers as if the only change were
 the stream implementation.
 
-## Completion topologies
-
-The same echo workload is measured under three completion-delivery topologies:
-
-- **`echo`** (arm-park, default) — per-connection interrupt-armed CQs serviced by a
-  shared multi-thread tokio runtime; work-steals across all vCPUs and parks when
-  idle. Best deep-pipeline throughput and CPU/op.
-- **`echo-busy`** (busy-poll) — `--threads N` pins N cores, each spinning one shared
-  CQ at 100 % and demuxing completions by `qp_num`. Lowest latency in the shallow /
-  request-response regime; burns every pinned core even when idle.
-- **`echo-park`** (thread-per-core arm-park) — pinned `current_thread` cores with
-  per-connection armed CQs that **park** in `epoll_wait` when idle (reactor-per-core,
-  no work-stealing). The middle point: pinned locality with 0 % idle CPU.
+Raw RDMA echo uses per-connection interrupt-armed CQs on a shared Tokio
+runtime. Historical `echo-busy` and `echo-park` results used the
+[retired v1 pinned pools](../../design/rdma-read-ring-busy-poll.md).
 
 ## References
 

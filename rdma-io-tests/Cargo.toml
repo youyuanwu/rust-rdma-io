@@ -26,7 +26,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 rdma-io-tonic = { workspace = true, features = ["tls"] }
-rdma-io-busy.workspace = true
 tonic-tls.workspace = true
 tonic-h3.workspace = true
 openssl.workspace = true

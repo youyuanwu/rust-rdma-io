@@ -41,8 +41,7 @@ pub enum Error {
     #[error("operation budget exhausted; collect or drop completed tickets before retrying")]
     UncollectedResults,
 
-    /// A busy-poll connection hit a terminal, per-connection fault (inbox
-    /// overflow, shared-CQ poll failure, …) and must be torn down.
+    /// A terminal fault requires the affected connection or driver to stop.
     #[error("connection fault: {0}")]
     ConnectionFault(&'static str),
 

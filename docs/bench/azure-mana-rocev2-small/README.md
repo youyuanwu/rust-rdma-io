@@ -72,7 +72,7 @@ timeouts** and a reboot cannot enlarge the queues. All exclusions are 64 B echo:
 | `echo` / read-ring and `echo-park` / read-ring | 8 | 512 | At least 8,224 registrations per endpoint |
 | `echo` / credit-ring | 8 | 512 | At least 8,208 registrations per endpoint |
 
-The [busy pool](../../../rdma-io-busy/src/lib.rs) reserves one extra
+The [retired v1 busy pool](../../design/rdma-read-ring-busy-poll.md) reserved one extra
 connection's flush capacity. At these depths its send CQ needs
 `(connections + 1) * (2 * in_flight + 3)` entries on one worker. At depth 512
 the rings register 1,024 doorbells per connection **in addition to** the ring

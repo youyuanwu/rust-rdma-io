@@ -96,7 +96,7 @@ just bench-collect profile=standard scenarios=echo,grpc
 
 # Identical grid across sizes: set both axes explicitly and disable pruning.
 just bench-collect threads=1 connections=1,4,8 in_flight=1,4 payload=64,8192 \
-    transports=read-ring,tcp completion=false adaptive=false repeats=3
+    transports=read-ring,tcp adaptive=false repeats=3
 just bench-collect resume=true
 just bench-report build/bench/<environment>/<timestamp>
 ```
@@ -108,10 +108,8 @@ just bench-report build/bench/<environment>/<timestamp>
 | `full` | As standard, up to 8x workers (64x for HTTP/1.1), deeper scenario-specific pipelines |
 
 Standard and full sweeps can take hours. Start with a dry run. Workers default
-to the smaller logical CPU count across the pair. At 64 B, `completion=true`
-adds read-ring busy and park variants for echo and HTTP/1.1, using the smaller
-physical core count and a TCP comparison at that budget. Explicit `threads`
-also sets pinned workers. HTTP/1.1 always uses depth 1. Ring sizes default to
+to the smaller logical CPU count across the pair. Override with `threads`.
+HTTP/1.1 always uses depth 1. Ring sizes default to
 at least 1500 bytes, with 1024 bytes of framing allowance for gRPC and HTTP;
 8 KiB echo uses 8192, framed workloads use 9216. Avoid large fractions of the
 64 KiB ring: the collector rejects ring sizes over 16384 and truncated raw echo.
@@ -234,7 +232,7 @@ just bench-collect profile=smoke api_versions=v1,v3 transports=send-recv \
   for both notification windows and a token, so the paired collector sets both
   windows to 7 unless overridden. For manual credit-ring comparisons, explicitly
   pass `ring_queue_depth=7` on both runs. No v3 support for `--require-mw`,
-  HTTP/3, pinned busy/park or raw transport echo.
+  HTTP/3 or raw transport echo.
 - On MANA try `transports=read-ring,credit-ring` with the same command. V3
   uses [CM READ limits](../../docs/design/rdma-io-v3/resources.md) and
   [acknowledged RESET](../../docs/design/rdma-io-v3/teardown.md#safe-public-reclamation)

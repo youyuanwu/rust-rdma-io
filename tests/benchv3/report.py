@@ -278,7 +278,7 @@ def render_table_a(
     header = TABLE_A_HEADER_8K if with_gbps else TABLE_A_HEADER_64
     sep = TABLE_A_SEP_8K if with_gbps else TABLE_A_SEP_64
     lines = [caption, "", header, sep]
-    for path in grid.paths_for(scenario):
+    for path in grid.report_paths(scenario, (r.mode for r in matching)):
         rec = idx.get((scenario, path.label, connection_mult, in_flight, payload, None))
         cells = _metric_cells(rec, with_gbps)
         lines.append("| " + " | ".join([_display_label(path.label)] + cells) + " |")
@@ -334,7 +334,7 @@ def render_all(records: Sequence[Record], scenario: str, payload: int) -> str:
             blocks.append(render_table_a(records, scenario, payload, mult, in_flight))
             blocks.append("")
     blocks.append("\n### Table B — concurrency grid per transport\n")
-    for path in grid.paths_for(scenario):
+    for path in grid.report_paths(scenario, (r.mode for r in records if r.payload == payload)):
         blocks.append(f"#### {path.label}\n")
         blocks.append(render_table_b(records, scenario, payload, path.label))
         blocks.append("")
@@ -410,7 +410,7 @@ def render_loaded_latency(
         OPEN_LOOP_HEADER,
         OPEN_LOOP_SEP,
     ]
-    for path in grid.paths_for(scenario):
+    for path in grid.report_paths(scenario, (r.mode for r in matching)):
         for rate in rates:
             rec = by_key.get((path.label, rate))
             cells = _open_loop_cells(rec, rate)
@@ -439,7 +439,7 @@ def render_matched_throughput(
         OPEN_LOOP_HEADER,
         OPEN_LOOP_SEP,
     ]
-    for path in grid.paths_for(scenario):
+    for path in grid.report_paths(scenario, (r.mode for r in matching)):
         rec = by_label.get(path.label)
         cells = _open_loop_cells(rec, rate)
         lines.append("| " + " | ".join([_display_label(path.label)] + cells) + " |")
@@ -541,7 +541,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not args.scenario or args.payload is None or not args.path_label:
             print("--table b requires --scenario --payload --transport", file=sys.stderr)
             return 2
-        valid = [p.label for p in grid.paths_for(args.scenario)]
+        valid = [p.label for p in grid.report_paths(args.scenario, (r.mode for r in records))]
         if args.path_label not in valid:
             print(f"--transport {args.path_label!r} is not a {args.scenario} path; "
                   f"expected one of: {valid}", file=sys.stderr)
