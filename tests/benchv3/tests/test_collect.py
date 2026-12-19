@@ -1,5 +1,6 @@
 import csv
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import collect
+import local
 
 
 HOSTS = {"vm1": dict(vcpus=16, cores=8, sku="server"),
@@ -33,6 +35,59 @@ class CollectionTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         (self.root / "results").mkdir()
+
+    def test_local_pairs_and_previous_run_comparison(self):
+        env = dict(link="rxe0/1", ip="192.0.2.1", server_cpu=2, client_cpu=4)
+        order = []
+
+        def attempt(binaries, host, point, directory, name):
+            order.append(point["api_version"])
+            emit([json.dumps({"bench_out_dir": str(directory),
+                              **{"bench_" + k: v for k, v in point.items()}})],
+                 rate=100 if len(order) <= 4 else 120)
+            sample = json.loads((directory / "bench-test.json").read_text())
+            sample["latency_us"]["max"] = 700000
+            sample["rxe"] = dict(rcvd_rnr_err=2, completer_retry_err=2, out_of_seq_request=1)
+            collect.save(directory / "results" / f"{name}.json", sample)
+
+        args = Mock(output=self.root, options=["transport=credit-ring", "repeats=2"])
+        with patch.object(local, "environment", return_value=env), \
+                patch.object(local, "attempt", side_effect=attempt), \
+                patch.object(local, "query", return_value={"target_directory": self.root}), \
+                patch.object(subprocess, "check_output", return_value="test"):
+            local.run(args)
+            self.assertEqual(order, ["v1", "v3", "v3", "v1"])
+            first = next((self.root / "local-rxe").iterdir())
+            args.options.append(f"baseline={first}")
+            local.run(args)
+            second = next(p for p in first.parent.iterdir() if p != first)
+            text = (second / "report.md").read_text()
+            self.assertIn("700000 | 4 | 4 | 2 | +20.0% | +0.0%", text)
+            args.options.append("in_flight=8")
+            with self.assertRaisesRegex(ValueError, "same environment and points"):
+                local.run(args)
+
+    def test_local_failed_shutdown_preserves_logs_not_results(self):
+        (self.root / "logs").mkdir()
+        env = dict(link="rxe0/1", ip="192.0.2.1", server_cpu=2, client_cpu=4)
+        _, points = local.plan({})
+        server = Mock(returncode=1)
+        server.poll.return_value = None
+
+        def start(command, **kwargs):
+            kwargs["stderr"].write("v1 server listening on Some(192.0.2.1:45678) (stream-echo/read-ring)\n")
+            kwargs["stderr"].flush()
+            return server
+
+        with patch.object(local, "counters", return_value={}), \
+                patch.object(subprocess, "Popen", side_effect=start), \
+                patch.object(subprocess, "run") as client:
+            with self.assertRaisesRegex(RuntimeError, "server exited 1"):
+                local.attempt(self.root, env, points[0], self.root, "00000-1")
+        self.assertIn("192.0.2.1:45678", client.call_args.args[0])
+        server.terminate.assert_called_once()
+        self.assertTrue((self.root / "logs/00000-1-server.log").exists())
+        self.assertFalse(list((self.root / "results").iterdir()))
 
     def test_asymmetric_smt_pair_and_framing(self):
         points = list(collect.plan(collect.settings({"connections": "2,16"}), HOSTS))

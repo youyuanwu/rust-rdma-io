@@ -102,25 +102,27 @@ progress.await??;
 
 Server-side, `handle.listen(addr).await?` returns a listener with
 `local_addr()` and `accept().await?`. Each connection gets a separate
-protection domain. Use `prepare_connect(addr)` or `listener.prepare_accept()`
-when the receive must be posted before the handshake, particularly on iWARP:
+protection domain. For custom queue depths or managed receives, pass
+`ConnectionOptions` to `handle.connect_with(addr, options)` or
+`listener.accept_with(options)`. A configured receive pool is preposted
+before the handshake and replenished by the driver. See the
+[zero-copy echo](registered-buffers.md#provided-receive-buffers).
+
+For explicit preposting before the handshake, particularly on iWARP,
+use `handle.prepare_connect(addr, depths)` or `listener.prepare_accept(depths)`:
 
 ```rust
-use rdma_io::v3::op::Recv;
+use rdma_io::v3::{QueueDepths, op::Recv};
 
-let prepared = listener.prepare_accept().await?;
+let prepared = listener.prepare_accept(QueueDepths::default()).await?;
 let buf = RegisteredBuf::register(prepared.pd(), vec![0; 4096])?;
 let request = prepared.try_submit(Recv::new(buf))?;
-let qp = prepared.connect().await?; // Accept this incoming request.
+let qp = prepared.establish().await?; // Accept this incoming request.
 let (received, buf) = request.await;
 received?;
 let (sent, _) = qp.send(buf).await;
 sent?;
 ```
-
-For repeated messages, `listener.accept_with_receive_pool(config)` and
-`handle.connect_with_receive_pool(addr, config)` prepost and replenish
-receives automatically. See the [zero-copy echo](registered-buffers.md#provided-receive-buffers).
 
 The snippets show the successful path. Supervise the driver and QP
 independently in applications. In this example `remote` is a readable

@@ -105,9 +105,10 @@ independent lifetimes. Unlike a `ReceivedBuf`, the remotely writable ring
 never exposes payload references. Both ring streams [copy out](ring-streams.md#receive-copy-boundary)
 directly into private destination buffers.
 
-Choose `listener.accept_with_receive_pool(config)` on the server or
-`handle.connect_with_receive_pool(addr, config)` on the client. The choice
-is local; the two endpoints need not use the same policy. `recv_into` and
+Set `ConnectionOptions::receive_pool` and pass the options to
+`listener.accept_with(options)` on the server or
+`handle.connect_with(addr, options)` on the client. The choice is local; the two
+endpoints need not use the same policy. `recv_into` and
 explicit `op::Recv` submissions on a managed QP return `Error::InvalidArg`
 with the original buffer. `recv()` on an explicit QP also returns
 `Error::InvalidArg`.
@@ -120,12 +121,15 @@ payload is readable. `imm()` preserves optional raw immediate bits. A
 remote-write doorbell cannot be delivered as a message.
 
 ```rust
-use rdma_io::v3::PoolConfig;
+use rdma_io::v3::{ConnectionOptions, PoolConfig, QueueDepths};
 
-let qp = listener.accept_with_receive_pool(PoolConfig {
-    buffer_size: 4096,
-    buffer_count: 16,
-}).await?;
+let options = ConnectionOptions::default()
+    .depths(QueueDepths { send: 16, recv: 32 })
+    .receive_pool(PoolConfig {
+        buffer_size: 4096,
+        buffer_count: 32,
+    });
+let qp = listener.accept_with(options).await?;
 // Echo without a payload copy. The client must have receive capacity.
 let msg = qp.recv().await?;
 let (result, msg) = qp.send(msg).await;

@@ -48,7 +48,7 @@ impl<N: FdNotifier> FdCompletion<N> {
         self.waiting = false;
     }
 
-    /// A ready result accounts for one bounded sweep. Poll again after
+    /// A ready result accounts for one bounded batch. Poll again after
     /// processing it; only Pending permits the outer driver to park.
     pub(crate) fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Result<FdProgress>> {
         if let Err(error) = self.poll_events(cx) {
@@ -58,13 +58,8 @@ impl<N: FdNotifier> FdCompletion<N> {
         if self.waiting {
             return Poll::Pending;
         }
-        let (send, recv) = self.driver.cqs();
-        if let Err(error) = send.req_notify(false).and_then(|()| recv.req_notify(false)) {
-            self.driver.stop();
-            return Poll::Ready(Err(error));
-        }
         let mut progress = FdProgress::Work;
-        let count = self.driver.sweep_with(|_, _| {
+        let count = self.driver.sweep_or_arm(|_, _| {
             // The only identifiable QP on this pair has stopped admission.
             // Its queues are still usable for terminal completions.
             progress = FdProgress::QpFault;
@@ -72,8 +67,7 @@ impl<N: FdNotifier> FdCompletion<N> {
         })?;
         match count {
             0 => {
-                // poll_events installed the waker before arming. The sweep
-                // caught any work that arrived before the arms took effect.
+                // poll_events installed the waker before arming and rechecking.
                 self.waiting = true;
                 Poll::Pending
             }

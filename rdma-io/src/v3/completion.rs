@@ -18,11 +18,16 @@ const BATCH: usize = 64;
 
 pub(super) trait PollCq {
     fn poll(&mut self, batch: &mut [WorkCompletion]) -> Result<usize>;
+    fn arm(&mut self) -> Result<()>;
 }
 
 impl PollCq for Arc<CompletionQueue> {
     fn poll(&mut self, batch: &mut [WorkCompletion]) -> Result<usize> {
         self.as_ref().poll(batch)
+    }
+
+    fn arm(&mut self) -> Result<()> {
+        self.req_notify(false)
     }
 }
 
@@ -159,6 +164,20 @@ impl<C: PollCq, Q> CompletionDriver<C, Q> {
         self.sweep_with(|_, error| Err(error))
     }
 
+    /// FD mode only. Avoid arming while busy, but never park on the first
+    /// empty sweep: a completion can arrive before its CQ is armed.
+    fn sweep_or_arm(&mut self, mut fail_qp: impl FnMut(u32, Error) -> Result<()>) -> Result<usize> {
+        let count = self.sweep_with(&mut fail_qp)?;
+        if count != 0 {
+            return Ok(count);
+        }
+        if let Err(error) = self.send.cq.arm().and_then(|()| self.recv.cq.arm()) {
+            self.stop();
+            return Err(error);
+        }
+        self.sweep_with(fail_qp)
+    }
+
     /// Poll each direction once. Even after a fault, account for all CQEs
     /// already removed from hardware and make progress on the other CQ.
     pub(super) fn sweep_with(
@@ -258,9 +277,17 @@ mod tests {
         entries: VecDeque<WorkCompletion>,
         polls: usize,
         fail: bool,
+        on_arm: Option<WorkCompletion>,
     }
 
     impl PollCq for TestCq {
+        fn arm(&mut self) -> Result<()> {
+            if let Some(wc) = self.on_arm.take() {
+                self.entries.push_back(wc);
+            }
+            Ok(())
+        }
+
         fn poll(&mut self, batch: &mut [WorkCompletion]) -> Result<usize> {
             self.polls += 1;
             if self.fail {
@@ -389,6 +416,25 @@ mod tests {
             driver.insert(qp(2, 1)),
             Err(Error::ConnectionFault(_))
         ));
+    }
+
+    #[test]
+    fn fd_drains_ready_work_before_arming_and_rechecks_before_parking() {
+        let mut driver = driver(2);
+        let qp = driver.insert(qp(1, 2)).unwrap();
+        let (ready, first) = post(&qp, 1);
+        let (racing, second) = post(&qp, 2);
+        driver.send.cq.entries.push_back(first);
+        driver.send.cq.on_arm = Some(second);
+
+        assert_eq!(driver.sweep_or_arm(|_, e| Err(e)).unwrap(), 1);
+        assert_eq!(ready.now_or_never().unwrap().0.unwrap(), 1);
+        assert!(driver.send.cq.on_arm.is_some());
+
+        assert_eq!(driver.sweep_or_arm(|_, e| Err(e)).unwrap(), 1);
+        assert_eq!(racing.now_or_never().unwrap().0.unwrap(), 2);
+        assert_eq!(driver.sweep_or_arm(|_, e| Err(e)).unwrap(), 0);
+        driver.retire(1).unwrap();
     }
 
     #[test]

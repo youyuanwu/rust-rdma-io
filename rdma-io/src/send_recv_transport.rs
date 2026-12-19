@@ -58,18 +58,22 @@ impl SendRecvConfig {
 
     /// Stream configuration sized to keep `depth` sends outstanding.
     ///
-    /// [`stream`](Self::stream) posts one signaled send at a time; that caps a
-    /// byte stream (and therefore gRPC/HTTP-2 over it) to a single in-flight
-    /// RDMA message per connection. Sizing `num_send_bufs` (and matching recv
-    /// buffers) to `depth` lets [`AsyncRdmaStream`](crate::async_stream::AsyncRdmaStream)
-    /// pipeline up to `depth` posted sends before it must reap a completion —
-    /// the mechanism the echo benchmark uses to raise throughput. Both peers
-    /// must be sized for the depth they intend to pipeline.
+    /// Unlike [`stream`](Self::stream), this reserves two receive windows on
+    /// each peer: the next burst can arrive before the previous window's
+    /// buffers have been reposted. Both peers must size for the pipeline.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the receive windows and spare CQ entry cannot fit in an `i32`.
     pub fn stream_with_depth(depth: usize) -> Self {
         let depth = depth.max(1);
+        assert!(
+            depth <= i32::MAX as usize / 2,
+            "stream depth exceeds CQ limit"
+        );
         Self {
             buf_size: 64 * 1024,
-            num_recv_bufs: (depth + 2).max(8),
+            num_recv_bufs: (depth * 2).max(8),
             num_send_bufs: (depth + 1).max(2),
             max_inline_data: 0,
             qp_type: QpType::Rc,
@@ -516,7 +520,7 @@ mod tests {
     fn stream_with_depth_sizes_buffers_for_pipeline() {
         let c = SendRecvConfig::stream_with_depth(16);
         assert_eq!(c.num_send_bufs, 17); // depth + 1
-        assert_eq!(c.num_recv_bufs, 18); // depth + 2
+        assert_eq!(c.num_recv_bufs, 32); // two receive windows
         assert_eq!(c.buf_size, 64 * 1024);
     }
 
@@ -525,6 +529,6 @@ mod tests {
     fn stream_with_depth_enforces_minimums() {
         let c = SendRecvConfig::stream_with_depth(0);
         assert_eq!(c.num_send_bufs, 2); // (1 + 1).max(2)
-        assert_eq!(c.num_recv_bufs, 8); // (1 + 2).max(8)
+        assert_eq!(c.num_recv_bufs, 8);
     }
 }

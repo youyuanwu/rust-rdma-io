@@ -113,7 +113,7 @@ caller to collect its own tickets. No work is posted on this error.
 ```rust
 // Post the token receive before connecting, then await it after setup.
 let pending = prepared_qp.try_submit(Recv::new(token_buf))?;
-let qp = prepared_qp.connect().await?;
+let qp = prepared_qp.establish().await?;
 let (event, token_buf) = pending.await;
 ```
 

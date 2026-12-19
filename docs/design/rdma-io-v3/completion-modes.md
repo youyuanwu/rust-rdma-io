@@ -53,11 +53,13 @@ the task waker while polling for channel events. Acknowledge each retrieved
 event exactly once. Drain to `WouldBlock` or self-wake if the event budget
 is exhausted.
 
-Arm both CQs, then sweep them before parking. This catches work that arrived
-before arming. A nonempty sweep reports progress and the caller polls again.
-After an empty sweep, poll only the notifier until an event arrives. An event
-can refer to an already reaped completion, so rearm and recheck both queues
-even when a notification produces no work.
+Sweep both CQs before arming. If work is ready, dispatch one bounded batch
+and poll again on the next driver turn without requesting notifications.
+Only after an empty sweep, arm both CQs and immediately sweep again to catch
+work that arrived before arming. Park only if that recheck is also empty.
+While parked, poll only the notifier until an event or forced recheck.
+An event may refer to an already reaped completion; the same sequence
+handles stale notifications.
 
 **Busy-poll: shared CQ per driver.** Borrow the single-consumer pattern from
 [`CoreDriver`](../../../rdma-io/src/core_driver.rs). One driver polls both

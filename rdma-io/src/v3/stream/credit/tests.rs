@@ -27,7 +27,7 @@ async fn final_drain(race: Race) {
             let driver = tokio::spawn(driver.run());
             let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
             let config = CreditRingConfig::default();
-            let prepared = handle.prepare_connect(listener.local_addr()).await.unwrap();
+            let prepared = handle.prepare_connect(listener.local_addr(), QueueDepths::default()).await.unwrap();
             let submitter = prepared.0.submitter.upgrade().unwrap();
             let ((mut stream, mut progress), (peer, peer_progress)) = tokio::try_join!(
                 CreditRingStream::establish(prepared, config, config.validate().unwrap()),

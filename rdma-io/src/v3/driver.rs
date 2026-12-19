@@ -194,6 +194,30 @@ impl QueueDepths {
     }
 }
 
+/// Per-connection settings for [`DriverHandle::connect_with`] and [`Listener::accept_with`].
+/// By default the caller posts receives explicitly, using default queue depths.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionOptions {
+    pub depths: QueueDepths,
+    /// A private receive pool, preposted and replenished by the driver.
+    pub receive_pool: Option<PoolConfig>,
+}
+
+impl ConnectionOptions {
+    #[must_use]
+    pub fn depths(mut self, depths: QueueDepths) -> Self {
+        self.depths = depths;
+        self
+    }
+
+    /// Enable managed receives instead of explicit RECV submissions.
+    #[must_use]
+    pub fn receive_pool(mut self, config: PoolConfig) -> Self {
+        self.receive_pool = Some(config);
+        self
+    }
+}
+
 struct Setup {
     attr: QpInitAttr,
     owner: mpsc::UnboundedSender<Control>,
@@ -235,17 +259,9 @@ impl Listener {
         self.addr
     }
 
-    /// Wait for a request and create its QP without starting the handshake.
-    pub async fn prepare_accept(&self) -> Result<PreparedQueuePair> {
-        self.prepare_accept_with_depths(QueueDepths::default())
-            .await
-    }
-
-    /// Accept with per-connection send and receive queue reservations.
-    pub async fn prepare_accept_with_depths(
-        &self,
-        depths: QueueDepths,
-    ) -> Result<PreparedQueuePair> {
+    /// Wait for a request and create its QP for explicit preposting before
+    /// [`PreparedQueuePair::establish`].
+    pub async fn prepare_accept(&self, depths: QueueDepths) -> Result<PreparedQueuePair> {
         let (setup, rx) = self.driver.setup(depths.attributes()?)?;
         self.accepts
             .unbounded_send(setup)
@@ -256,12 +272,15 @@ impl Listener {
     }
 
     pub async fn accept(&self) -> Result<QueuePair> {
-        self.prepare_accept().await?.connect().await
+        self.accept_with(ConnectionOptions::default()).await
     }
 
-    /// Prepost managed message buffers before accepting the connection.
-    pub async fn accept_with_receive_pool(&self, config: PoolConfig) -> Result<QueuePair> {
-        self.prepare_accept().await?.connect_managed(config).await
+    /// Accept one connection, preposting managed receives if configured.
+    pub async fn accept_with(&self, options: ConnectionOptions) -> Result<QueuePair> {
+        self.prepare_accept(options.depths)
+            .await?
+            .establish_with_pool(options.receive_pool)
+            .await
     }
 }
 
@@ -335,14 +354,9 @@ impl DriverHandle {
         })
     }
 
-    /// Resolve the peer and create an RC QP ready for preposted receives.
-    pub async fn prepare_connect(&self, addr: SocketAddr) -> Result<PreparedQueuePair> {
-        self.prepare_connect_with_depths(addr, QueueDepths::default())
-            .await
-    }
-
-    /// Resolve and prepare a QP with per-connection queue reservations.
-    pub async fn prepare_connect_with_depths(
+    /// Resolve the peer and create a QP for explicit preposting before
+    /// [`PreparedQueuePair::establish`].
+    pub async fn prepare_connect(
         &self,
         addr: SocketAddr,
         depths: QueueDepths,
@@ -357,18 +371,18 @@ impl DriverHandle {
     }
 
     pub async fn connect(&self, addr: SocketAddr) -> Result<QueuePair> {
-        self.prepare_connect(addr).await?.connect().await
+        self.connect_with(addr, ConnectionOptions::default()).await
     }
 
-    /// Prepost managed message buffers before initiating the handshake.
-    pub async fn connect_with_receive_pool(
+    /// Connect to the peer, preposting managed receives if configured.
+    pub async fn connect_with(
         &self,
         addr: SocketAddr,
-        config: PoolConfig,
+        options: ConnectionOptions,
     ) -> Result<QueuePair> {
-        self.prepare_connect(addr)
+        self.prepare_connect(addr, options.depths)
             .await?
-            .connect_managed(config)
+            .establish_with_pool(options.receive_pool)
             .await
     }
 
@@ -1122,7 +1136,7 @@ pub(super) mod tests {
                         };
                         let (sender, receiver) = tokio::try_join!(
                             handle.connect(listener.local_addr()),
-                            listener.accept_with_receive_pool(config)
+                            listener.accept_with(ConnectionOptions::default().receive_pool(config))
                         )
                         .unwrap();
                         let data = RegisteredBuf::register(sender.pd(), vec![42]).unwrap();
@@ -1317,11 +1331,14 @@ pub(super) mod tests {
                 .unwrap();
             let progress = tokio::spawn(driver.run());
             let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
-            let prepared = handle.prepare_connect(listener.local_addr()).await.unwrap();
+            let prepared = handle
+                .prepare_connect(listener.local_addr(), QueueDepths::default())
+                .await
+                .unwrap();
             // Simulate a posting thread that still holds a strong reference
             // after its WR retired and the driver removed the route.
             let last = prepared.0.submitter.upgrade().unwrap();
-            let (owner, peer) = tokio::try_join!(prepared.connect(), listener.accept()).unwrap();
+            let (owner, peer) = tokio::try_join!(prepared.establish(), listener.accept()).unwrap();
             let grant = owner
                 .export(vec![42], RemoteAccess::Write)
                 .unwrap()
@@ -1354,7 +1371,7 @@ pub(super) mod tests {
             .unwrap();
         let prepared = tokio::select! {
             exit = poll_fn(|cx| state.poll(cx)) => panic!("premature driver exit: {exit:?}"),
-            result = handle.prepare_connect(addr) => result.unwrap(),
+            result = handle.prepare_connect(addr, QueueDepths::default()) => result.unwrap(),
             _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("route setup timed out"),
         };
         let target = &prepared.0.submitter;

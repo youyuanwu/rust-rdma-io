@@ -8,8 +8,8 @@ use rdma_io::v3::stream::{
     SendRecvStream,
 };
 use rdma_io::v3::{
-    CompletionMode, DriverHandle, PoolConfig, QueuePair, RdmaBuf, RdmaBufMut, RdmaDriver,
-    ReceivedBuf, RegisteredBuf, RegisteredBufPool, TokioReactor,
+    CompletionMode, ConnectionOptions, DriverHandle, PoolConfig, QueueDepths, QueuePair, RdmaBuf,
+    RdmaBufMut, RdmaDriver, ReceivedBuf, RegisteredBuf, RegisteredBufPool, TokioReactor,
 };
 use rdma_io::wc::WorkCompletion;
 use rdma_io::wr::QpType;
@@ -251,16 +251,16 @@ async fn safe_v3_cm_send_recv_echo() {
             let listener = listen_v3(&handle).await;
             let addr = connect_addr_for(Some(listener.local_addr()));
             let outgoing = retry_addr_in_use("v3 preposted connect", || async {
-                let client = handle.prepare_connect(addr).await?;
+                let client = handle.prepare_connect(addr, QueueDepths::default()).await?;
                 let response = RegisteredBuf::register(client.pd(), vec![0; 64])?;
                 let response = client.try_submit(op::Recv::new(response)).unwrap();
-                Ok((client.connect().await?, response))
+                Ok((client.establish().await?, response))
             });
             let incoming = async {
-                let server = listener.prepare_accept().await?;
+                let server = listener.prepare_accept(QueueDepths::default()).await?;
                 let request = RegisteredBuf::register(server.pd(), vec![0; 64])?;
                 let request = server.try_submit(op::Recv::new(request)).unwrap();
-                Ok::<_, rdma_io::Error>((server.connect().await?, request))
+                Ok::<_, rdma_io::Error>((server.establish().await?, request))
             };
             let ((client, response), (server, request)) =
                 tokio::try_join!(outgoing, incoming).unwrap();
@@ -346,17 +346,14 @@ async fn safe_v3_busy_close_delivers_receives_beyond_one_batch() {
             let listener = listen_v3(&rx).await;
             let addr = connect_addr_for(Some(listener.local_addr()));
             let mut pairs = Vec::new();
+            let options = ConnectionOptions::default().receive_pool(PoolConfig {
+                buffer_count: 16,
+                buffer_size: 8,
+            });
             for _ in 0..5 {
-                let config = PoolConfig {
-                    buffer_count: 16,
-                    buffer_size: 8,
-                };
                 pairs.push(
-                    tokio::try_join!(
-                        connect_v3(&tx, addr),
-                        listener.accept_with_receive_pool(config),
-                    )
-                    .unwrap(),
+                    tokio::try_join!(connect_v3(&tx, addr), listener.accept_with(options),)
+                        .unwrap(),
                 );
             }
             pairs
@@ -443,14 +440,16 @@ async fn managed_pair(
 
     let listener = listen_v3(handle).await;
     let addr = connect_addr_for(Some(listener.local_addr()));
-    let config = |buffer_count| PoolConfig {
-        buffer_size: 64,
-        buffer_count,
+    let options = |buffer_count| {
+        ConnectionOptions::default().receive_pool(PoolConfig {
+            buffer_size: 64,
+            buffer_count,
+        })
     };
     tokio::try_join!(
         retry_addr_in_use("v3 managed connect", || handle
-            .connect_with_receive_pool(addr, config(client))),
-        listener.accept_with_receive_pool(config(server)),
+            .connect_with(addr, options(client))),
+        listener.accept_with(options(server)),
     )
     .unwrap()
 }
@@ -655,9 +654,14 @@ async fn safe_v3_stream_receiver_not_ready() {
             listener.accept(),
         )
         .unwrap();
-        // Fill the QP before the larger send pool runs out. No peer
-        // receives exist yet, so only a real completion can free capacity.
-        assert!(stream.write_all(&[7; 24]).now_or_never().is_none());
+        // The whole pool must fit, even above the default 16-entry QP.
+        // No peer receives exist yet, so only a real completion frees a slot.
+        stream
+            .write_all(&[7; 24])
+            .now_or_never()
+            .expect("all 24 sends should fit before the driver runs")
+            .unwrap();
+        assert!(stream.write(&[8]).now_or_never().is_none());
         let buf = RegisteredBuf::register(peer.pd(), vec![0]).unwrap();
         let ((event, buf), written) = tokio::join!(peer.recv_into(buf), stream.write(&[8]));
         event.unwrap();
@@ -685,6 +689,12 @@ async fn safe_v3_stream_setup_and_abort() {
         invalid.send.buffer_count = 0;
         assert!(matches!(
             SendRecvStream::accept(&listener, invalid).await,
+            Err(rdma_io::Error::InvalidArg(_))
+        ));
+        let mut oversized = SendRecvConfig::default();
+        oversized.recv.buffer_count = i32::MAX as usize + 1;
+        assert!(matches!(
+            SendRecvStream::accept(&listener, oversized).await,
             Err(rdma_io::Error::InvalidArg(_))
         ));
         let (mut stream, _peer) = tokio::try_join!(
@@ -781,11 +791,14 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
             ..Default::default()
         };
         let raw = async {
-            let prepared = listener.prepare_accept().await.unwrap();
+            let prepared = listener
+                .prepare_accept(QueueDepths::default())
+                .await
+                .unwrap();
             assert_eq!(prepared.capabilities().unwrap().read_capacity, 0);
             let slot = RegisteredBuf::register(prepared.pd(), vec![0; 32]).unwrap();
             let token = prepared.try_submit(op::Recv::new(slot)).unwrap();
-            let peer = prepared.connect().await.unwrap();
+            let peer = prepared.establish().await.unwrap();
             assert!(peer.capabilities().unwrap().read_capacity > 0);
             let grant = peer
                 .publish_shared(SharedRegisteredMemory::register(peer.pd(), 12).unwrap())
@@ -959,10 +972,13 @@ async fn safe_v3_credit_ring_raw_peer_and_cancellation() {
             recv_window: 1,
         };
         let raw = async {
-            let prepared = listener.prepare_accept().await.unwrap();
+            let prepared = listener
+                .prepare_accept(QueueDepths::default())
+                .await
+                .unwrap();
             let slot = RegisteredBuf::register(prepared.pd(), vec![0; 20]).unwrap();
             let token = prepared.try_submit(op::Recv::new(slot)).unwrap();
-            let peer = prepared.connect().await.unwrap();
+            let peer = prepared.establish().await.unwrap();
             let memory = SharedRegisteredMemory::register(peer.pd(), 8).unwrap();
             let grant = peer.publish_shared(memory).unwrap();
             let payload = encode_credit_token(grant.descriptor()).unwrap();
@@ -1057,10 +1073,13 @@ async fn safe_v3_ring_caller_timeout_and_invalid_token() {
         let addr = connect_addr_for(Some(listener.local_addr()));
         for (token_size, reply) in [(20, false), (20, true), (32, false), (32, true)] {
             let peer = async {
-                let prepared = listener.prepare_accept().await.unwrap();
+                let prepared = listener
+                    .prepare_accept(QueueDepths::default())
+                    .await
+                    .unwrap();
                 let slot = RegisteredBuf::register(prepared.pd(), vec![0; token_size]).unwrap();
                 let recv = prepared.try_submit(op::Recv::new(slot)).unwrap();
-                let peer = prepared.connect().await.unwrap();
+                let peer = prepared.establish().await.unwrap();
                 let (event, mut token) = recv.await;
                 event.unwrap();
                 if reply {
@@ -1278,11 +1297,16 @@ async fn safe_v3_immediate_messages_and_doorbells() {
             buffer_size: 8,
             buffer_count: 1,
         };
+        let options = ConnectionOptions::default().depths(QueueDepths { send: 8, recv: 24 });
         let (client, server) = tokio::try_join!(
-            connect_v3(&handle, addr),
-            listener.accept_with_receive_pool(pool)
+            retry_addr_in_use("v3 connect", || handle.connect_with(addr, options)),
+            listener.accept_with(options.receive_pool(pool))
         )
         .unwrap();
+        for qp in [&client, &server] {
+            let caps = qp.capabilities().unwrap();
+            assert_eq!((caps.send_capacity, caps.recv_capacity), (8, 24));
+        }
         drop(listener);
         let export = client
             .export(b"data....".to_vec(), RemoteAccess::ReadWrite)

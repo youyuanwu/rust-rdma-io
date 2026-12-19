@@ -112,6 +112,14 @@ def api_comparison(rows):
              "TCP is a single unversioned reference. CPU and RSS are client-side.", "",
              "| scenario | bytes | threads | conns | depth | transport | API | runs | req/s | change | CPU/op us | p50 us | p99 us | RSS MiB |",
              "|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    local = "rcvd_rnr_err" in rows[0]
+    if local:
+        lines[-2] += " worst us | RNR | retries | out of seq |"
+        lines[-1] += "---:|---:|---:|---:|"
+    compare = "previous_throughput_rps" in rows[0]
+    if compare:
+        lines[-2] += " req/s vs previous | CPU/op vs previous |"
+        lines[-1] += "---:|---:|"
     for key, versions in matched.items():
         baseline = None
         for version in ("v1", "v3", "-"):
@@ -131,6 +139,18 @@ def api_comparison(rows):
             lines.append(f"| {' | '.join(map(str, key))} | {version} | {len(samples)} | {rate:,.1f} "
                          f"| {change} | {metric(median('cpu_us_per_op'), 3)} | {metric(median('p50_us'))} "
                          f"| {metric(median('p99_us'))} | {metric(rss / 1024 if rss is not None else None)} |")
+            if local:
+                lines[-1] += f" {max(r['max_us'] for r in samples)} |"
+                for field in ("rcvd_rnr_err", "completer_retry_err", "out_of_seq_request"):
+                    lines[-1] += f" {sum(r[field] for r in samples)} |"
+            if compare:
+                for field in ("throughput_rps", "cpu_us_per_op"):
+                    previous = samples[0]["previous_" + field]
+                    current = median(field)
+                    lines[-1] += f" {current / previous - 1:+.1%} |" if previous and current else " n/r |"
+    if local:
+        lines += ["", "Worst latency is the maximum across runs. RXE counters are link-wide totals "
+                  "across attempts, including setup, warmup and shutdown."]
     return lines
 
 
@@ -159,6 +179,13 @@ def report(directory: Path):
                        peak_rss_kb=r.get("peak_rss_kb"), gbps=r["throughput_rps"] * r["payload_bytes"] * 8e-9)
             if "api_versions" in config["settings"]:
                 row["api_version"] = r.get("api_version", "-")
+            if "rxe" in r:
+                row.update(max_us=r["latency_us"]["max"], **r["rxe"])
+                if not cpu:
+                    row["cpu_us_per_op"] = None
+                if "baseline" in config:
+                    for field, value in config["baseline"][index].items():
+                        row["previous_" + field] = value
             groups[scenario, r["payload_bytes"]].append(row)
             rows.append(row)
     if not rows:

@@ -9,13 +9,15 @@ use futures::stream::{self, BoxStream, StreamExt};
 use futures_io::{AsyncRead, AsyncWrite};
 
 use crate::v3::{
-    CloseReason, DriverHandle, Listener, PoolConfig, PostError, QueuePair, RdmaBuf, RdmaBufMut,
-    ReceivedBuf, RegisteredBuf, RegisteredBufPool, Submitted, op,
+    CloseReason, ConnectionOptions, DriverHandle, Listener, PoolConfig, PostError, QueueDepths,
+    QueuePair, RdmaBuf, RdmaBufMut, ReceivedBuf, RegisteredBuf, RegisteredBufPool, Submitted, op,
 };
 use crate::{Error, Result};
 
-/// Local pool sizes. There is no negotiation: each sender's buffer size
-/// must fit the other endpoint's receive buffers.
+/// Each local pool requests one work queue entry per buffer. There is no
+/// negotiation: each sender's buffer size must fit the peer's receive buffers.
+/// For pipelined echo, allow two receive windows on both peers because the
+/// driver may not repost released buffers until after the next burst.
 #[derive(Clone, Copy, Debug)]
 pub struct SendRecvConfig {
     pub send: PoolConfig,
@@ -38,13 +40,21 @@ impl Default for SendRecvConfig {
 }
 
 impl SendRecvConfig {
-    fn validate(self) -> Result<()> {
+    fn options(self) -> Result<ConnectionOptions> {
         for pool in [self.send, self.recv] {
-            if pool.buffer_count == 0 || !(1..=u32::MAX as usize).contains(&pool.buffer_size) {
+            if !(1..=i32::MAX as usize).contains(&pool.buffer_count)
+                || !(1..=u32::MAX as usize).contains(&pool.buffer_size)
+            {
                 return Err(Error::InvalidArg(format!("invalid stream pool: {pool:?}")));
             }
         }
-        Ok(())
+        Ok(ConnectionOptions {
+            depths: QueueDepths {
+                send: self.send.buffer_count as u32,
+                recv: self.recv.buffer_count as u32,
+            },
+            receive_pool: Some(self.recv),
+        })
     }
 }
 
@@ -73,15 +83,13 @@ impl SendRecvStream {
         addr: SocketAddr,
         config: SendRecvConfig,
     ) -> Result<Self> {
-        config.validate()?;
-        let qp = driver.connect_with_receive_pool(addr, config.recv).await?;
+        let qp = driver.connect_with(addr, config.options()?).await?;
         Self::new(qp, config.send)
     }
 
     /// Accept one connection with managed receives posted before the handshake.
     pub async fn accept(listener: &Listener, config: SendRecvConfig) -> Result<Self> {
-        config.validate()?;
-        let qp = listener.accept_with_receive_pool(config.recv).await?;
+        let qp = listener.accept_with(config.options()?).await?;
         Self::new(qp, config.send)
     }
 
