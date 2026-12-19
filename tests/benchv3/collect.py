@@ -74,7 +74,7 @@ def settings(overrides):
         raise ValueError(f"unknown options: {unknown}")
     cfg = {**defaults, **overrides}
     choices = {"scenarios": grid.SCENARIOS, "transports": PROFILES["standard"]["transports"],
-               "api_versions": ("v1", "v3")}
+               "api_versions": ("v3",)}
     for key in (*choices, *axes):
         if key not in cfg:
             continue
@@ -93,13 +93,9 @@ def settings(overrides):
             minimum = 1 if key in ("duration", "repeats", "ring_max_msg", "patience") else 0
             cfg[key] = positive(cfg[key], key, minimum)
     cfg["adaptive"] = boolean(cfg["adaptive"], "adaptive")
-    if "api_versions" in cfg:
-        if len(cfg["api_versions"]) > 1:
-            if "adaptive" in overrides and cfg["adaptive"]:
-                raise ValueError("paired API sweeps require adaptive=false for matched loads")
-            cfg["adaptive"] = False
-        if "v3" in cfg["api_versions"] and "credit-ring" in cfg["transports"] and cfg["ring_queue_depth"] > 7:
-            raise ValueError("v3 credit-ring supports ring_queue_depth <= 7")
+    streams = "api_versions" in cfg or any(s in grid.FRAMED_SCENARIOS for s in cfg["scenarios"])
+    if streams and "credit-ring" in cfg["transports"] and cfg["ring_queue_depth"] > 7:
+        raise ValueError("v3 credit-ring supports ring_queue_depth <= 7")
     if cfg["reboot"] not in ("never", "sweep", "each"):
         raise ValueError("reboot must be never, sweep or each")
     return cfg
@@ -161,15 +157,13 @@ def plan(cfg, hosts):
                                 if size > 16384 or (scenario == "echo" and size < payload):
                                     raise ValueError(f"unsafe ring size {size} for {scenario} payload {payload}")
                                 point.update(ring_max_msg=size, ring_queue_depth=cfg["ring_queue_depth"])
-                            if "api_versions" not in cfg or path.transport == "tcp":
-                                yield point
-                                continue
-                            if scenario == "echo":
+                            if "api_versions" in cfg and scenario == "echo" and path.transport != "tcp":
                                 point["mode"] = "stream-echo"
-                            if path.transport == "credit-ring" and "v3" in cfg["api_versions"]:
-                                point["ring_queue_depth"] = cfg["ring_queue_depth"] or 7
-                            for version in cfg["api_versions"]:
-                                yield dict(point, api_version=version)
+                            if point["mode"] in grid.STREAM_MODES:
+                                point["api_version"] = "v3"
+                                if path.transport == "credit-ring":
+                                    point["ring_queue_depth"] = cfg["ring_queue_depth"] or 7
+                            yield point
 
 
 def launch(launcher, point, directory):

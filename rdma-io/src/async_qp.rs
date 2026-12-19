@@ -96,9 +96,6 @@ impl AsyncQp {
     }
 
     /// Post a RECV buffer without waiting for completion.
-    ///
-    /// Used by `AsyncRdmaStream` to pre-post recv buffers and re-post
-    /// after consuming a recv completion.
     pub(crate) fn post_recv_buffer(&self, mr: &OwnedMemoryRegion, wr_id: u64) -> Result<()> {
         let sge = Sge::new(
             unsafe { (*mr.as_raw()).addr as u64 },

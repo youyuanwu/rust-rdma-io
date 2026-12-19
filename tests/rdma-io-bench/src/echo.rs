@@ -691,8 +691,7 @@ pub async fn run_tcp_echo_client(
     Ok(())
 }
 
-// Poll both directions from one task: a blocked v1 write may stash received
-// bytes and register this task as the next reader. Track partial I/O explicitly.
+// Poll both directions from one task and track partial I/O explicitly.
 async fn stream_client_conn(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     payload: Arc<[u8]>,
@@ -795,7 +794,7 @@ pub async fn run_stream_client(
         merged.add(&hist)?;
     }
     let (cpu, rss) = sampler.await?;
-    let mut result = BenchResult::from_histogram(
+    let result = BenchResult::from_histogram(
         &merged,
         "stream-echo",
         transport,
@@ -807,7 +806,6 @@ pub async fn run_stream_client(
         0,
     )
     .with_resource_usage(cpu, rss);
-    result.api_version = Some(opts.api_version);
     Ok(result)
 }
 

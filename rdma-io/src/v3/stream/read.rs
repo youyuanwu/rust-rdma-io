@@ -127,6 +127,11 @@ pub struct ReadRingProgress {
 }
 
 impl ReadRingStream {
+    /// Remote address supplied by RDMA CM.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.shared.qp.peer_addr()
+    }
+
     /// Connect and exchange tokens. Apply the caller's timeout to this future.
     pub async fn connect(
         driver: &DriverHandle,

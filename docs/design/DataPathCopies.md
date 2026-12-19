@@ -2,7 +2,7 @@
 
 An audit of every memory copy on the send and receive paths of the
 [`Transport`](../../rdma-io/src/transport.rs) trait and the
-[`AsyncRdmaStream`](../../rdma-io/src/async_stream.rs) adapter, which paths are
+[`AsyncRdmaStream`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) adapter, which paths are
 fundamental vs. reducible, and where the `bytes` crate's `Buf`/`BufMut`/`Bytes`
 types would (and would not) help.
 
@@ -29,7 +29,7 @@ not a throughput fix. See
 |---|---|---|
 | **write** (single slice) | **1** | `send_copy`: user `&[u8]` → registered send MR ([send_recv_transport.rs](../../rdma-io/src/send_recv_transport.rs) `mr.as_mut_slice()[..len].copy_from_slice`; rings `.copy_from_slice` in [read_ring_transport.rs](../../rdma-io/src/read_ring_transport.rs) / [credit_ring_transport.rs](../../rdma-io/src/credit_ring_transport.rs)). DMA to the wire is zero-copy. |
 | **write** (vectored, multi-slice) | **1** *(was 2)* | `send_gather` coalesces the slices **directly into the registered send MR** (`transport_common::gather_into`). The former `write_scratch` intermediate is removed. |
-| **read** (hot path) | **1** | `poll_read_tokio`: `buf.put_slice(recv_buf(idx))` — recv MR → user `ReadBuf` ([async_stream.rs](../../rdma-io/src/async_stream.rs)). DMA into the MR is zero-copy. |
+| **read** (hot path) | **1** | `poll_read_tokio`: `buf.put_slice(recv_buf(idx))` — recv MR → user `ReadBuf` ([async_stream.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs)). DMA into the MR is zero-copy. |
 | **read** (write-blocked stash path) | **2** | `stash_recv` MR → owned `Vec`, later `put_slice` `Vec` → user buffer. |
 
 ### Data flow

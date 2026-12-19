@@ -19,12 +19,10 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{Ssl, SslAcceptor, SslConnector};
-use rdma_io::transport::TransportBuilder;
-use rdma_io_tonic::tls::RdmaTransport;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_openssl::SslStream;
 
-use crate::common::{ClientOpts, ServerOpts, connect_with_retry, transport_setup_error};
+use crate::common::{ClientOpts, ServerOpts, connect_with_retry};
 use crate::load::RateSchedule;
 use crate::metrics::{BenchMetrics, spawn_resource_sampler};
 use crate::report::BenchResult;
@@ -39,20 +37,6 @@ type H1Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
 
 /// RDMA HTTP/1.1 client (`--mode rh1`): hyper `http1` over the same OpenSSL/TLS
 /// layer as `rh2`, carried on the raw RDMA byte stream.
-pub async fn run_h1_client<B>(
-    builder: B,
-    opts: &ClientOpts,
-    transport_label: &str,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    B: TransportBuilder,
-{
-    run_stream_client(RdmaTransport::new(builder), opts, transport_label)
-        .await?
-        .print(&opts.report);
-    Ok(())
-}
-
 pub(crate) async fn run_stream_client(
     builder: impl tonic_tls::Transport<Error = rdma_io::Error>,
     opts: &ClientOpts,
@@ -68,12 +52,8 @@ pub(crate) async fn run_stream_client(
             let builder = builder.clone();
             let uri = uri.clone();
             let connector = connector.clone();
-            let transport_name = transport_label.to_string();
             async move {
-                let rdma = builder
-                    .connect(&uri)
-                    .await
-                    .map_err(|e| transport_setup_error(&transport_name, e))?;
+                let rdma = builder.connect(&uri).await?;
                 h1_connect(rdma, &connector).await
             }
         })
@@ -275,7 +255,7 @@ async fn run_h1_clients(
 
     let (cpu_seconds, peak_rss_kb) = sampler.await.unwrap_or((0.0, 0));
     let hist = metrics.merged_histogram().await;
-    let mut result = BenchResult::from_histogram(
+    let result = BenchResult::from_histogram(
         &hist,
         mode,
         transport,
@@ -288,9 +268,6 @@ async fn run_h1_clients(
     )
     .with_resource_usage(cpu_seconds, peak_rss_kb)
     .with_target_rps(opts.target_rps.map(|r| r as f64));
-    if mode == "rh1" {
-        result.api_version = Some(opts.api_version);
-    }
 
     Ok(result)
 }

@@ -1,7 +1,7 @@
 //! Transport trait — shared abstraction for RDMA data-path operations.
 //!
-//! Consumers ([`crate::async_stream::AsyncRdmaStream`]) are generic over
-//! `T: Transport`, enabling different transport implementations:
+//! Legacy message consumers such as Quinn are generic over `T: Transport`.
+//! For byte streams use [`crate::v3::stream`] instead.
 //!
 //! - [`crate::send_recv_transport::SendRecvTransport`] — Send/Recv (two-sided)
 //! - [`crate::credit_ring_transport::CreditRingTransport`] — RDMA Write + Immediate Data (ring buffer)

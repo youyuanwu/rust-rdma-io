@@ -190,6 +190,11 @@ impl Endpoint {
 }
 
 impl QueuePair {
+    /// Remote address supplied by RDMA CM during connection setup.
+    pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.0.peer_addr
+    }
+
     pub fn capabilities(&self) -> Result<QpCapabilities> {
         self.0.capabilities()
     }

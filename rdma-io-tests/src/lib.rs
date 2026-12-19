@@ -85,6 +85,38 @@ pub mod test_helpers {
         };
     }
 
+    /// Select the requested v3 CM device or a software provider.
+    #[macro_export]
+    macro_rules! require_v3_device {
+        () => {{
+            let requested = match std::env::var("RDMA_V3_TEST_DEVICE") {
+                Ok(name) => Some(name),
+                Err(std::env::VarError::NotPresent) => {
+                    $crate::require_software_rdma!();
+                    None
+                }
+                Err(error) => panic!("invalid RDMA_V3_TEST_DEVICE: {error}"),
+            };
+            let devices = rdma_io::cm::RdmaCmDeviceList::new().unwrap();
+            let name = requested.unwrap_or_else(|| {
+                devices
+                    .device_names()
+                    .into_iter()
+                    .find(|name| name.starts_with("siw") || name.starts_with("rxe"))
+                    .expect("software CM context")
+            });
+            devices.context_by_name(&name).expect("v3 CM device")
+        }};
+        (ib) => {{
+            let ctx = $crate::require_v3_device!();
+            if ctx.transport_type() != Some(rdma_io_sys::IBV_TRANSPORT_IB) {
+                tracing::warn!("SKIPPED: test requires InfiniBand or RoCE on the selected device");
+                return;
+            }
+            ctx
+        }};
+    }
+
     /// Skip test if no local device supports RDMA atomics. See
     /// [`supports_atomics`].
     #[macro_export]

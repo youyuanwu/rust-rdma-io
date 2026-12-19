@@ -428,6 +428,7 @@ impl DriverHandle {
 
 /// The application-side owner, distinct from the driver's route and tickets.
 pub(super) struct Endpoint {
+    pub(super) peer_addr: Option<SocketAddr>,
     pub(super) submitter: Weak<Submitter<VerbsQp>>,
     pub(super) pd: Arc<ProtectionDomain>,
     pub(super) life: Arc<Lifecycle>,
@@ -681,6 +682,7 @@ impl<R: Reactor> Progress<R> {
         let submitter = driver.attach(qp, limits(attr.max_send_wr), limits(attr.max_recv_wr))?;
         let life = Arc::new(Lifecycle::new());
         let endpoint = Endpoint {
+            peer_addr: cm.as_ref().and_then(Connection::peer_addr),
             submitter: Arc::downgrade(&submitter),
             pd,
             life: life.clone(),

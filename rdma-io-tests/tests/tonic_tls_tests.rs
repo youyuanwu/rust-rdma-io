@@ -11,20 +11,17 @@ use std::time::Duration;
 
 use openssl::ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode};
 use openssl::x509::X509;
-use rdma_io::async_cm::AsyncCmListener;
-use rdma_io::credit_ring_transport::CreditRingConfig;
-use rdma_io::read_ring_transport::ReadRingConfig;
-use rdma_io::send_recv_transport::SendRecvConfig;
-use rdma_io::transport::TransportBuilder;
-use rdma_io_tests::require_no_iwarp;
-use rdma_io_tonic::RdmaIncoming;
-use rdma_io_tonic::tls::RdmaTransport;
+use rdma_io::v3::stream::SendRecvConfig;
+use rdma_io_tests::require_v3_device;
 use tokio_stream::StreamExt;
 use tonic::Request;
-use tonic::transport::{Channel, Endpoint, Server};
+use tonic::transport::Channel;
 
 use rdma_io_tests::greeter_service::*;
-use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for, local_ip};
+use rdma_io_tests::test_helpers::local_ip;
+
+mod tonic_common;
+use tonic_common::{Protocol, run};
 
 // ---------------------------------------------------------------------------
 // Test certificate generation (rcgen)
@@ -75,17 +72,8 @@ fn generate_test_pki() -> TestPki {
 // Server + client setup with TLS
 // ---------------------------------------------------------------------------
 
-async fn start_tls_server_and_connect<B: TransportBuilder>(
-    pki: &TestPki,
-    builder: B,
-) -> (
-    GreeterClient<Channel>,
-    tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<()>,
-) {
-    let listener = AsyncCmListener::bind(&bind_addr()).expect("bind RDMA listener");
-    let connect_addr = connect_addr_for(listener.local_addr());
-    let incoming = RdmaIncoming::new(listener, builder.clone());
+fn tls() -> Option<(SslAcceptor, SslConnector)> {
+    let pki = generate_test_pki();
 
     // --- Server TLS ---
     let mut acceptor_builder =
@@ -113,22 +101,6 @@ async fn start_tls_server_and_connect<B: TransportBuilder>(
         .expect("set ALPN");
     let acceptor = acceptor_builder.build();
 
-    let tls_incoming = tonic_tls::openssl::TlsIncoming::new(incoming, acceptor);
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server_handle = tokio::spawn(async move {
-        Server::builder()
-            .add_service(GreeterServer::new(MyGreeter))
-            .serve_with_incoming_shutdown(tls_incoming, async {
-                let _ = shutdown_rx.await;
-            })
-            .await
-            .unwrap();
-    });
-
-    tracing::info!("TLS server listening on {connect_addr}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
     // --- Client TLS ---
     let mut connector_builder =
         SslConnector::builder(SslMethod::tls_client()).expect("SslConnector builder");
@@ -151,57 +123,7 @@ async fn start_tls_server_and_connect<B: TransportBuilder>(
     connector_builder
         .set_alpn_protos(ALPN_H2_WIRE)
         .expect("set ALPN");
-    let ssl_conn = connector_builder.build();
-
-    let transport = RdmaTransport::new(builder);
-    let ip = connect_addr.ip();
-    let port = connect_addr.port();
-    // Use IP string as domain for SNI — the server cert has the IP as a SAN.
-    let domain = ip.to_string();
-
-    let uri = format!("https://{ip}:{port}");
-
-    tracing::info!("TLS client connecting to {uri}...");
-    let mut channel = None;
-    for attempt in 1..=3 {
-        // Rebuild connector each attempt since TlsConnector doesn't impl Clone.
-        let connector = tonic_tls::openssl::TlsConnector::new(
-            transport.clone(),
-            ssl_conn.clone(),
-            domain.clone(),
-        );
-        match Endpoint::from_shared(uri.clone())
-            .unwrap()
-            .connect_with_connector(connector)
-            .await
-        {
-            Ok(ch) => {
-                channel = Some(ch);
-                break;
-            }
-            Err(e) if attempt < 3 => {
-                tracing::warn!("TLS connect attempt {attempt} failed: {e:#}, retrying...");
-                // Print full error chain for debugging
-                let mut source = std::error::Error::source(&e);
-                while let Some(cause) = source {
-                    tracing::warn!("  caused by: {cause}");
-                    source = std::error::Error::source(cause);
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(e) => {
-                let mut source = std::error::Error::source(&e);
-                while let Some(cause) = source {
-                    tracing::error!("  caused by: {cause}");
-                    source = std::error::Error::source(cause);
-                }
-                panic!("TLS RDMA connect failed after {attempt} attempts: {e:#}");
-            }
-        }
-    }
-    let client = GreeterClient::new(channel.unwrap());
-    tracing::info!("TLS client connected");
-    (client, shutdown_tx, server_handle)
+    Some((acceptor, connector_builder.build()))
 }
 
 // ---------------------------------------------------------------------------
@@ -211,11 +133,7 @@ async fn start_tls_server_and_connect<B: TransportBuilder>(
 /// Generic TLS test body: unary, server-streaming, and bidi-streaming gRPC
 /// over RDMA with mTLS. All RPC patterns are exercised against a single TLS
 /// server to avoid siw resource cleanup races.
-async fn tonic_tls_over_rdma_generic<B: TransportBuilder>(builder: B) {
-    let pki = generate_test_pki();
-    let (mut client, shutdown_tx, server_handle) =
-        start_tls_server_and_connect(&pki, builder).await;
-
+async fn tonic_tls_over_rdma_generic(mut client: GreeterClient<Channel>) {
     // -- Unary --
     let response = tokio::time::timeout(
         Duration::from_secs(10),
@@ -263,27 +181,39 @@ async fn tonic_tls_over_rdma_generic<B: TransportBuilder>(builder: B) {
     }
     assert_eq!(messages, vec!["echo: alpha", "echo: beta"]);
     tracing::info!("TLS bidi stream succeeded");
-
-    drop(client);
-    let _ = shutdown_tx.send(());
-    server_handle.await.unwrap();
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn tonic_tls_over_rdma() {
-    tonic_tls_over_rdma_generic(SendRecvConfig::stream()).await;
+    run(
+        require_v3_device!(),
+        Protocol::SendRecv(SendRecvConfig::default()),
+        tls(),
+        tonic_tls_over_rdma_generic,
+    )
+    .await;
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn tonic_tls_over_rdma_ring() {
-    require_no_iwarp!();
-    tonic_tls_over_rdma_generic(CreditRingConfig::default()).await;
+    run(
+        require_v3_device!(ib),
+        Protocol::CreditRing,
+        tls(),
+        tonic_tls_over_rdma_generic,
+    )
+    .await;
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn tonic_tls_over_rdma_read_ring() {
-    require_no_iwarp!();
-    tonic_tls_over_rdma_generic(ReadRingConfig::default()).await;
+    run(
+        require_v3_device!(ib),
+        Protocol::ReadRing,
+        tls(),
+        tonic_tls_over_rdma_generic,
+    )
+    .await;
 }
 
 // ===========================================================================
@@ -295,10 +225,7 @@ async fn tonic_tls_over_rdma_read_ring() {
 // (docs/bugs/read-ring-concurrent-stream-deadlock.md).
 // ===========================================================================
 
-async fn concurrent_unary_load_tls<B: TransportBuilder>(builder: B) {
-    let pki = generate_test_pki();
-    let (client, shutdown_tx, server_handle) = start_tls_server_and_connect(&pki, builder).await;
-
+async fn concurrent_unary_load_tls(client: GreeterClient<Channel>) {
     const IN_FLIGHT: usize = 8;
     const ROUNDS: usize = 8;
     let payload = "x".repeat(64);
@@ -323,10 +250,6 @@ async fn concurrent_unary_load_tls<B: TransportBuilder>(builder: B) {
             h.await.unwrap();
         }
     }
-
-    drop(client);
-    let _ = shutdown_tx.send(());
-    server_handle.await.unwrap();
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
@@ -335,18 +258,33 @@ async fn concurrent_unary_load_tls_default() {
     // control does not bound transport-level Sends below the send-recv recv-pool
     // depth, so concurrent streams can overrun it, which is a fatal
     // LOC_QP_OP_ERR (BrokenPipe) on iWARP (no RNR) but RNR-retried on RoCE/IB.
-    require_no_iwarp!();
-    concurrent_unary_load_tls(SendRecvConfig::stream_with_depth(8)).await;
+    run(
+        require_v3_device!(ib),
+        Protocol::SendRecv(SendRecvConfig::for_depth(8).unwrap()),
+        tls(),
+        concurrent_unary_load_tls,
+    )
+    .await;
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn concurrent_unary_load_tls_ring() {
-    require_no_iwarp!();
-    concurrent_unary_load_tls(CreditRingConfig::default()).await;
+    run(
+        require_v3_device!(ib),
+        Protocol::CreditRing,
+        tls(),
+        concurrent_unary_load_tls,
+    )
+    .await;
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn concurrent_unary_load_tls_read_ring() {
-    require_no_iwarp!();
-    concurrent_unary_load_tls(ReadRingConfig::default()).await;
+    run(
+        require_v3_device!(ib),
+        Protocol::ReadRing,
+        tls(),
+        concurrent_unary_load_tls,
+    )
+    .await;
 }

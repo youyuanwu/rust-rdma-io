@@ -55,6 +55,9 @@ stack. See the shared scenario docs: [echo](../bench/scenarios/echo.md) ·
 | **gRPC** | `--mode rh2 --transport <rdma>` | `--mode tcp` | tonic over TLS 1.3 + HTTP/2 + protobuf + hyper |
 | **HTTP/1.1** | `--mode rh1 --transport <rdma>` | `--mode tcp1` | hyper `http1` + TLS, one request in flight per connection |
 
+`rh1` and `rh2` use v3 byte streams with dedicated FD queues. The fixed
+echo grid still uses the v1 message transports, not `stream-echo`.
+
 ### Threads (fixed)
 
 `--threads = vCPU count`, always. It is the executor budget (Tokio worker

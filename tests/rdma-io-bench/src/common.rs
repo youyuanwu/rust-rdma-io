@@ -16,7 +16,6 @@ use std::time::Duration;
 /// binary-local `Args` struct.
 #[derive(Clone, Debug)]
 pub struct ClientOpts {
-    pub api_version: crate::streams::ApiVersion,
     pub completion_mode: crate::streams::FdMode,
     pub connect: SocketAddr,
     pub connections: usize,

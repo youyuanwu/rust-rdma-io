@@ -13,8 +13,8 @@ use rdma_io::v3::{
 };
 use rdma_io::wc::WorkCompletion;
 use rdma_io::wr::QpType;
-use rdma_io_tests::require_software_rdma;
 use rdma_io_tests::test_helpers::retry_addr_in_use;
+use rdma_io_tests::{require_software_rdma, require_v3_device};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -118,36 +118,6 @@ fn safe_mr_owned() {
     assert!(mr.lkey() != 0);
     assert_eq!(mr.as_slice().len(), 2048);
     assert_eq!(mr.as_slice()[0], 42);
-}
-
-macro_rules! require_v3_device {
-    () => {{
-        let requested = match std::env::var("RDMA_V3_TEST_DEVICE") {
-            Ok(name) => Some(name),
-            Err(std::env::VarError::NotPresent) => {
-                require_software_rdma!();
-                None
-            }
-            Err(error) => panic!("invalid RDMA_V3_TEST_DEVICE: {error}"),
-        };
-        let devices = rdma_io::cm::RdmaCmDeviceList::new().unwrap();
-        let name = requested.unwrap_or_else(|| {
-            devices
-                .device_names()
-                .into_iter()
-                .find(|name| name.starts_with("siw") || name.starts_with("rxe"))
-                .expect("software CM context")
-        });
-        devices.context_by_name(&name).expect("v3 CM device")
-    }};
-    (ib) => {{
-        let ctx = require_v3_device!();
-        if ctx.transport_type() != Some(rdma_io_sys::IBV_TRANSPORT_IB) {
-            tracing::warn!("SKIPPED: test requires InfiniBand or RoCE on the selected device");
-            return;
-        }
-        ctx
-    }};
 }
 
 #[test_log::test]
@@ -624,6 +594,8 @@ async fn safe_v3_stream_bidirectional_backpressure() {
             SendRecvStream::accept(&listener, config),
         )
         .unwrap();
+        assert_eq!(client.peer_addr(), Some(addr));
+        assert_eq!(server.peer_addr().unwrap().ip(), addr.ip());
         let (mut cr, mut cw) = client.split();
         let (mut sr, mut sw) = server.split();
         let a: Vec<_> = (0..=255_u8).cycle().take(1025).collect();

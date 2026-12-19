@@ -165,13 +165,14 @@ ansible-playbook -i tests/e2e/inventory_local.py tests/e2e/playbooks/bench_run.y
 
 The pinned v1 executors were retired. Use `echo` or `rh1` for the regular
 read-ring path. For v3 stream comparisons see the [dedicated and shared FD
-commands](../../tests/e2e/README.md#compare-the-v1-and-v3-stream-apis).
+commands](../../tests/e2e/README.md#v3-stream-benchmarks).
 
 ### Deep in-flight (512) — ring queue sizing
 
-The ring transports auto-size their in-flight budget from `--in-flight` when
+Raw echo and v3 read-ring auto-size their in-flight budget from `--in-flight` when
 `--ring-queue-depth` is `0` (the default), so a 512-deep run is sized automatically — no manual
 tuning. Override `--ring-queue-depth` only to deliberately reproduce an over-subscription case.
+The v3 credit-ring window is capped at seven independently of application depth.
 
 ### High connections (4× vCPU)
 

@@ -265,7 +265,7 @@ impl AsyncCmId {
 
     /// Decompose into the inner `EventChannel` and `CmId`.
     ///
-    /// Used when transferring ownership to a higher-level type (e.g., `AsyncRdmaStream`).
+    /// Used when transferring ownership to a message transport.
     pub fn into_parts(self) -> (EventChannel, CmId) {
         let mut this = ManuallyDrop::new(self);
         unsafe {
@@ -379,7 +379,7 @@ impl AsyncCmListener {
     ///
     /// **Important**: The caller must set up QP resources (PD, CQ, QP, MRs)
     /// on the returned `AsyncCmId` before the connection can transfer data.
-    /// For a batteries-included experience, use `AsyncRdmaStream` instead.
+    /// For byte streams, use [`crate::v3::stream`] instead.
     pub async fn accept_with_param(&self, param: &ConnParam) -> Result<AsyncCmId> {
         let conn_id = self.get_request().await?;
 

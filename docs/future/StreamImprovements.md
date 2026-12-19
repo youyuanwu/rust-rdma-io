@@ -74,7 +74,7 @@ let flags = if length <= self.sq_inline_threshold {
 ### 2. Double-Buffered Sends
 
 > **✅ Implemented (2026-07-03), generalized to an N-deep pipeline.**
-> [`AsyncRdmaStream::poll_write_slice`](../../rdma-io/src/async_stream.rs) now
+> [`AsyncRdmaStream::poll_write_slice`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) now
 > posts-and-returns instead of blocking on each send's completion, keeping up to
 > the transport's send-buffer count outstanding; `SendRecvConfig::stream_with_depth(depth)`
 > sizes the buffers. Measured **2.7–3.4×** gRPC throughput on MANA RoCEv2 (see
@@ -247,5 +247,5 @@ if self.next_send_size < MAX_SEND_SIZE {
 ## References
 
 - [rsocket internals](../background/Rsocket.md#internal-implementation-analysis) — Full RDMA API analysis
-- [async_stream.rs](../../rdma-io/src/async_stream.rs) — Current implementation
+- [async_stream.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) — Current implementation
 - [async_cq.rs](../../rdma-io/src/async_cq.rs) — CQ polling / drain-after-arm pattern

@@ -5,22 +5,20 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use rdma_io::async_stream::AsyncRdmaStream;
-use rdma_io::transport::Transport;
+use rdma_io::v3::stream::{CreditRingStream, ReadRingStream, SendRecvStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tonic::transport::server::Connected;
 
-/// RDMA stream with `tokio::io` trait implementations.
+/// A v3 stream with tonic metadata and socket-style flush semantics.
 ///
-/// Wraps [`AsyncRdmaStream<T>`], which implements the `tokio::io` traits
-/// natively (via `rdma-io`'s `tokio` feature). Implements [`Connected`] for
-/// tonic server integration.
-pub struct TokioRdmaStream<T: Transport> {
-    inner: AsyncRdmaStream<T>,
+/// Successful writes have already been posted. Flush checks for ready errors
+/// but does not wait for local completions. Shutdown still drains writes.
+pub struct TokioRdmaStream<S> {
+    inner: S,
     peer_addr: Option<SocketAddr>,
 }
 
-impl<T: Transport> std::fmt::Debug for TokioRdmaStream<T> {
+impl<S> std::fmt::Debug for TokioRdmaStream<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TokioRdmaStream")
             .field("peer_addr", &self.peer_addr)
@@ -28,23 +26,32 @@ impl<T: Transport> std::fmt::Debug for TokioRdmaStream<T> {
     }
 }
 
-impl<T: Transport> TokioRdmaStream<T> {
-    /// Wrap an [`AsyncRdmaStream`] with tokio::io compatibility.
-    pub fn new(stream: AsyncRdmaStream<T>) -> Self {
-        let peer_addr = stream.peer_addr();
-        Self {
-            inner: stream,
-            peer_addr,
+// Only streams that post all accepted bytes can use this flush contract.
+macro_rules! posted_stream {
+    ($stream:ty) => {
+        impl From<$stream> for TokioRdmaStream<$stream> {
+            fn from(inner: $stream) -> Self {
+                Self {
+                    peer_addr: inner.peer_addr(),
+                    inner,
+                }
+            }
         }
-    }
+    };
+}
 
+posted_stream!(SendRecvStream);
+posted_stream!(ReadRingStream);
+posted_stream!(CreditRingStream);
+
+impl<S> TokioRdmaStream<S> {
     /// Get the peer's socket address.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.peer_addr
     }
 }
 
-impl<T: Transport> AsyncRead for TokioRdmaStream<T> {
+impl<S: AsyncRead + Unpin> AsyncRead for TokioRdmaStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -54,7 +61,7 @@ impl<T: Transport> AsyncRead for TokioRdmaStream<T> {
     }
 }
 
-impl<T: Transport> AsyncWrite for TokioRdmaStream<T> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for TokioRdmaStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -79,7 +86,11 @@ impl<T: Transport> AsyncWrite for TokioRdmaStream<T> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        // OpenSSL treats WouldBlock from BIO_flush during handshake as fatal.
+        match Pin::new(&mut self.get_mut().inner).poll_flush(cx) {
+            Poll::Pending => Poll::Ready(Ok(())),
+            ready => ready,
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -97,7 +108,7 @@ pub struct RdmaConnectInfo {
     pub remote_addr: Option<SocketAddr>,
 }
 
-impl<T: Transport> Connected for TokioRdmaStream<T> {
+impl<S> Connected for TokioRdmaStream<S> {
     type ConnectInfo = RdmaConnectInfo;
 
     fn connect_info(&self) -> Self::ConnectInfo {

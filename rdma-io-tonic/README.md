@@ -4,35 +4,60 @@ Part of [rdma-io](../README.md) — safe Rust bindings for RDMA programming.
 
 [tonic](https://github.com/hyperium/tonic) gRPC transport over RDMA.
 
-Drop-in RDMA transport for tonic servers and clients — use `RdmaIncoming` for the server side and `RdmaConnector` for the client side. Supports all gRPC patterns (unary, server/client/bidi streaming) and optional mTLS via OpenSSL.
+Use `RdmaIncoming` for servers and `RdmaConnector` for clients. Both take
+factories returning concrete `rdma_io::v3` streams. They support unary,
+server/client/bidirectional streaming and optional mTLS via OpenSSL.
 
 ## Usage
+
+Run a driver on each endpoint. Use the local RDMA address on the server and
+the destination address on the client. Keep the driver running while tonic
+uses the connection, then call `handle.shutdown()` and await `progress.await??`.
+
+```rust
+use rdma_io::v3::{RdmaDriver, TokioReactor, resolve_context};
+use rdma_io::v3::stream::{SendRecvConfig, SendRecvStream};
+
+let addr = "10.0.0.1:50051".parse()?;
+let ctx = resolve_context(&TokioReactor, addr).await?;
+let (handle, driver) = RdmaDriver::builder().reactor(TokioReactor).build(ctx)?;
+let progress = tokio::spawn(driver.run());
+let config = SendRecvConfig::default();
+```
 
 ### Server
 
 ```rust
-use rdma_io::send_recv_transport::SendRecvConfig;
+use std::sync::Arc;
 use rdma_io_tonic::RdmaIncoming;
 use tonic::transport::Server;
 
-let incoming = RdmaIncoming::bind(
-    &"0.0.0.0:50051".parse().unwrap(),
-    SendRecvConfig::stream(),
-)?;
+let listener = Arc::new(handle.listen(addr).await?);
+let incoming = RdmaIncoming::new(move || {
+    let listener = listener.clone();
+    async move { SendRecvStream::accept(&listener, config).await }
+});
 Server::builder()
     .add_service(my_service)
     .serve_with_incoming(incoming)
     .await?;
 ```
 
+The factory accepts one connection at a time. Handle retries inside the
+factory. An error ends the incoming stream. Tonic can log an incoming error
+and return success at EOF; inspect the stream errors separately if needed.
+
 ### Client
 
 ```rust
-use rdma_io::send_recv_transport::SendRecvConfig;
 use rdma_io_tonic::RdmaConnector;
 use tonic::transport::Endpoint;
 
-let connector = RdmaConnector::new(SendRecvConfig::stream());
+let driver = handle.clone();
+let connector = RdmaConnector::new(move |addr| {
+    let driver = driver.clone();
+    async move { SendRecvStream::connect(&driver, addr, config).await }
+});
 let channel = Endpoint::from_static("http://10.0.0.1:50051")
     .connect_with_connector(connector)
     .await?;
@@ -41,36 +66,46 @@ let client = MyServiceClient::new(channel);
 
 ### Ring Buffer Transports
 
-Use `CreditRingConfig` or `ReadRingConfig` instead of `SendRecvConfig` for RDMA Write + Immediate Data
-with ring buffers and flow control:
+`ReadRingStream` and `CreditRingStream` return `(stream, progress)`. Drive
+each protocol future independently on both endpoints, including reconnects.
+For example, with an application-owned `Arc<Mutex<JoinSet<rdma_io::Result<()>>>>`
+named `tasks`:
 
 ```rust
-use rdma_io::credit_ring_transport::CreditRingConfig;
-use rdma_io::read_ring_transport::ReadRingConfig;
+use rdma_io::v3::stream::{ReadRingConfig, ReadRingStream};
 
-// Credit-based flow control
-let incoming = RdmaIncoming::bind(&addr, CreditRingConfig::default())?;
-let connector = RdmaConnector::new(CreditRingConfig::default());
-
-// RDMA Read flow control
-let incoming = RdmaIncoming::bind(&addr, ReadRingConfig::default())?;
-let connector = RdmaConnector::new(ReadRingConfig::default());
+let driver = handle.clone();
+let protocols = tasks.clone();
+let connector = RdmaConnector::new(move |addr| {
+    let driver = driver.clone();
+    let protocols = protocols.clone();
+    async move {
+        let (stream, progress) =
+            ReadRingStream::connect(&driver, addr, ReadRingConfig::default()).await?;
+        protocols.lock().unwrap().spawn(progress);
+        Ok(stream)
+    }
+});
 ```
+
+Do the same for `ReadRingStream::accept`. Supervise and join the tasks,
+checking both join and protocol results; dropping a live protocol future
+aborts its connection. See the [benchmark](../tests/rdma-io-bench/src/streams.rs)
+for error propagation and bounded setup and shutdown.
 
 ### TLS (mTLS with OpenSSL)
 
 Enable the `tls` feature for TLS support via [`tonic-tls`](https://crates.io/crates/tonic-tls) and OpenSSL:
 
-```toml
-[dependencies]
-rdma-io-tonic = { version = "0.0.1", features = ["tls"] }
-```
+Use `incoming` and `connector` from above before passing them to tonic.
+The adapter exposes socket-style flush for already-posted writes because
+OpenSSL cannot wait for a pending BIO flush. Shutdown still waits for local
+writes and disconnects the entire QP; it is not a half-close (see
+[#99](https://github.com/youyuanwu/rust-rdma-io/issues/99)).
 
 **Server:**
 
 ```rust
-use rdma_io::send_recv_transport::SendRecvConfig;
-use rdma_io_tonic::RdmaIncoming;
 use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 
 let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
@@ -80,7 +115,6 @@ builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
 builder.set_alpn_protos(b"\x02h2")?;
 let acceptor = builder.build();
 
-let incoming = RdmaIncoming::bind(&addr, SendRecvConfig::stream())?;
 let tls_incoming = tonic_tls::openssl::TlsIncoming::new(incoming, acceptor);
 Server::builder()
     .add_service(my_service)
@@ -91,8 +125,6 @@ Server::builder()
 **Client:**
 
 ```rust
-use rdma_io::send_recv_transport::SendRecvConfig;
-use rdma_io_tonic::tls::RdmaTransport;
 use openssl::ssl::{SslConnector, SslMethod};
 
 let mut builder = SslConnector::builder(SslMethod::tls_client())?;
@@ -102,14 +134,13 @@ builder.set_private_key(&client_key)?;
 builder.set_alpn_protos(b"\x02h2")?;
 let ssl_connector = builder.build();
 
-let transport = RdmaTransport::new(SendRecvConfig::stream());
-let connector = tonic_tls::openssl::TlsConnector::new(
-    transport,
+let tls_connector = tonic_tls::openssl::TlsConnector::new(
+    connector,
     ssl_connector,
     "server.example.com".to_string(),
 );
 let channel = Endpoint::from_shared(uri)?
-    .connect_with_connector(connector)
+    .connect_with_connector(tls_connector)
     .await?;
 ```
 
@@ -119,11 +150,10 @@ let channel = Endpoint::from_shared(uri)?
 
 | Type | Role |
 |---|---|
-| `RdmaConnector<B>` | Client connector — implements `tower::Service<Uri>`, generic over `TransportBuilder` |
-| `RdmaIncoming<B>` | Server incoming stream — implements `futures::Stream` + `tonic_tls::Incoming`, generic over `TransportBuilder` |
-| `TokioRdmaStream<T>` | Tokio-compatible RDMA stream wrapper, generic over `Transport` |
+| `RdmaConnector<F>` | Client `Service<Uri>` and, with `tls`, `tonic_tls::Transport` |
+| `RdmaIncoming<S>` | Server `Stream` and, with `tls`, `tonic_tls::Incoming` |
+| `TokioRdmaStream<S>` | Tonic `Connected` and socket-style flush for concrete v3 streams |
 | `RdmaConnectInfo` | Connection metadata (remote address), accessible via `Request::extensions()` |
-| `tls::RdmaTransport<B>` | TLS transport — implements `tonic_tls::Transport` *(requires `tls` feature)* |
 
 ## Features
 

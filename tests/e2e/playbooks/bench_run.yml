@@ -30,12 +30,13 @@
       --ring-queue-depth {{ bench_ring_queue_depth | default(0) | quote }}
       --cert ~/certs/cert.pem --key ~/certs/key.pem
   tasks:
-    - name: Require a v3 stream for explicit FD selection
+    - name: Require a v3 stream for explicit API or FD selection
       ansible.builtin.assert:
         that:
-          - bench_api_version | default('v1') == 'v3'
-          - bench_completion_mode in ['fd', 'shared-fd']
-      when: bench_completion_mode is defined
+          - bench_mode | default('rh2') in ['rh1', 'rh2', 'stream-echo']
+          - bench_api_version | default('v3') == 'v3'
+          - bench_completion_mode | default('fd') in ['fd', 'shared-fd']
+      when: bench_api_version is defined or bench_completion_mode is defined
 
     - name: Stop any existing server
       ansible.builtin.shell: &stop_server |

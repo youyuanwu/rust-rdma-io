@@ -1503,7 +1503,6 @@ dependencies = [
 name = "rdma-io-tests"
 version = "0.1.0"
 dependencies = [
- "futures-io",
  "futures-util",
  "http",
  "openssl",

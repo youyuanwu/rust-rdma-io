@@ -17,8 +17,8 @@ Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/lin
 
 Use [rdma_io::v3](docs/design/rdma-io-v3/README.md) for new async RDMA
 code. The v1 async API is being retired. Its standalone SEND, RECV, READ
-and WRITE helpers have been removed in favor of v3 queue pairs and operation
-tickets. Legacy compare-and-swap and fetch-and-add remain available through
+and WRITE helpers and generic byte stream have been replaced by v3 queue
+pairs, operation tickets and concrete streams. Legacy compare-and-swap and fetch-and-add remain available through
 `AsyncQp` until v3 supports atomics. The experimental v2 API is retired.
 
 ## Workspace Crates
@@ -50,29 +50,36 @@ progress.await??;
 ```
 
 See the [stream examples](docs/design/rdma-io-v3/transport-migration.md)
-for server setup and ring protocols. The tonic and Quinn adapters below
-still use v1 transports.
+for server setup and ring protocols. Tonic uses v3; Quinn and HTTP/3
+still use v1 message transports.
 
 ### tonic gRPC over RDMA
 
 ```rust
-use rdma_io::send_recv_transport::SendRecvConfig;
+use std::sync::Arc;
+use rdma_io::v3::stream::{SendRecvConfig, SendRecvStream};
 use rdma_io_tonic::{RdmaConnector, RdmaIncoming};
 
-// Server
-let incoming = RdmaIncoming::bind(
-    &"0.0.0.0:50051".parse().unwrap(),
-    SendRecvConfig::stream(),
-)?;
+// Server: run a driver as above on each endpoint.
+let listener = Arc::new(handle.listen("10.0.0.1:50051".parse()?).await?);
+let incoming = RdmaIncoming::new(move || {
+    let listener = listener.clone();
+    async move { SendRecvStream::accept(&listener, SendRecvConfig::default()).await }
+});
 Server::builder()
     .add_service(my_service)
     .serve_with_incoming(incoming).await?;
 
 // Client
-let connector = RdmaConnector::new(SendRecvConfig::stream());
+let connector = RdmaConnector::new(move |addr| {
+    let driver = handle.clone();
+    async move { SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).await }
+});
 let channel = Endpoint::from_static("http://10.0.0.1:50051")
     .connect_with_connector(connector).await?;
 ```
+
+See [rdma-io-tonic](rdma-io-tonic/README.md) for ring progress and mTLS.
 
 ### Quinn QUIC over RDMA
 

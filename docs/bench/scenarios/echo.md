@@ -7,7 +7,7 @@ gRPC / TLS / HTTP-2**, isolating the transport itself. Each request is one
 apples-to-apples kernel baseline, and `--in-flight N` sweeps how many requests each
 connection keeps outstanding (pipeline depth).
 
-For [v1 vs v3 stream comparisons](../../../tests/e2e/README.md#compare-the-v1-and-v3-stream-apis),
+For [v3 stream benchmarks](../../../tests/e2e/README.md#v3-stream-benchmarks),
 use `--mode stream-echo` on both sides. It pipelines fixed-size requests over
 Tokio byte streams and counts a response only after reading its full payload.
 Do not compare it with the raw message-mode numbers as if the only change were

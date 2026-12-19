@@ -303,6 +303,10 @@ pub(super) struct Connection<N> {
 }
 
 impl<N: FdNotifier> Connection<N> {
+    pub(super) fn peer_addr(&self) -> Option<SocketAddr> {
+        self.source.owner.id.peer_addr()
+    }
+
     fn new(source: Source<N>, passive: bool) -> Self {
         Self {
             source,

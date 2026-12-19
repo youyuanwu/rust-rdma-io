@@ -16,8 +16,7 @@
 //!
 //! When `send_copy` finds credits exhausted, it performs a non-blocking drain
 //! of the recv CQ (`drain_recv_credits`) to pick up any credit updates that
-//! have already arrived. This makes the transport compatible with
-//! `AsyncRdmaStream::poll_write` without requiring stream-layer changes.
+//! have already arrived, even if the caller is only sending.
 //!
 //! # Connection Setup
 //!
@@ -872,10 +871,8 @@ impl Transport for CreditRingTransport {
     /// have already arrived. If credits are recovered, the send proceeds
     /// immediately. If not, returns `Ok(0)`.
     ///
-    /// This inline drain makes ring transport compatible with
-    /// `AsyncRdmaStream::poll_write`, which only calls `poll_send_completion`
-    /// (not `poll_recv`) on backpressure. Without it, the writer would
-    /// never see credit updates and would deadlock.
+    /// Without the inline drain, a writer polling only `poll_send_completion`
+    /// on backpressure would never see credit updates.
     ///
     /// Any data completions encountered during the inline drain are stashed
     /// and returned by the next `poll_recv` call.

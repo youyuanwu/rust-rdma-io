@@ -5,10 +5,8 @@ use clap::Parser;
 use rdma_io::credit_ring_transport::CreditRingConfig;
 use rdma_io::read_ring_transport::ReadRingConfig;
 use rdma_io::send_recv_transport::SendRecvConfig;
-use rdma_io::transport::TransportBuilder;
 use rdma_io::transport_common::MemoryWindowMode;
 use rdma_io::wr::QpType;
-use rdma_io_tonic::RdmaIncoming;
 
 use rdma_io_bench::common::ServerOpts;
 use rdma_io_bench::streams::{self, ApiVersion, FdMode};
@@ -24,8 +22,8 @@ struct Args {
     mode: String,
 
     /// RDMA byte-stream implementation (rh1, rh2 and stream-echo).
-    #[arg(long, value_enum, default_value = "v1")]
-    api_version: ApiVersion,
+    #[arg(long, value_enum)]
+    api_version: Option<ApiVersion>,
 
     /// V3 completion queues: per connection (fd, default) or per driver (shared-fd).
     #[arg(long, value_enum)]
@@ -141,7 +139,7 @@ fn ring_max_in_flight(ring_queue_depth: usize, in_flight: usize) -> Option<usize
     }
 }
 
-/// Read-ring stream config for the gRPC/HTTP server modes.
+/// Read-ring config for raw echo.
 fn ring_config_read(args: &Args) -> ReadRingConfig {
     let mut config = ReadRingConfig::datagram().with_memory_window_mode(mw_mode(args.require_mw));
     config.max_message_size = args.ring_max_msg;
@@ -149,7 +147,7 @@ fn ring_config_read(args: &Args) -> ReadRingConfig {
     config
 }
 
-/// Credit-ring stream config for the gRPC/HTTP server modes.
+/// Credit-ring config for raw echo.
 fn ring_config_credit(args: &Args) -> CreditRingConfig {
     let mut config = CreditRingConfig::datagram().with_memory_window_mode(mw_mode(args.require_mw));
     config.max_message_size = args.ring_max_msg;
@@ -165,7 +163,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    args.api_version.validate(
+    ApiVersion::validate(
+        args.api_version,
         &args.mode,
         &args.transport,
         args.require_mw,
@@ -187,7 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let opts = args.server_opts();
-    if args.api_version == ApiVersion::V3 {
+    if matches!(args.mode.as_str(), "rh1" | "rh2" | "stream-echo") {
         return streams::v3_server(
             &opts,
             &args.mode,
@@ -201,19 +200,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args.mode.as_str() {
-        "stream-echo" | "rh1" | "rh2" => match args.transport.as_str() {
-            "send-recv" => {
-                serve_v1(
-                    &args,
-                    &opts,
-                    SendRecvConfig::stream_with_depth(args.in_flight),
-                )
-                .await
-            }
-            "read-ring" => serve_v1(&args, &opts, ring_config_read(&args)).await,
-            "credit-ring" => serve_v1(&args, &opts, ring_config_credit(&args)).await,
-            other => Err(format!("unknown RDMA stream transport: {other}").into()),
-        },
         "rh3" => dispatch_rh3_server(&args, &opts).await,
         "tcp" => grpc::run_tcp_server(&opts, shutdown_signal()).await,
         "tcp1" => h1::run_tcp1_server(&opts, shutdown_signal()).await,
@@ -225,21 +211,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     }
-}
-
-async fn serve_v1(
-    args: &Args,
-    opts: &ServerOpts,
-    builder: impl TransportBuilder,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let incoming = RdmaIncoming::bind(&opts.bind, builder)?;
-    eprintln!(
-        "v1 server listening on {:?} ({}/{})",
-        incoming.local_addr(),
-        args.mode,
-        args.transport
-    );
-    streams::serve(incoming, opts, &args.mode, shutdown_signal()).await
 }
 
 /// Build the selected RDMA transport for `rh3` and serve HTTP/3.

@@ -197,7 +197,7 @@ run-bench *ARGS: inventory
 bench-collect *ARGS:
     @python3 {{quote(COLLECTOR)}} --inventory {{quote(env("ANSIBLE_INVENTORY", INVENTORY))}} --output {{quote(BENCH_OUT)}} "$@"
 
-# Compare v1 and v3 stream echo on the local RXE link, without Ansible.
+# Run v3 stream echo on the local RXE link, without Ansible.
 [positional-arguments]
 bench-local *ARGS: build-bench
     @python3 {{quote(RDMA_ROOT / "tests/benchv3/local.py")}} --output {{quote(BENCH_OUT)}} "$@"

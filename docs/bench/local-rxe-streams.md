@@ -85,7 +85,7 @@ need not sum exactly to the difference in totals.
 `perf stat` runs on read-ring counted about 2.09 / 3.91 `ioctl` calls,
 1.96 / 3.71 `read` calls and 1.14 / 1.81 `epoll_wait` calls per reply
 (v1 / v3). Sampled stacks linked the ioctls to `ibv_cmd_req_notify_cq`
-and reads to `ibv_get_cq_event`. The [v1 stream](../../rdma-io/src/async_stream.rs)
+and reads to `ibv_get_cq_event`. The [v1 stream](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs)
 generally reaps SEND completions on backpressure. The
 [v3 driver](../../rdma-io/src/v3/driver.rs) handles both queues independently
 of application demand. This can wake the driver for a local completion

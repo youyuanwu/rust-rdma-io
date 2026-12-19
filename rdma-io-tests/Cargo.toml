@@ -19,7 +19,6 @@ prost.workspace = true
 http.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "time"] }
 tokio-stream.workspace = true
-futures-io.workspace = true
 futures-util.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

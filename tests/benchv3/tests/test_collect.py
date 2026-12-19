@@ -36,7 +36,7 @@ class CollectionTests(unittest.TestCase):
         self.root = Path(temp.name)
         (self.root / "results").mkdir()
 
-    def test_local_pairs_and_previous_run_comparison(self):
+    def test_local_v3_repeats_and_previous_run_comparison(self):
         env = dict(link="rxe0/1", ip="192.0.2.1", server_cpu=2, client_cpu=4)
         order = []
 
@@ -44,7 +44,7 @@ class CollectionTests(unittest.TestCase):
             order.append(point["api_version"])
             emit([json.dumps({"bench_out_dir": str(directory),
                               **{"bench_" + k: v for k, v in point.items()}})],
-                 rate=100 if len(order) <= 4 else 120)
+                 rate=100 if len(order) <= 2 else 120)
             sample = json.loads((directory / "bench-test.json").read_text())
             sample["latency_us"]["max"] = 700000
             sample["rxe"] = dict(rcvd_rnr_err=2, completer_retry_err=2, out_of_seq_request=1)
@@ -56,12 +56,13 @@ class CollectionTests(unittest.TestCase):
                 patch.object(local, "query", return_value={"target_directory": self.root}), \
                 patch.object(subprocess, "check_output", return_value="test"):
             local.run(args)
-            self.assertEqual(order, ["v1", "v3", "v3", "v1"])
+            self.assertEqual(order, ["v3", "v3"])
             first = next((self.root / "local-rxe").iterdir())
             args.options.append(f"baseline={first}")
             local.run(args)
             second = next(p for p in first.parent.iterdir() if p != first)
             text = (second / "report.md").read_text()
+            self.assertNotIn("v1", text)
             self.assertIn("700000 | 4 | 4 | 2 | +20.0% | +0.0%", text)
             args.options.append("in_flight=8")
             with self.assertRaisesRegex(ValueError, "same environment and points"):
@@ -75,7 +76,7 @@ class CollectionTests(unittest.TestCase):
         server.poll.return_value = None
 
         def start(command, **kwargs):
-            kwargs["stderr"].write("v1 server listening on Some(192.0.2.1:45678) (stream-echo/read-ring)\n")
+            kwargs["stderr"].write("v3 server listening on 192.0.2.1:45678 (stream-echo/read-ring, Fd)\n")
             kwargs["stderr"].flush()
             return server
 
@@ -92,6 +93,10 @@ class CollectionTests(unittest.TestCase):
     def test_asymmetric_smt_pair_and_framing(self):
         points = list(collect.plan(collect.settings({"connections": "2,16"}), HOSTS))
         for p in points:
+            if p["mode"] in ("rh1", "rh2"):
+                self.assertEqual(p["api_version"], "v3")
+            else:
+                self.assertNotIn("api_version", p)
             self.assertIn(p["connections"], (2, 16))
             self.assertEqual(p["threads"], 8)
             if p["mode"].startswith(("rh1", "tcp1")):
@@ -101,33 +106,35 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual({p["mode"] for p in points if p["transport"] == "read-ring"},
                          {"echo", "rh2", "rh1"})
 
-    def test_stream_api_pairs_keep_same_load_and_single_tcp_reference(self):
-        cfg = collect.settings(dict(api_versions="v1,v3", connections=2, in_flight=4,
+    def test_only_v3_streams_and_single_tcp_reference(self):
+        cfg = collect.settings(dict(api_versions="v3", connections=2, in_flight=4,
                                     payload=64, transports="credit-ring,tcp"))
-        self.assertFalse(cfg["adaptive"])
         points = list(collect.plan(cfg, HOSTS))
-        self.assertEqual(len(points), 9)
+        self.assertEqual(len(points), 6)
         for i, mode in enumerate(("stream-echo", "rh2", "rh1")):
-            v1, v3, tcp = points[i*3:i*3+3]
-            self.assertEqual((v1["mode"], v1["api_version"], v1["ring_queue_depth"]), (mode, "v1", 7))
-            self.assertEqual(v3, dict(v1, api_version="v3"))
+            v3, tcp = points[i*2:i*2+2]
+            self.assertEqual((v3["mode"], v3["api_version"], v3["ring_queue_depth"]), (mode, "v3", 7))
             self.assertNotIn("api_version", tcp)
             self.assertEqual(tcp["transport"], "tcp")
-        for invalid in ({"api_versions": "v2"}, {"completion": True}, {"adaptive": True},
+        for invalid in ({"api_versions": "v1"}, {"api_versions": "v1,v3"}, {"completion": True},
                         {"ring_queue_depth": 8}):
             with self.assertRaises(ValueError):
-                collect.settings({"api_versions": "v1,v3", **invalid})
+                collect.settings(invalid)
 
-    def test_versioned_results_are_checked_and_compared_per_load(self):
-        args = Mock(output=self.root, inventory="test", options=[
-            "profile=smoke", "scenarios=echo", "connections=1,2", "api_versions=v1,v3",
-            "transports=send-recv", "repeats=3", "commit=test"])
+    def test_archived_versioned_results_are_checked_and_compared_per_load(self):
+        directory = self.root
+        _, current = local.plan(dict(transport="send-recv", connections="1,2"))
+        points = [dict(p, api_version=v) for p in current for v in ("v1", "v3")]
+        settings = dict(api_versions=["v1", "v3"], repeats=3)
+        collect.save(directory / "config.json", dict(settings=settings, points=points,
+                     commit="test", command="archived", date="2026-12-19"))
+        collect.save(directory / "status.json", {"skipped": []})
         rates = iter([100, 2000, 100, 120, 120, 120, 200, 200, 200, 100, 100, 100])
-        with patch.object(collect, "discover", return_value=HOSTS), \
-                patch.object(collect.run_matrix, "ansible_launcher",
-                             return_value=lambda args: emit(args, rate=next(rates))):
-            collect.collect(args)
-        directory = next(self.root.glob("*/*/config.json")).parent
+        for index, point in enumerate(points):
+            for repeat in range(1, 4):
+                collect.launch(lambda args: emit(args, rate=next(rates)), point, directory)
+                (directory / "bench-test.json").replace(directory / "results" / f"{index:05d}-{repeat}.json")
+        collect.report(directory)
         report = (directory / "report.md").read_text()
         self.assertIn("+20.0%", report)
         self.assertIn("-50.0%", report)

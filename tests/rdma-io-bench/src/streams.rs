@@ -1,20 +1,18 @@
 //! Shared stream server and FD-driven v3 adapters. Only setup is dynamic;
 //! the workload runs on each concrete Tokio stream.
 
-use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::stream::{self, BoxStream, Stream, StreamExt};
+use futures_util::StreamExt;
 use rdma_io::v3::stream::{
     CreditRingConfig, CreditRingStream, ReadRingConfig, ReadRingStream, SendRecvConfig,
     SendRecvStream,
 };
-use rdma_io::v3::{CompletionMode, DriverHandle, Listener, QueueDepths, RdmaDriver, TokioReactor};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
+use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::server::Connected;
@@ -27,7 +25,6 @@ type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApiVersion {
-    V1,
     V3,
 }
 
@@ -41,7 +38,7 @@ pub enum FdMode {
 
 impl ApiVersion {
     pub fn validate(
-        self,
+        version: Option<Self>,
         mode: &str,
         transport: &str,
         require_mw: bool,
@@ -49,27 +46,25 @@ impl ApiVersion {
         queue: usize,
         completion: Option<FdMode>,
     ) -> BenchResult {
-        if self != Self::V3 && completion.is_some() {
-            return Err("--completion-mode requires --api-version v3".into());
-        }
-        if self == Self::V3 {
-            if !matches!(mode, "rh1" | "rh2" | "stream-echo")
-                || !matches!(transport, "send-recv" | "read-ring" | "credit-ring")
-            {
+        if !matches!(mode, "rh1" | "rh2" | "stream-echo") {
+            if version.is_some() || completion.is_some() {
                 return Err(
-                    "--api-version v3 requires rh1, rh2 or stream-echo with an RDMA transport"
-                        .into(),
+                    "--api-version and --completion-mode require rh1, rh2 or stream-echo".into(),
                 );
             }
-            if require_mw {
-                return Err("--require-mw is not supported by v3 streams".into());
-            }
-            if transport != "send-recv" && !(1..=65535).contains(&size) {
-                return Err("v3 rings require --ring-max-msg in 1..=65535".into());
-            }
-            if transport == "read-ring" && queue != 0 && !(3..i32::MAX as usize).contains(&queue) {
-                return Err("v3 read-ring requires --ring-queue-depth 0 or 3..=2147483646".into());
-            }
+            return Ok(());
+        }
+        if !matches!(transport, "send-recv" | "read-ring" | "credit-ring") {
+            return Err("v3 streams require an RDMA transport".into());
+        }
+        if require_mw {
+            return Err("--require-mw is not supported by v3 streams".into());
+        }
+        if transport != "send-recv" && !(1..=65535).contains(&size) {
+            return Err("v3 rings require --ring-max-msg in 1..=65535".into());
+        }
+        if transport == "read-ring" && queue != 0 && !(3..i32::MAX as usize).contains(&queue) {
+            return Err("v3 read-ring requires --ring-queue-depth 0 or 3..=2147483646".into());
         }
         Ok(())
     }
@@ -236,32 +231,25 @@ async fn with_driver<T>(
     result
 }
 
-#[derive(Clone)]
-struct Connector<F>(F);
-
-impl<F, Fut, S> tonic_tls::Transport for Connector<F>
-where
-    F: Fn() -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = rdma_io::Result<S>> + Send,
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    type Io = PostedIo<S>;
-    type Error = rdma_io::Error;
-
-    async fn connect(&self, _: &http::Uri) -> rdma_io::Result<Self::Io> {
-        tokio::time::timeout(Duration::from_secs(15), (self.0)())
-            .await
-            .map_err(|_| rdma_io::Error::ConnectionFault("v3 stream setup timed out"))?
-            .map(PostedIo)
-    }
-}
-
-async fn client(
-    connector: impl tonic_tls::Transport<Error = rdma_io::Error>,
+async fn client<S, Fut>(
+    open: impl Fn(SocketAddr) -> Fut + Clone + Send + Sync + 'static,
     opts: &ClientOpts,
     mode: &str,
     transport: &str,
-) -> BenchResult<crate::report::BenchResult> {
+) -> BenchResult<crate::report::BenchResult>
+where
+    Fut: Future<Output = rdma_io::Result<S>> + Send,
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    TokioRdmaStream<S>: From<S>,
+{
+    let connector = RdmaConnector::new(move |addr| {
+        let setup = open(addr);
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), setup)
+                .await
+                .map_err(|_| rdma_io::Error::ConnectionFault("v3 stream setup timed out"))?
+        }
+    });
     match mode {
         "rh1" => h1::run_stream_client(connector, opts, transport).await,
         "rh2" => grpc::run_stream_client(connector, opts, transport).await,
@@ -288,109 +276,45 @@ pub async fn v3_client(
             async |handle, protocols| match transport {
                 "send-recv" => {
                     let config = SendRecvConfig::for_depth(opts.in_flight)?;
-                    let open = move || {
+                    let open = move |addr| {
                         let driver = handle.clone();
                         async move { SendRecvStream::connect(&driver, addr, config).await }
                     };
-                    client(Connector(open), opts, mode, transport).await
+                    client(open, opts, mode, transport).await
                 }
                 "read-ring" => {
                     let config = read_config(size, queue, opts.in_flight);
-                    let open = move || {
+                    let open = move |addr| {
                         let driver = handle.clone();
                         let protocols = protocols.clone();
                         async move {
                             protocols.drive(ReadRingStream::connect(&driver, addr, config).await?)
                         }
                     };
-                    client(Connector(open), opts, mode, transport).await
+                    client(open, opts, mode, transport).await
                 }
                 "credit-ring" => {
                     let config = credit_config(size, queue)?;
-                    let open = move || {
+                    let open = move |addr| {
                         let driver = handle.clone();
                         let protocols = protocols.clone();
                         async move {
                             protocols.drive(CreditRingStream::connect(&driver, addr, config).await?)
                         }
                     };
-                    client(Connector(open), opts, mode, transport).await
+                    client(open, opts, mode, transport).await
                 }
                 _ => Err(format!("unsupported v3 transport: {transport}").into()),
             },
         )
         .await?;
+    report.api_version = Some(ApiVersion::V3);
     report.completion_mode = Some(opts.completion_mode);
     report.print(&opts.report);
     Ok(())
 }
 
-// Only for v3 streams: a successful write has already posted every accepted
-// byte. Match v1's socket-style flush at the OpenSSL BIO boundary.
-struct PostedIo<S>(S);
-
-impl<S> Connected for PostedIo<S> {
-    type ConnectInfo = ();
-    fn connect_info(&self) {}
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for PostedIo<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PostedIo<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
-    }
-    fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // OpenSSL treats WouldBlock from BIO_flush during handshake as a
-        // fatal syscall error. Pending here means waiting only for local CQEs,
-        // not unsent data. Surface ready errors and retain full shutdown drain.
-        match Pin::new(&mut self.0).poll_flush(cx) {
-            Poll::Pending => Poll::Ready(Ok(())),
-            ready => ready,
-        }
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-struct Incoming<S>(BoxStream<'static, rdma_io::Result<PostedIo<S>>>);
-
-impl<S> Stream for Incoming<S> {
-    type Item = rdma_io::Result<PostedIo<S>>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_next_unpin(cx)
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> tonic_tls::Incoming for Incoming<S> {
-    type Io = PostedIo<S>;
-    type Error = rdma_io::Error;
-}
-
-pub async fn serve<I>(
+async fn serve<I>(
     incoming: I,
     opts: &ServerOpts,
     mode: &str,
@@ -429,23 +353,6 @@ where
     }
 }
 
-fn incoming<S, Fut>(
-    listener: Listener,
-    accept: impl Fn(Arc<Listener>) -> Fut + Send + 'static,
-) -> Incoming<S>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    Fut: Future<Output = rdma_io::Result<S>> + Send + 'static,
-{
-    Incoming(
-        stream::try_unfold(Arc::new(listener), move |listener| {
-            let next = accept(listener.clone());
-            async move { Ok(Some((PostedIo(next.await?), listener))) }
-        })
-        .boxed(),
-    )
-}
-
 pub async fn v3_server(
     opts: &ServerOpts,
     mode: &str,
@@ -459,7 +366,7 @@ pub async fn v3_server(
         .completion_mode
         .driver_mode(transport, opts.connections, depth, queue)?;
     with_driver(opts.bind, completion, async |handle, protocols| {
-        let listener = handle.listen(opts.bind).await?;
+        let listener = Arc::new(handle.listen(opts.bind).await?);
         eprintln!(
             "v3 server listening on {} ({mode}/{transport}, {completion:?})",
             listener.local_addr()
@@ -467,14 +374,16 @@ pub async fn v3_server(
         match transport {
             "send-recv" => {
                 let config = SendRecvConfig::for_depth(depth)?;
-                let streams = incoming(listener, move |l| async move {
-                    SendRecvStream::accept(&l, config).await
+                let streams = RdmaIncoming::new(move || {
+                    let l = listener.clone();
+                    async move { SendRecvStream::accept(&l, config).await }
                 });
                 serve(streams, opts, mode, shutdown).await
             }
             "read-ring" => {
                 let config = read_config(size, queue, depth);
-                let streams = incoming(listener, move |l| {
+                let streams = RdmaIncoming::new(move || {
+                    let l = listener.clone();
                     let protocols = protocols.clone();
                     async move { protocols.drive(ReadRingStream::accept(&l, config).await?) }
                 });
@@ -482,7 +391,8 @@ pub async fn v3_server(
             }
             "credit-ring" => {
                 let config = credit_config(size, queue)?;
-                let streams = incoming(listener, move |l| {
+                let streams = RdmaIncoming::new(move || {
+                    let l = listener.clone();
                     let protocols = protocols.clone();
                     async move { protocols.drive(CreditRingStream::accept(&l, config).await?) }
                 });
@@ -497,7 +407,6 @@ pub async fn v3_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::DuplexStream;
 
     #[test]
     fn shared_fd_reserves_all_qp_slots() {
@@ -519,16 +428,16 @@ mod tests {
     #[test]
     fn reject_inapplicable_or_invalid_fd_budgets() {
         assert!(
-            ApiVersion::V1
-                .validate(
-                    "stream-echo",
-                    "send-recv",
-                    false,
-                    1500,
-                    0,
-                    Some(FdMode::SharedFd)
-                )
-                .is_err()
+            ApiVersion::validate(
+                None,
+                "echo",
+                "send-recv",
+                false,
+                1500,
+                0,
+                Some(FdMode::SharedFd)
+            )
+            .is_err()
         );
         for n in [0, i32::MAX as usize / 8 + 1, usize::MAX] {
             assert!(FdMode::SharedFd.driver_mode("send-recv", n, 1, 0).is_err());
@@ -571,7 +480,7 @@ mod tests {
     #[test]
     fn reject_invalid_v3_ring_settings_before_listening() {
         let check = |transport, size, queue| {
-            ApiVersion::V3.validate("rh2", transport, false, size, queue, None)
+            ApiVersion::validate(None, "rh2", transport, false, size, queue, None)
         };
         for depth in [1, 2] {
             assert!(check("read-ring", 1500, depth).is_err());
@@ -586,8 +495,9 @@ mod tests {
 
     #[tokio::test]
     async fn accept_failure_ends_the_run_instead_of_retrying() {
-        let error = rdma_io::Error::ConnectionFault("test accept failure");
-        let incoming = Incoming::<DuplexStream>(stream::iter([Err(error)]).boxed());
+        let incoming = RdmaIncoming::<SendRecvStream>::new(|| async {
+            Err(rdma_io::Error::ConnectionFault("test accept failure"))
+        });
         let err = serve_connections(incoming, std::future::pending(), echo::stream_echo_conn)
             .await
             .unwrap_err();

@@ -78,7 +78,7 @@ Six transport/stream changes landed on top of the original fix A:
    response completion woke nobody. Now the drain **loops until `poll_recv`
    returns `Pending`** (or the stash fills), so the recv waker is registered
    before parking. Transport-agnostic; see
-   [`poll_write_slice`](../../rdma-io/src/async_stream.rs). This removes the lost
+   [`poll_write_slice`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs). This removes the lost
    wakeup and makes read-ring gRPC reliable at modest load, but it does **not**
    eliminate the underlying *bidirectional* flow-control deadlock once the recv
    stash is full on both peers — see "Bidirectional gRPC stall" below. (Change 6
@@ -239,7 +239,7 @@ released only by `repost_recv`, which `AsyncRdmaStream` called *only* from
 slots and starved its peer's doorbells.
 
 Fix A makes the **write-blocked path itself** release the recv side, in
-[`async_stream.rs`](../../rdma-io/src/async_stream.rs):
+[`async_stream.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs):
 
 - `recv_stash` changed from a *reference* to the transport recv slot
   (`(buf_idx, byte_len)`) to **owned** pooled buffers — `VecDeque<Vec<u8>>` plus a
@@ -273,7 +273,7 @@ stream depth caps throughput without guaranteeing deadlock-freedom.
   documents *why* the stream-layer release is needed; the transport itself is
   unchanged.
 - `concurrent_write_no_deadlock_read_ring`
-  ([async_stream_tests.rs](../../rdma-io-tests/tests/async_stream_tests.rs)) —
+  ([async_stream_tests.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/async_stream_tests.rs)) —
   stream-level regression: both peers write 50 small messages before either reads
   (the h2 write-priority pattern). Pre-fix this deadlocks; with fix A both writers
   complete and the buffered streams verify in order. Validated deterministically
@@ -449,7 +449,7 @@ arm always catches them before the park, which is why the in-process tonic repro
 was a CM connect wedge, not this stall (see the dead-ends note).
 
 **Root cause (confirmed) and fix.** Fix A's write-blocked drain in
-[`poll_write_slice`](../../rdma-io/src/async_stream.rs) polled the recv CQ a
+[`poll_write_slice`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) polled the recv CQ a
 **single batch**. `poll_recv` registers this task's recv waker only on its
 `Pending` return; when the batch came back `Ready` (data found) it left the recv
 CQ drained-but-unwatched, and the path then parked on the **send** CQ
@@ -501,7 +501,7 @@ MANA hardware** — it was *not* purely a gRPC/bidirectional phenomenon. Running
 suite on a MANA VM (via
 [`run_unit_tests.yml`](../../tests/e2e/playbooks/run_unit_tests.yml) /
 `just test-remote`), `pipelined_transfer_read_ring`
-([async_stream_tests.rs](../../rdma-io-tests/tests/async_stream_tests.rs)) failed
+([async_stream_tests.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/async_stream_tests.rs)) failed
 intermittently — ~1/3 of runs. `pipelined_transfer_default` (send-recv) showed a
 rarer analogous stall. **rxe/CI did not reproduce it**; it was timing-dependent
 and only surfaced on the MANA preview's latencies.

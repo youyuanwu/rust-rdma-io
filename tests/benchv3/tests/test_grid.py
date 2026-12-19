@@ -76,6 +76,11 @@ class TestExpand(unittest.TestCase):
             self.assertNotIn("busy", c.mode)
             self.assertNotIn("park", c.mode)
 
+    def test_stream_coordinates_explicitly_request_v3(self):
+        for c in grid.expand(VCPU):
+            version = c.bench_vars(10, 3).get("bench_api_version")
+            self.assertEqual(version, "v3" if c.mode in ("rh1", "rh2") else None)
+
     def test_connections_and_threads(self):
         for c in grid.expand(VCPU, scenarios=["echo"]):
             self.assertEqual(c.threads, VCPU)

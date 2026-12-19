@@ -4,7 +4,7 @@
 //! to enforce correct destruction order.
 //!
 //! Prefer [`v3`] for async operations and streams. The legacy async API is
-//! being retired; its transport adapters and atomic verbs remain available.
+//! being retired; its message transports and atomic verbs remain available.
 
 pub mod cm;
 pub mod comp_channel;
@@ -25,8 +25,6 @@ pub mod async_cm;
 pub mod async_cq;
 #[cfg(feature = "async")]
 pub mod async_qp;
-#[cfg(feature = "async")]
-pub mod async_stream;
 #[cfg(feature = "async")]
 mod completion_source;
 #[cfg(feature = "async")]

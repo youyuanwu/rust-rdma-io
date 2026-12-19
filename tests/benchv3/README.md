@@ -21,7 +21,7 @@ contract), so the runner and the report agree on the path↔`(mode,transport)` m
 See the [v1/v3 results and CPU investigation](../../docs/bench/local-rxe-streams.md)
 for measured throughput, latency and retry counts at different depths.
 
-Use one Linux host for quick v1/v3 iterations. This is a separate `stream-echo`
+Use one Linux host for quick v3 iterations. This is a separate `stream-echo`
 comparison, not the two-VM grid. It needs an existing active `rxe*` link with
 one global IPv4 address, two physical cores available to the process, Python 3,
 `rdma`, `ip`, `taskset` and the usual Rust build dependencies. It does not
@@ -34,19 +34,20 @@ just bench-local transport=credit-ring repeats=1 warmup=1 duration=3
 ```
 
 The recipe builds both release binaries, pins each to a different physical
-core and runs v1/v3 pairs, reversing the order on alternate repeats. Both
+core and runs each v3 workload for the requested repeats. Both
 endpoints use the RXE interface address and a dynamically allocated RDMA port.
 Use `device=rxe0` to select among multiple active RXE links. Defaults are one
 worker per endpoint, `connections=1 payload=64 repeats=3 warmup=2 duration=5`
 (times in seconds). `transport`, `in_flight`, `connections` and `payload` accept
-comma-separated lists. Ring settings follow the [paired collector](../e2e/README.md#compare-the-v1-and-v3-stream-apis),
+comma-separated lists. Ring settings follow the [stream collector](../e2e/README.md#v3-stream-benchmarks),
 including a credit window of seven. Without `just`, build with
 `cargo build --release -p rdma-io-bench` and run `python3 tests/benchv3/local.py`
 with the same options from the repository root.
 
 The runner prints the collection path under `build/bench/local-rxe/`. Pass
 `baseline=<previous-collection-directory>` with the same workload and host
-settings to compare throughput and CPU/op against that run for each API.
+settings to compare throughput and CPU/op against that run. Archived v1/v3
+pairs can still be reported, but do not match a new v3-only plan.
 `just bench-report <collection-directory>` regenerates the CSV and Markdown.
 Only validated samples with clean client and server exits enter `results/`;
 `logs/` retains both process logs and raw client output, including failures.

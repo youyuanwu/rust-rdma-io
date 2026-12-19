@@ -90,6 +90,11 @@ pub struct SendRecvStream {
 }
 
 impl SendRecvStream {
+    /// Remote address supplied by RDMA CM.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.qp.peer_addr()
+    }
+
     /// Connect with managed receives posted before the handshake.
     pub async fn connect(
         driver: &DriverHandle,

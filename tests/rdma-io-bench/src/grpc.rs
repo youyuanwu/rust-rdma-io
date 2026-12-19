@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use futures_util::TryStreamExt;
 use rdma_io::transport::TransportBuilder;
 use rdma_io_quinn::RdmaUdpSocket;
-use rdma_io_tonic::tls::RdmaTransport;
 use tonic::transport::{Endpoint, Server};
 use tonic::{Request, Response, Status};
 
@@ -32,26 +31,12 @@ use crate::{h3_common, tls_common};
 
 /// RDMA HTTP/2 gRPC client (`--mode rh2`): tonic-tls + OpenSSL over the RDMA
 /// byte stream.
-pub async fn run_rh2_client<B>(
-    builder: B,
-    opts: &ClientOpts,
-    transport_label: &str,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    B: TransportBuilder,
-{
-    run_stream_client(RdmaTransport::new(builder), opts, transport_label)
-        .await?
-        .print(&opts.report);
-    Ok(())
-}
-
 pub(crate) async fn run_stream_client(
     transport: impl tonic_tls::Transport,
     opts: &ClientOpts,
     transport_label: &str,
 ) -> Result<BenchResult, Box<dyn std::error::Error>> {
-    let uri = format!("https://{}:{}", opts.connect.ip(), opts.connect.port());
+    let uri = format!("https://{}", opts.connect);
     let ssl_connector = tls_common::build_connector(&opts.cert);
 
     // Create connections (retry: read-ring's RDMA-CM is flaky under connect
@@ -240,7 +225,7 @@ async fn run_channel_clients(
     // Report
     let (cpu_seconds, peak_rss_kb) = sampler.await.unwrap_or((0.0, 0));
     let hist = metrics.merged_histogram().await;
-    let mut result = BenchResult::from_histogram(
+    let result = BenchResult::from_histogram(
         &hist,
         mode,
         transport,
@@ -252,9 +237,6 @@ async fn run_channel_clients(
         metrics.total_errors.load(Ordering::Relaxed),
     )
     .with_resource_usage(cpu_seconds, peak_rss_kb);
-    if mode == "rh2" {
-        result.api_version = Some(opts.api_version);
-    }
 
     Ok(result)
 }
