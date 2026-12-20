@@ -123,7 +123,7 @@ the first is a single uniform change.
 **Multiple sends in flight — works for all three transports (a stream-level change).**
 The transports already accept back-to-back sends before prior ones complete:
 
-- **send-recv** — [`send_copy`](../../rdma-io/src/send_recv_transport.rs) round-robins
+- **send-recv** — [`send_copy`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/send_recv_transport.rs) round-robins
   over `num_send_bufs` buffers with per-buffer `send_in_flight[idx]` tracking and
   sizes the send CQ as `num_send_bufs + 1`. It is already multi-buffer capable;
   `num_send_bufs = 1` (default) is the only reason it is one-at-a-time.
@@ -323,7 +323,7 @@ The rings require **`max_message_size ≪ ring_capacity`** but neither validate 
 handle the violation:
 
 - **credit-ring** derives `max_outstanding = ring_capacity / max_message_size`
-  ([credit_ring_transport.rs](../../rdma-io/src/credit_ring_transport.rs)), and
+  ([credit_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/credit_ring_transport.rs)), and
   that single number sizes **both** the sender's credits **and** the count of
   posted doorbell recv WRs (`doorbell_bufs`). At 16 KiB it collapses to **4** —
   too few for the TLS + HTTP/2 handshake burst, so Write+Imm messages arrive with
@@ -364,9 +364,9 @@ a config tweak.
 ## References
 
 - [async_stream.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) — send state machine (`poll_write_slice`, N-deep post-and-return pipeline; drains `sends_in_flight()` on close)
-- [send_recv_transport.rs](../../rdma-io/src/send_recv_transport.rs) — `send_copy` (signaled send, MR copy)
-- [credit_ring_transport.rs](../../rdma-io/src/credit_ring_transport.rs) — push-credit flow control, `max_outstanding = ring_capacity / max_message_size`
-- [read_ring_transport.rs](../../rdma-io/src/read_ring_transport.rs) — pull flow control (RDMA-Read offset refresh)
+- [send_recv_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/send_recv_transport.rs) — `send_copy` (signaled send, MR copy)
+- [credit_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/credit_ring_transport.rs) — push-credit flow control, `max_outstanding = ring_capacity / max_message_size`
+- [read_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs) — pull flow control (RDMA-Read offset refresh)
 - [StreamImprovements.md](../future/StreamImprovements.md) — proposed transport-level fixes
 - [TonicIntegration.md](Internal/TonicIntegration.md) — tonic data path (native tokio traits, vectored writes)
 

@@ -1,29 +1,20 @@
-//! gRPC (tonic) benchmark modes: `rh2` (HTTP/2 over RDMA), `rh3` (HTTP/3 over
-//! QUIC/RDMA), and `tcp` (HTTP/2 over a kernel socket, the non-RDMA baseline).
-//!
-//! Each function takes the transport builder (already selected/constructed by
-//! the binary) plus a [`ClientOpts`]/[`ServerOpts`] bundle, mirroring how
-//! [`echo`](crate::echo) is factored out of the client/server binaries.
+//! Tonic gRPC over HTTP/2 on v3 RDMA streams (`rh2`) or kernel sockets (`tcp`).
 
 use std::future::Future;
-use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
-use rdma_io::transport::TransportBuilder;
-use rdma_io_quinn::RdmaUdpSocket;
 use tonic::transport::{Endpoint, Server};
 use tonic::{Request, Response, Status};
 
-use crate::common::{ClientOpts, ServerOpts, connect_with_retry, transport_setup_error};
+use crate::common::{ClientOpts, ServerOpts, connect_with_retry};
 use crate::greeter::greeter_client::GreeterClient;
 use crate::greeter::greeter_server::{Greeter, GreeterServer};
 use crate::greeter::{HelloReply, HelloRequest};
 use crate::metrics::{BenchMetrics, spawn_resource_sampler};
 use crate::report::BenchResult;
-use crate::{h3_common, tls_common};
+use crate::tls_common;
 
 // ---------------------------------------------------------------------------
 // Client
@@ -241,145 +232,6 @@ async fn run_channel_clients(
     Ok(result)
 }
 
-/// RDMA HTTP/3 gRPC client (`--mode rh3`): tonic-h3 over QUIC on an RDMA UDP
-/// socket. HTTP/3 request/response runs one request outstanding per connection.
-pub async fn run_h3_client<B>(
-    builder: B,
-    opts: &ClientOpts,
-    transport_label: &str,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    B: TransportBuilder,
-{
-    let payload = "x".repeat(opts.payload);
-    let (certs, _key) = h3_common::load_certs_from_pem(&opts.cert, &opts.key);
-    let client_config = h3_common::make_client_config(&certs);
-    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-
-    // H3 needs a bind address for the client socket
-    let bind_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
-
-    // Create connections
-    type H3Client = GreeterClient<tonic_h3::H3Channel<tonic_h3::quinn::H3QuinnConnector>>;
-    let mut clients: Vec<H3Client> = Vec::with_capacity(opts.connections);
-
-    // Each connection is established sequentially: bind an RdmaUdpSocket, then
-    // `connect_to` (the full RDMA-CM handshake + ring token exchange) before
-    // building the Quinn endpoint. On the Azure MANA RoCEv2 preview the rh3 RING
-    // transports are slow to establish at high connection counts (~1s/conn,
-    // ~60s for 64) — every combo still completes and works, but the benchmark
-    // harness must allow setup time that scales with `connections` (see the
-    // run-bench timeout in tests/e2e/playbooks/bench_run.yml). send-recv and the
-    // rh2 transports are much faster.
-    for i in 0..opts.connections {
-        let client = connect_with_retry(&format!("rh3 conn {i}"), Duration::from_secs(30), || {
-            let builder = builder.clone();
-            let runtime = runtime.clone();
-            let client_config = client_config.clone();
-            let connect = opts.connect;
-            let transport_name = transport_label.to_string();
-            async move {
-                let client_socket = RdmaUdpSocket::bind(&bind_addr, builder)
-                    .map_err(|e| transport_setup_error(&transport_name, e))?;
-                client_socket
-                    .connect_to(&connect)
-                    .await
-                    .map_err(|e| transport_setup_error(&transport_name, e))?;
-
-                let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-                    quinn::EndpointConfig::default(),
-                    None,
-                    Arc::new(client_socket),
-                    runtime,
-                )?;
-                endpoint.set_default_client_config(client_config);
-
-                let uri: http::Uri = format!("https://{}", connect).parse()?;
-                let connector = tonic_h3::quinn::H3QuinnConnector::new(
-                    uri.clone(),
-                    "localhost".to_string(),
-                    endpoint,
-                );
-                let channel = tonic_h3::H3Channel::new(connector, uri, None);
-                Ok(GreeterClient::new(channel))
-            }
-        })
-        .await?;
-        clients.push(client);
-    }
-
-    eprintln!(
-        "Connected {} H3 clients to {} (mode=rh3, threads={})",
-        opts.connections, opts.connect, opts.threads
-    );
-
-    // Benchmark (includes warmup period — stats start after warmup)
-    let warmup_duration = Duration::from_secs(opts.warmup);
-    let bench_duration = Duration::from_secs(opts.duration);
-    let total_deadline = Instant::now() + warmup_duration + bench_duration;
-    let bench_start = Instant::now() + warmup_duration;
-
-    eprintln!(
-        "Warming up for {}s, then benchmarking for {}s...",
-        opts.warmup, opts.duration
-    );
-
-    let metrics = BenchMetrics::new(opts.connections);
-
-    let mut handles = Vec::new();
-    for (conn_id, mut client) in clients.into_iter().enumerate() {
-        let m = metrics.clone();
-        let p = payload.clone();
-        let deadline = total_deadline;
-        let record_after = bench_start;
-        handles.push(tokio::spawn(async move {
-            while Instant::now() < deadline {
-                let start = Instant::now();
-                match client.say_hello(HelloRequest { name: p.clone() }).await {
-                    Ok(_) => {
-                        if start >= record_after {
-                            m.record(conn_id, start.elapsed()).await;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::trace!(conn_id, error = %e, "H3 RPC failed");
-                        if start >= record_after {
-                            m.record_error();
-                        }
-                    }
-                }
-            }
-        }));
-    }
-
-    for (i, h) in handles.into_iter().enumerate() {
-        if let Err(e) = h.await {
-            tracing::warn!(conn_id = i, error = %e, "H3 bench task failed");
-        }
-    }
-
-    // Report
-    let hist = metrics.merged_histogram().await;
-    let result = BenchResult::from_histogram(
-        &hist,
-        "rh3",
-        transport_label,
-        opts.connections,
-        opts.threads,
-        1, // request/response: one request outstanding per connection
-        opts.duration,
-        opts.payload,
-        metrics.total_errors.load(Ordering::Relaxed),
-    );
-
-    match opts.report.as_str() {
-        "json" => result.print_json(),
-        _ => result.print_text(),
-    }
-
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
@@ -446,54 +298,6 @@ pub async fn run_tcp_server(
         .add_service(GreeterServer::new(BenchGreeter))
         .serve_with_incoming_shutdown(tls_incoming, shutdown)
         .await?;
-
-    Ok(())
-}
-
-/// RDMA HTTP/3 gRPC server (`--mode rh3`): tonic-h3 over QUIC on an RDMA UDP
-/// socket.
-pub async fn run_h3_server<B>(
-    builder: B,
-    opts: &ServerOpts,
-    transport_label: &str,
-    shutdown: impl Future<Output = ()>,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    B: TransportBuilder,
-{
-    let (certs, key) = h3_common::load_certs_from_pem(&opts.cert, &opts.key);
-    let server_config = h3_common::make_server_config(&certs, key);
-    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-
-    let socket = Arc::new(RdmaUdpSocket::bind(&opts.bind, builder).expect("bind RDMA UDP socket"));
-    let bound_addr = socket.bound_addr();
-
-    let endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server_config),
-        socket,
-        runtime,
-    )?;
-
-    eprintln!(
-        "Benchmark server listening on {} (mode=rh3, transport={})",
-        bound_addr, transport_label
-    );
-
-    let acceptor = tonic_h3::quinn::H3QuinnAcceptor::new(endpoint.clone());
-    let routes = tonic::service::Routes::builder()
-        .add_service(GreeterServer::new(BenchGreeter))
-        .clone()
-        .routes();
-    tonic_h3::server::H3Router::new(routes)
-        .serve_with_shutdown(acceptor, shutdown)
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
-
-    // Close the QUIC endpoint and wait for connections to drain so the RDMA
-    // queue pairs are released cleanly before the process exits.
-    endpoint.close(0u16.into(), b"shutdown");
-    endpoint.wait_idle().await;
 
     Ok(())
 }

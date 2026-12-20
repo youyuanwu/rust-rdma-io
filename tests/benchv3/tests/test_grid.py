@@ -79,7 +79,9 @@ class TestExpand(unittest.TestCase):
     def test_stream_coordinates_explicitly_request_v3(self):
         for c in grid.expand(VCPU):
             version = c.bench_vars(10, 3).get("bench_api_version")
-            self.assertEqual(version, "v3" if c.mode in ("rh1", "rh2") else None)
+            self.assertEqual(version, "v3" if c.transport != "tcp" else None)
+            if c.scenario == "echo":
+                self.assertEqual(c.mode, "echo" if c.transport == "tcp" else "stream-echo")
 
     def test_connections_and_threads(self):
         for c in grid.expand(VCPU, scenarios=["echo"]):
@@ -132,7 +134,7 @@ class TestExpand(unittest.TestCase):
         ][0]
         v = big.bench_vars(duration=10, warmup=3)
         self.assertEqual(v["bench_ring_max_msg"], 8192)
-        self.assertEqual(v["bench_mode"], "echo")
+        self.assertEqual(v["bench_mode"], "stream-echo")
         self.assertEqual(v["bench_duration"], 10)
         self.assertEqual(v["bench_warmup"], 3)
         small = [c for c in grid.expand(VCPU, scenarios=["echo"]) if c.payload == 64][0]

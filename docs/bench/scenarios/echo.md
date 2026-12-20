@@ -1,20 +1,18 @@
-# Echo scenario (`--mode echo`)
+# Echo scenario (`stream-echo` / `echo`)
 
-The raw-transport echo benchmark: a one-message request/response echo with **no
-gRPC / TLS / HTTP-2**, isolating the transport itself. Each request is one
-`send_copy` and each response one recv completion, so latency and throughput map
-1:1 to transport behaviour. A matched raw-TCP echo (`--transport tcp`) gives an
-apples-to-apples kernel baseline, and `--in-flight N` sweeps how many requests each
-connection keeps outstanding (pipeline depth).
+Use `--mode stream-echo` with `send-recv`, `read-ring` or `credit-ring` for
+[v3 RDMA streams](../../../tests/e2e/README.md#v3-stream-benchmarks).
+Use `--mode echo --transport tcp` for the kernel baseline. Both echo bytes
+without TLS, gRPC or HTTP framing.
 
-For [v3 stream benchmarks](../../../tests/e2e/README.md#v3-stream-benchmarks),
-use `--mode stream-echo` on both sides. It pipelines fixed-size requests over
-Tokio byte streams and counts a response only after reading its full payload.
-Do not compare it with the raw message-mode numbers as if the only change were
-the stream implementation.
+`--in-flight N` bounds outstanding fixed-size requests per connection.
+A response counts only after reading the full payload. `--target-rps` sets
+an optional total offered rate split evenly across connections. Latency then
+starts at the scheduled issue time, not when the first write succeeds.
 
-Raw RDMA echo uses per-connection interrupt-armed CQs on a shared Tokio
-runtime. Historical `echo-busy` and `echo-park` results used the
+Historical RDMA `echo` measured individual v1 messages, not byte streams.
+Do not combine those measurements with current results. `echo-busy` and
+`echo-park` used the
 [retired v1 pinned pools](../../design/rdma-read-ring-busy-poll.md).
 
 ## References

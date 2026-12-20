@@ -251,8 +251,8 @@ jobs:
       - name: Run benchmark (rh2)
         run: sg libvirt -c "./tests/e2e/run_bench.sh --mode rh2"
 
-      - name: Run H3 smoke test
-        run: sg libvirt -c "./tests/e2e/run_bench.sh --mode rh3"
+      - name: Run v3 stream echo smoke test
+        run: sg libvirt -c "./tests/e2e/run_bench.sh --mode stream-echo"
 
       - name: Destroy VMs
         if: always()

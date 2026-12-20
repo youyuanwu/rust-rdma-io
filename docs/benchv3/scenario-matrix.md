@@ -29,7 +29,7 @@ on a specific VM SKU. The executor budget (`--threads`) is **always the vCPU cou
 
 ### Transport paths
 
-The RDMA [`Transport`](../design/rdma-transport-layer.md) implementations plus a kernel
+The [v3 RDMA streams](../design/rdma-io-v3/transport-migration.md) plus a kernel
 baseline. The baseline is a **path, not a uniform `--transport` value**: for `echo` it is
 `--transport tcp`; for gRPC and HTTP/1.1 it is a distinct *mode* (`tcp` / `tcp1`).
 
@@ -51,12 +51,12 @@ stack. See the shared scenario docs: [echo](../bench/scenarios/echo.md) ·
 
 | Scenario | RDMA mode | Kernel baseline | What it isolates |
 |---|---|---|---|
-| **echo** | `--mode echo --transport <rdma>` | `--mode echo --transport tcp` | Raw `Transport` data path — no gRPC/TLS/HTTP |
+| **echo** | `--mode stream-echo --transport <rdma>` | `--mode echo --transport tcp` | Fixed-size byte echo without gRPC/TLS/HTTP |
 | **gRPC** | `--mode rh2 --transport <rdma>` | `--mode tcp` | tonic over TLS 1.3 + HTTP/2 + protobuf + hyper |
 | **HTTP/1.1** | `--mode rh1 --transport <rdma>` | `--mode tcp1` | hyper `http1` + TLS, one request in flight per connection |
 
-`rh1` and `rh2` use v3 byte streams with dedicated FD queues. The fixed
-echo grid still uses the v1 message transports, not `stream-echo`.
+All RDMA paths use v3 byte streams with dedicated FD queues. Keep archived
+v1 message echo separate from new results; select `--run-id` when needed.
 
 ### Threads (fixed)
 
@@ -101,7 +101,7 @@ Fixed sizes — message-rate vs bandwidth.
 > **8 KiB on the ring transports needs matched message sizing — and the size is
 > scenario-dependent.** For `read-ring` / `credit-ring` the on-wire ring message is
 > `payload + framing`, and a payload larger than `--ring-max-msg` (default 1500 B) is
-> **truncated** (`echo`) or **fragmented** (byte-stream). So 8 KiB ring runs must raise
+> **fragmented** across writes. So 8 KiB ring runs must raise
 > `--ring-max-msg` on **both** peers:
 >
 > | Scenario | Ring message | `--ring-max-msg` at 8 KiB |

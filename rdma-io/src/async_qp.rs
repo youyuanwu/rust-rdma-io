@@ -1,4 +1,4 @@
-//! Legacy transport posting and stand-alone atomic operations.
+//! Legacy stand-alone atomic operations.
 //!
 //! Use [`crate::v3::QueuePair`] for SEND, RECV, READ and WRITE.
 
@@ -11,16 +11,15 @@ use crate::cm::CmQueuePair;
 use crate::error::from_ret;
 use crate::mr::{OwnedMemoryRegion, RemoteMr};
 use crate::wc::WorkCompletion;
-use crate::wr::{RecvWr, SendFlags, SendWr, Sge, WrOpcode};
+use crate::wr::{SendFlags, SendWr, Sge, WrOpcode};
 
 /// A CM-managed QP. Stand-alone atomics are serialized on a dedicated
-/// send CQ. Legacy transports own their CQs separately and use only
-/// the posting path.
+/// send CQ.
 pub struct AsyncQp {
     // IMPORTANT: field order = drop order. QP must die before CQs.
     qp: CmQueuePair,
-    send_cq: Option<Mutex<AsyncCq>>,
-    _recv_cq: Option<AsyncCq>,
+    send_cq: Mutex<AsyncCq>,
+    _recv_cq: AsyncCq,
 }
 
 impl AsyncQp {
@@ -28,17 +27,8 @@ impl AsyncQp {
     pub fn new(qp: CmQueuePair, send_cq: AsyncCq, recv_cq: AsyncCq) -> Self {
         Self {
             qp,
-            send_cq: Some(Mutex::new(send_cq)),
-            _recv_cq: Some(recv_cq),
-        }
-    }
-
-    /// The transport owns both queues through its completion sources.
-    pub(crate) fn new_poster(qp: CmQueuePair) -> Self {
-        Self {
-            qp,
-            send_cq: None,
-            _recv_cq: None,
+            send_cq: Mutex::new(send_cq),
+            _recv_cq: recv_cq,
         }
     }
 
@@ -56,65 +46,14 @@ impl AsyncQp {
         self.qp.to_error()
     }
 
-    // --- Post helpers (pub(crate) for use by ring transport) ---
-
-    /// Post an arbitrary send WR to the QP.
-    pub(crate) fn post_send_wr(&self, wr: &mut SendWr) -> Result<()> {
-        let mut raw = wr.build_raw();
-        let mut bad_wr: *mut ibv_send_wr = std::ptr::null_mut();
-        from_ret(unsafe { rdma_wrap_ibv_post_send(self.qp.as_raw(), &mut raw, &mut bad_wr) })
-    }
-
-    /// Post an arbitrary recv WR to the QP.
-    pub(crate) fn post_recv_wr(&self, wr: &mut RecvWr) -> Result<()> {
-        let mut raw = wr.build_raw();
-        let mut bad_wr: *mut ibv_recv_wr = std::ptr::null_mut();
-        from_ret(unsafe { rdma_wrap_ibv_post_recv(self.qp.as_raw(), &mut raw, &mut bad_wr) })
-    }
-
-    // --- Fire-and-forget post methods ---
-
-    /// Post a SEND without waiting for completion.
-    ///
-    /// Used by poll-based `AsyncWrite` which separates post from completion polling.
-    pub(crate) fn post_send_signaled(
-        &self,
-        mr: &OwnedMemoryRegion,
-        offset: usize,
-        length: usize,
-        wr_id: u64,
-    ) -> Result<()> {
-        let sge = Sge::new(
-            unsafe { (*mr.as_raw()).addr as u64 } + offset as u64,
-            length as u32,
-            mr.lkey(),
-        );
-        let mut wr = SendWr::new(wr_id, WrOpcode::Send)
-            .flags(SendFlags::SIGNALED)
-            .sg(sge);
-        self.post_send_wr(&mut wr)
-    }
-
-    /// Post a RECV buffer without waiting for completion.
-    pub(crate) fn post_recv_buffer(&self, mr: &OwnedMemoryRegion, wr_id: u64) -> Result<()> {
-        let sge = Sge::new(
-            unsafe { (*mr.as_raw()).addr as u64 },
-            mr.as_slice().len() as u32,
-            mr.lkey(),
-        );
-        let mut wr = RecvWr::new(wr_id).sg(sge);
-        self.post_recv_wr(&mut wr)
-    }
-
     async fn post_atomic(&self, wr: &mut SendWr) -> Result<WorkCompletion> {
         // Two waiters must never consume each other's completions.
-        let cq = self
-            .send_cq
-            .as_ref()
-            .expect("atomic QP owns its send CQ")
-            .lock()
-            .await;
-        self.post_send_wr(wr)?;
+        let cq = self.send_cq.lock().await;
+        {
+            let mut raw = wr.build_raw();
+            let mut bad_wr: *mut ibv_send_wr = std::ptr::null_mut();
+            from_ret(unsafe { rdma_wrap_ibv_post_send(self.qp.as_raw(), &mut raw, &mut bad_wr) })?;
+        }
         let mut wc = [WorkCompletion::default()];
         loop {
             cq.poll(&mut wc).await?;

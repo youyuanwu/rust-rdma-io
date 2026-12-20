@@ -1,6 +1,6 @@
 # rdma-io
 
-Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/linux-rdma/rdma-core) and [librdmacm](https://github.com/linux-rdma/rdma-core), with async support, [tonic](https://github.com/hyperium/tonic) gRPC integration, and [Quinn](https://github.com/quinn-rs/quinn) QUIC integration.
+Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/linux-rdma/rdma-core) and [librdmacm](https://github.com/linux-rdma/rdma-core), with async support and [tonic](https://github.com/hyperium/tonic) gRPC integration.
 
 > [!WARNING]
 > **⚠️ Experimental** — This library is under active development and is not ready for production use.
@@ -11,14 +11,14 @@ Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/lin
 ## Features
 
 - **Async RDMA networking** — Build full-duplex Rust services over Azure Guest RDMA and other libibverbs/librdmacm providers.
-- **Application transports** — Use stream-oriented I/O or reusable Send/Recv and RDMA Write transports without managing verbs directly.
-- **gRPC and QUIC integration** — Run tonic gRPC, Quinn QUIC, and tonic gRPC over HTTP/3 on RDMA transports.
+- **Application streams** — Use SEND/RECV, read-ring or credit-ring streams without managing verbs directly.
+- **gRPC integration** — Run tonic over RDMA with optional mutual TLS.
 - **Low-level control when needed** — Access safe resource wrappers and asynchronous RDMA verbs for custom protocols.
 
 Use [rdma_io::v3](docs/design/rdma-io-v3/README.md) for new async RDMA
-code. The v1 async API is being retired. Its standalone SEND, RECV, READ
-and WRITE helpers and generic byte stream have been replaced by v3 queue
-pairs, operation tickets and concrete streams. Legacy compare-and-swap and fetch-and-add remain available through
+code. The v1 message transports, generic byte stream and standalone SEND,
+RECV, READ and WRITE helpers have been replaced by v3 queue pairs, operation
+tickets and concrete streams. Legacy compare-and-swap and fetch-and-add remain available through
 `AsyncQp` until v3 supports atomics. The experimental v2 API is retired.
 
 ## Workspace Crates
@@ -27,7 +27,6 @@ pairs, operation tickets and concrete streams. Legacy compare-and-swap and fetch
 |---|---|
 | `rdma-io` | Core RDMA networking and transport APIs |
 | `rdma-io-tonic` | tonic gRPC over RDMA |
-| `rdma-io-quinn` | Quinn QUIC over RDMA |
 
 ## Quick Start
 
@@ -50,8 +49,8 @@ progress.await??;
 ```
 
 See the [stream examples](docs/design/rdma-io-v3/transport-migration.md)
-for server setup and ring protocols. Tonic uses v3; Quinn and HTTP/3
-still use v1 message transports.
+for server setup and ring protocols. Experimental Quinn and HTTP/3 support
+has been removed. We plan to revisit it when QMUX is available.
 
 ### tonic gRPC over RDMA
 
@@ -80,55 +79,6 @@ let channel = Endpoint::from_static("http://10.0.0.1:50051")
 ```
 
 See [rdma-io-tonic](rdma-io-tonic/README.md) for ring progress and mTLS.
-
-### Quinn QUIC over RDMA
-
-```rust
-use rdma_io::send_recv_transport::SendRecvConfig;
-use rdma_io_quinn::RdmaUdpSocket;
-use quinn::{Endpoint, EndpointConfig};
-
-// Server: bind RDMA socket with transport builder, create Quinn endpoint
-let server_socket = Arc::new(
-    RdmaUdpSocket::bind(&"0.0.0.0:0".parse().unwrap(), SendRecvConfig::datagram())?
-);
-let server_endpoint = Endpoint::new_with_abstract_socket(
-    EndpointConfig::default(), Some(server_config),
-    server_socket, runtime,
-)?;
-let incoming = server_endpoint.accept().await.unwrap();
-
-// Client: pre-connect RDMA, then create Quinn endpoint
-let client_socket = RdmaUdpSocket::bind(&"0.0.0.0:0".parse().unwrap(), SendRecvConfig::datagram())?;
-client_socket.connect_to(&server_addr).await?;
-let client_endpoint = Endpoint::new_with_abstract_socket(
-    EndpointConfig::default(), None,
-    Arc::new(client_socket), runtime,
-)?;
-let connection = client_endpoint.connect(server_addr, "localhost")?.await?;
-```
-
-### tonic gRPC over HTTP/3 over RDMA
-
-```rust
-use rdma_io::send_recv_transport::SendRecvConfig;
-use rdma_io_quinn::RdmaUdpSocket;
-use tonic_h3::quinn::{H3QuinnAcceptor, H3QuinnConnector};
-
-// Server: RDMA socket → Quinn endpoint → tonic-h3 acceptor
-let socket = Arc::new(RdmaUdpSocket::bind(&addr, SendRecvConfig::datagram())?);
-let endpoint = Endpoint::new_with_abstract_socket(config, Some(h3_server_config), socket, rt)?;
-let acceptor = H3QuinnAcceptor::new(endpoint);
-tonic_h3::server::H3Router::new(routes).serve(acceptor).await?;
-
-// Client: pre-connect RDMA → Quinn endpoint → H3 channel → gRPC client
-let socket = RdmaUdpSocket::bind(&addr, SendRecvConfig::datagram())?;
-socket.connect_to(&server_addr).await?;
-let endpoint = Endpoint::new_with_abstract_socket(config, None, Arc::new(socket), rt)?;
-let connector = H3QuinnConnector::new(uri.clone(), "localhost".into(), endpoint);
-let channel = tonic_h3::H3Channel::new(connector, uri);
-let client = GreeterClient::new(channel);
-```
 
 ## Prerequisites
 
@@ -198,12 +148,12 @@ Design documents and background research are in [`docs/`](docs/):
 |---|---|
 | [SafeApi.md](docs/design/SafeApi.md) | Safe API design and RAII ownership model |
 | [RdmaOperations.md](docs/design/RdmaOperations.md) | RDMA verb operations and data path patterns |
-| [rdma-transport-layer.md](docs/design/rdma-transport-layer.md) | Transport trait architecture and transport implementations |
+| [rdma-io-v3](docs/design/rdma-io-v3/README.md) | Completion-based operations, drivers and byte streams |
 | [DataPathCopies.md](docs/design/DataPathCopies.md) | Send/recv copy audit of the transport & stream interfaces, and where `Buf`/`Bytes` would help |
-| [quinn-rdma.md](docs/design/quinn-rdma.md) | Quinn QUIC over RDMA design (includes tonic-h3 integration) |
+| [quinn-rdma.md](docs/design/quinn-rdma.md) | Historical Quinn and HTTP/3 design |
 | [rdma-transport-comparison.md](docs/design/rdma-transport-comparison.md) | Three-way transport comparison (rdma-io vs msquic vs ring) |
 | [TonicRdmaVsTcpPerformance.md](docs/design/TonicRdmaVsTcpPerformance.md) | Why tonic-over-RDMA trails TCP at low concurrency (root-cause analysis) |
-| [EchoBenchmark.md](docs/design/EchoBenchmark.md) | Direct transport-level echo benchmark (`--mode echo`) design and diagrams |
+| [EchoBenchmark.md](docs/design/EchoBenchmark.md) | Historical v1 message echo benchmark |
 | [Testing.md](docs/design/Testing.md) | Test strategy and provider compatibility matrix |
 | [RingBufferStream.md](docs/design/RingBufferStream.md) | Ring buffer stream design (RDMA Write alternative) |
 | [Bindings.md](docs/design/Bindings.md) | Build-time FFI binding generation with bindgen |
@@ -211,7 +161,7 @@ Design documents and background research are in [`docs/`](docs/):
 | [msquic-rdma.md](docs/background/msquic-rdma.md) | msquic RDMA transport architecture analysis |
 | [bench/scenarios/grpc.md](docs/bench/scenarios/grpc.md) | gRPC-over-RDMA (`rh2`) vs TCP benchmark scenario + results |
 | [bench/scenarios/h1.md](docs/bench/scenarios/h1.md) | HTTP/1.1 (`rh1`/`tcp1`) benchmark scenario + results |
-| [bench/scenarios/echo.md](docs/bench/scenarios/echo.md) | Direct-transport (`--mode echo`) benchmark scenario + results |
+| [bench/scenarios/echo.md](docs/bench/scenarios/echo.md) | V3 stream echo vs TCP |
 | [benchv3/README.md](docs/benchv3/README.md) | Fixed-workload benchmark framework (v3) — comparable, reproducible RDMA-vs-TCP grid |
 
 ## CI

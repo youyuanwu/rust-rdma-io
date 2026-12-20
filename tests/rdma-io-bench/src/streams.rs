@@ -41,12 +41,14 @@ impl ApiVersion {
         version: Option<Self>,
         mode: &str,
         transport: &str,
-        require_mw: bool,
         size: usize,
         queue: usize,
         completion: Option<FdMode>,
     ) -> BenchResult {
         if !matches!(mode, "rh1" | "rh2" | "stream-echo") {
+            if mode == "echo" && transport != "tcp" {
+                return Err("raw RDMA echo was retired; use --mode stream-echo".into());
+            }
             if version.is_some() || completion.is_some() {
                 return Err(
                     "--api-version and --completion-mode require rh1, rh2 or stream-echo".into(),
@@ -56,9 +58,6 @@ impl ApiVersion {
         }
         if !matches!(transport, "send-recv" | "read-ring" | "credit-ring") {
             return Err("v3 streams require an RDMA transport".into());
-        }
-        if require_mw {
-            return Err("--require-mw is not supported by v3 streams".into());
         }
         if transport != "send-recv" && !(1..=65535).contains(&size) {
             return Err("v3 rings require --ring-max-msg in 1..=65535".into());
@@ -428,16 +427,7 @@ mod tests {
     #[test]
     fn reject_inapplicable_or_invalid_fd_budgets() {
         assert!(
-            ApiVersion::validate(
-                None,
-                "echo",
-                "send-recv",
-                false,
-                1500,
-                0,
-                Some(FdMode::SharedFd)
-            )
-            .is_err()
+            ApiVersion::validate(None, "echo", "tcp", 1500, 0, Some(FdMode::SharedFd)).is_err()
         );
         for n in [0, i32::MAX as usize / 8 + 1, usize::MAX] {
             assert!(FdMode::SharedFd.driver_mode("send-recv", n, 1, 0).is_err());
@@ -480,7 +470,7 @@ mod tests {
     #[test]
     fn reject_invalid_v3_ring_settings_before_listening() {
         let check = |transport, size, queue| {
-            ApiVersion::validate(None, "rh2", transport, false, size, queue, None)
+            ApiVersion::validate(None, "rh2", transport, size, queue, None)
         };
         for depth in [1, 2] {
             assert!(check("read-ring", 1500, depth).is_err());

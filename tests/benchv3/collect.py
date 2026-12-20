@@ -93,8 +93,7 @@ def settings(overrides):
             minimum = 1 if key in ("duration", "repeats", "ring_max_msg", "patience") else 0
             cfg[key] = positive(cfg[key], key, minimum)
     cfg["adaptive"] = boolean(cfg["adaptive"], "adaptive")
-    streams = "api_versions" in cfg or any(s in grid.FRAMED_SCENARIOS for s in cfg["scenarios"])
-    if streams and "credit-ring" in cfg["transports"] and cfg["ring_queue_depth"] > 7:
+    if "credit-ring" in cfg["transports"] and cfg["ring_queue_depth"] > 7:
         raise ValueError("v3 credit-ring supports ring_queue_depth <= 7")
     if cfg["reboot"] not in ("never", "sweep", "each"):
         raise ValueError("reboot must be never, sweep or each")
@@ -154,11 +153,9 @@ def plan(cfg, hosts):
                             if path.transport in grid.RING_TRANSPORTS:
                                 size = payload + (1024 if scenario in grid.FRAMED_SCENARIOS else 0)
                                 size = cfg.get("ring_max_msg", max(1500, size))
-                                if size > 16384 or (scenario == "echo" and size < payload):
+                                if size > 16384:
                                     raise ValueError(f"unsafe ring size {size} for {scenario} payload {payload}")
                                 point.update(ring_max_msg=size, ring_queue_depth=cfg["ring_queue_depth"])
-                            if "api_versions" in cfg and scenario == "echo" and path.transport != "tcp":
-                                point["mode"] = "stream-echo"
                             if point["mode"] in grid.STREAM_MODES:
                                 point["api_version"] = "v3"
                                 if path.transport == "credit-ring":
@@ -182,16 +179,16 @@ def legacy_points(kind, args):
             yield dict(mode=mode, transport=transport, connections=count, threads=threads,
                        duration=duration, payload=payload)
         return
-    first, second, cpus, duration, payload, mw, _, _, depth = args
+    first, second, cpus, duration, payload, _, _, depth = args
     shared = dict(connections=cpus, threads=cpus, duration=duration, payload=payload)
     if kind == "echo":
         for transport, value in itertools.product(first.split(), second.split()):
-            yield dict(shared, mode="echo", transport=transport, in_flight=value,
-                       mw_fallback=mw, ring_queue_depth=depth)
+            mode = "echo" if transport == "tcp" else "stream-echo"
+            yield dict(shared, mode=mode, transport=transport, in_flight=value, ring_queue_depth=depth)
     else:
         for mode in first.split():
-            for transport in (["tcp"] if mode == "tcp" else second.split()):
-                yield dict(shared, mode=mode, transport=transport, in_flight=depth, require_mw=mw)
+            for transport in (["tcp"] if mode in ("tcp", "tcp1") else second.split()):
+                yield dict(shared, mode=mode, transport=transport, in_flight=depth)
 
 
 def legacy(args):
@@ -202,8 +199,8 @@ def legacy(args):
         raise ValueError("empty matrix")
     if output:
         output.mkdir(parents=True, exist_ok=True)
-    settle = 0 if shell else positive(args.options[6], "settle", 0)
-    reboot = not shell and args.options[7] == "true"
+    settle = 0 if shell else positive(args.options[5], "settle", 0)
+    reboot = not shell and boolean(args.options[6], "reboot_between")
     launcher = run_matrix.ansible_launcher(args.inventory, run_matrix.DEFAULT_PLAYBOOK)
     failures = []
     for i, point in enumerate(points):

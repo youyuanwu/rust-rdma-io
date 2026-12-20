@@ -15,7 +15,7 @@
   hosts: vm1
   gather_facts: false
   vars:
-    # Allow setup time per connection (notably for HTTP/3 on MANA).
+    # Allow setup time per connection.
     client_timeout: "{{ (bench_duration | default(10) | int) + (bench_warmup | default(5) | int) + 30 + (bench_connections | default(1) | int) }}"
     stream_suffix: "{{ ('-' ~ bench_api_version if bench_api_version is defined else '') ~ ('-' ~ bench_completion_mode if bench_completion_mode is defined else '') }}"
     stream_args: >-
@@ -23,13 +23,19 @@
       {{ '--api-version ' ~ (bench_api_version | quote) if bench_api_version is defined else '' }}
       {{ '--completion-mode ' ~ (bench_completion_mode | quote) if bench_completion_mode is defined else '' }}
       --transport {{ bench_transport | default('send-recv') | quote }}
-      {{ '--require-mw' if (bench_require_mw | default(false) | bool) else '' }}
       --connections {{ bench_connections | default(1) | quote }}
       --in-flight {{ bench_in_flight | default(1) | quote }}
       --ring-max-msg {{ bench_ring_max_msg | default(1500) | quote }}
       --ring-queue-depth {{ bench_ring_queue_depth | default(0) | quote }}
       --cert ~/certs/cert.pem --key ~/certs/key.pem
   tasks:
+    - name: Reject retired transports and memory window options
+      ansible.builtin.assert:
+        that:
+          - bench_mode | default('rh2') in ['rh1', 'rh2', 'stream-echo', 'echo', 'tcp', 'tcp1']
+          - bench_mode | default('rh2') != 'echo' or bench_transport | default('send-recv') == 'tcp'
+          - bench_require_mw is undefined and bench_mw_fallback is undefined
+
     - name: Require a v3 stream for explicit API or FD selection
       ansible.builtin.assert:
         that:

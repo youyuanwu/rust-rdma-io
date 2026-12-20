@@ -144,6 +144,9 @@ def load_records(results_dir: str, run_id: Optional[str] = None) -> List[Record]
         if run_id is not None and rec.run_id != run_id:
             continue
         records.append(rec)
+    modes = {r.mode for r in records if r.scenario == "echo" and r.transport != "tcp"}
+    if "stream-echo" in modes and len(modes) > 1:
+        raise ValueError("cannot mix raw and stream RDMA echo results; select a single --run-id")
     return records
 
 
@@ -485,7 +488,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    records = load_records(args.results_dir, run_id=args.run_id)
+    try:
+        records = load_records(args.results_dir, run_id=args.run_id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     if args.loaded_latency or args.matched_throughput:
         if not args.scenario or args.payload is None or not args.rate:

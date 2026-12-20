@@ -173,7 +173,7 @@ def report(directory: Path):
         for repeat in range(1, config["settings"]["repeats"] + 1):
             sample = f"{index:05d}-{repeat}"
             r = read_sample(directory / "results" / f"{sample}.json", point)
-            scenario = "echo" if r["mode"] == "stream-echo" else grid.scenario_of(r["mode"], r["transport"])
+            scenario = grid.scenario_of(r["mode"], r["transport"])
             cpu = r.get("cpu_seconds")
             row = dict(sample=sample, scenario=scenario, mode=r["mode"], transport=r["transport"],
                        connections=r["connections"], threads=r["threads"], in_flight=r["in_flight"],

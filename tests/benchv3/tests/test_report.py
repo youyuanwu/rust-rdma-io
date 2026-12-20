@@ -248,6 +248,16 @@ class TestReport(unittest.TestCase):
         sr = [ln for ln in out.splitlines() if ln.startswith("| `send-recv`")][0]
         self.assertTrue(sr.rstrip().endswith("`n/a` |"))  # errors cell is n/a, not 0
 
+    def test_archived_raw_echo_cannot_overwrite_stream_echo(self):
+        for mode in ("stream-echo", "echo"):
+            meta = _meta("echo", "send-recv", mode, "send-recv", 1, 64, 64, 64, 64)
+            meta["run_id"] = mode
+            self._write(mode, _result(mode, "send-recv", 64, 64, 64, 64), meta)
+        with self.assertRaisesRegex(ValueError, "cannot mix"):
+            report.load_records(self.tmp)
+        records = report.load_records(self.tmp, run_id="stream-echo")
+        self.assertEqual([r.mode for r in records], ["stream-echo"])
+
     def test_run_id_scoping(self):
         # Two runs at the same coordinate; --run-id keeps them apart.
         self._write("a", _result("echo", "send-recv", 64, 64, 64, 64, rps=100.0),

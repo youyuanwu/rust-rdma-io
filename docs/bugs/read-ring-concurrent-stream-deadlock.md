@@ -66,7 +66,7 @@ Six transport/stream changes landed on top of the original fix A:
    completed never woke. That is the lost-wakeup behind the sustained-load
    stall. `send_copy` is now monotonic: it only ever *posts* work, never reaps.
    Guarded by
-   [`read_ring_send_copy_must_not_reap_send_cq`](../../rdma-io-tests/tests/read_ring_transport_tests.rs),
+   [`read_ring_send_copy_must_not_reap_send_cq`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/read_ring_transport_tests.rs),
    a deterministic invariant test (asserts `send_copy` never decreases
    `sends_in_flight()`) that failed on the old code and passes after the fix.
 5. **Write-blocked recv drain registers the recv waker (closes a lost-wakeup
@@ -98,7 +98,7 @@ Six transport/stream changes landed on top of the original fix A:
    it). The earlier belief that this was "liveness only, not a cure" was
    disproved by the reboot-clean A/B (5/5 pass vs 3/3 wedge). Guarded by the
    deterministic mechanism test
-   [`read_ring_doorbell_blocked_posts_read_heartbeat`](../../rdma-io-tests/tests/read_ring_transport_tests.rs)
+   [`read_ring_doorbell_blocked_posts_read_heartbeat`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/read_ring_transport_tests.rs)
    (a doorbell-blocked `send_copy` must leave a Read in flight).
 
 The fixes landed incrementally: changes 4–5 removed *lost-wakeup* stalls (a
@@ -267,7 +267,7 @@ stream depth caps throughput without guaranteeing deadlock-freedom.
 
 **Tests.**
 - `read_ring_write_completion_coupled_to_peer_read`
-  ([read_ring_transport_tests.rs](../../rdma-io-tests/tests/read_ring_transport_tests.rs))
+  ([read_ring_transport_tests.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/read_ring_transport_tests.rs))
   — transport-level characterization of the coupling fix A works around. It still
   reproduces the exact freeze signature (44 sends pinned until the peer reads) and
   documents *why* the stream-layer release is needed; the transport itself is
@@ -545,7 +545,7 @@ A test could not paper over the transport lost-wakeup, so the blast was left
 unchanged and the fix went into the transport: `send_copy` no longer polls the
 send CQ (see Status change 4), making `poll_send_completion` the sole owner. The
 deterministic guard
-[`read_ring_send_copy_must_not_reap_send_cq`](../../rdma-io-tests/tests/read_ring_transport_tests.rs)
+[`read_ring_send_copy_must_not_reap_send_cq`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/read_ring_transport_tests.rs)
 locks in the invariant (`send_copy` must never decrease `sends_in_flight()`), and
 `pipelined_transfer_read_ring` is now green (20/20 on MANA). This fixed the
 unidirectional stall; the *bidirectional* gRPC deadlock at `in_flight > 1` was a

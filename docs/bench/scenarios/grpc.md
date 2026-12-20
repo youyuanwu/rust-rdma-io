@@ -9,7 +9,6 @@ adds on top of the transport, not the raw transport (for that see the
 
 - **`rh2`** — gRPC / HTTP-2 over one of the RDMA transports (`send-recv` /
   `read-ring` / `credit-ring`); v3 rings use MR keys.
-- **`rh3`** — the QUIC / HTTP-3 variant (quinn over `RdmaUdpSocket`).
 - **`tcp`** — the kernel-socket baseline (same tonic + TLS stack).
 
 HTTP/2 multiplexes many concurrent RPCs over one connection, so both

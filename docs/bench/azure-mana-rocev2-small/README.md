@@ -76,6 +76,6 @@ The [retired v1 busy pool](../../design/rdma-read-ring-busy-poll.md) reserved on
 connection's flush capacity. At these depths its send CQ needs
 `(connections + 1) * (2 * in_flight + 3)` entries on one worker. At depth 512
 the rings register 1,024 doorbells per connection **in addition to** the ring
-buffers. See [read-ring](../../../rdma-io/src/read_ring_transport.rs),
-[credit-ring](../../../rdma-io/src/credit_ring_transport.rs) and the
+buffers. See [read-ring](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs),
+[credit-ring](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/credit_ring_transport.rs) and the
 [send-recv client](../../../tests/rdma-io-bench/src/client.rs).

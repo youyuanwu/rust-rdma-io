@@ -312,20 +312,6 @@ pub mod test_helpers {
             .expect("listener bind failed")
     }
 
-    /// Connect a [`TransportBuilder`] client to `addr`, retrying on `EADDRINUSE`.
-    ///
-    /// The client side also allocates a local RDMA CM port, so it is subject
-    /// to the same siw async port-release race as the listener bind. Retries
-    /// up to 5 times with backoff.
-    pub async fn connect_with_retry<B>(builder: &B, addr: &SocketAddr) -> B::Transport
-    where
-        B: rdma_io::transport::TransportBuilder,
-    {
-        retry_addr_in_use("connect", || builder.connect(addr))
-            .await
-            .expect("connect failed")
-    }
-
     /// Create an [`AsyncCmId`] client, resolve address+route, retrying on
     /// `EADDRINUSE`.
     ///
@@ -419,69 +405,6 @@ pub mod test_helpers {
             }
         }
         panic!("client resolve_addr failed after 5 attempts: {last_err:?}");
-    }
-
-    /// Bind an [`RdmaUdpSocket`](rdma_io_quinn::RdmaUdpSocket) to `0.0.0.0:0`,
-    /// retrying on `EADDRINUSE`.
-    ///
-    /// Same siw async port-release race as [`bind_listener_with_retry`], but
-    /// for the Quinn abstract-socket layer.
-    pub async fn bind_socket_with_retry<B>(
-        builder: B,
-        label: &str,
-    ) -> rdma_io_quinn::RdmaUdpSocket<B>
-    where
-        B: rdma_io::transport::TransportBuilder,
-    {
-        let addr = bind_addr();
-        let mut last_err = None;
-        for attempt in 0u64..5 {
-            match rdma_io_quinn::RdmaUdpSocket::bind(&addr, builder.clone()) {
-                Ok(s) => return s,
-                Err(e) => {
-                    if is_addr_in_use(&e) && attempt < 4 {
-                        tracing::warn!("{label} bind attempt {attempt} EADDRINUSE, retrying...");
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1)))
-                            .await;
-                        last_err = Some(e);
-                        continue;
-                    }
-                    panic!("{label} bind failed: {e}");
-                }
-            }
-        }
-        panic!("{label} bind failed after 5 attempts: {last_err:?}");
-    }
-
-    /// Pre-connect an [`RdmaUdpSocket`](rdma_io_quinn::RdmaUdpSocket) to a peer,
-    /// retrying on `EADDRINUSE`.
-    ///
-    /// `connect_to` allocates the client's local CM port, so it is subject to
-    /// the same siw async port-release race as the listener bind.
-    pub async fn connect_socket_with_retry<B>(
-        socket: &rdma_io_quinn::RdmaUdpSocket<B>,
-        addr: &SocketAddr,
-        label: &str,
-    ) where
-        B: rdma_io::transport::TransportBuilder,
-    {
-        let mut last_err = None;
-        for attempt in 0u64..5 {
-            match socket.connect_to(addr).await {
-                Ok(()) => return,
-                Err(e) => {
-                    if is_addr_in_use(&e) && attempt < 4 {
-                        tracing::warn!("{label} connect attempt {attempt} EADDRINUSE, retrying...");
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1)))
-                            .await;
-                        last_err = Some(e);
-                        continue;
-                    }
-                    panic!("{label} pre-connect failed: {e}");
-                }
-            }
-        }
-        panic!("{label} connect failed after 5 attempts: {last_err:?}");
     }
 }
 

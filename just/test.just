@@ -182,7 +182,7 @@ test-remote *ARGS: inventory
     ansible-playbook -i {{quote(INVENTORY)}} {{UNIT_TEST_PLAYBOOK}} "${extra[@]}"
 
 # Run the gRPC-over-RDMA benchmark between the VMs (uses existing inventory if present).
-# Override any tunable, e.g.: just run-bench mode=rh3 transport=read-ring connections=16 threads=16
+# Override any tunable, e.g.: just run-bench mode=rh2 transport=read-ring connections=16 threads=16
 # Debugging: add `save_logs=true` (optionally `rust_log="rdma_io_bench=trace,rdma_io=debug"`)
 # to keep the client/server RUST_LOG output under build/bench/ for one run.
 run-bench *ARGS: inventory
@@ -203,29 +203,19 @@ bench-local *ARGS: build-bench
     @python3 {{quote(RDMA_ROOT / "tests/benchv3/local.py")}} --output {{quote(BENCH_OUT)}} "$@"
 
 # Compare modes and transports. `cpus` sets both connections and worker threads.
-# TCP runs once regardless of transport. `in_flight` applies to rh2 and tcp, not rh3.
+# TCP runs once regardless of transport.
 # Between runs, wait `settle` seconds or reboot both VMs with `reboot_between=true`.
 # Example: just bench-matrix "rh2 tcp" "read-ring" 1
 [positional-arguments]
-bench-matrix modes="rh2 rh3 tcp" transports="send-recv read-ring credit-ring" cpus="8" duration="10" payload="64" require_mw="false" settle="15" reboot_between="false" in_flight="1": inventory
+bench-matrix modes="rh2 tcp" transports="send-recv read-ring credit-ring" cpus="8" duration="10" payload="64" settle="15" reboot_between="false" in_flight="1": inventory
     @python3 {{quote(COLLECTOR)}} --inventory {{quote(INVENTORY)}} --output {{quote(BENCH_OUT)}} --legacy bench "$@"
 
-# Sweep the direct transport-level echo benchmark (`--mode echo`) across
-# transports x in-flight depths. Unlike bench-matrix, `tcp` here is a *transport*
-# (raw-TCP echo baseline), not a mode — it runs once per in-flight value alongside
-# the raw RDMA transports. This bypasses tonic/TLS/gRPC entirely, so the numbers
-# reflect the transport itself (see docs/design/EchoBenchmark.md). `--in-flight N`
-# controls how many requests each connection keeps outstanding, so sweeping it
-# shows how pipelining depth affects raw throughput/latency.
-# Parameters are positional: transports in_flights cpus duration payload mw_fallback settle reboot_between.
-# mw_fallback=true makes the ring transports use the MR rkey instead of a Type-2
-# Memory Window (required on Azure MANA NICs). `settle`/`reboot_between` behave as
-# in bench-matrix (pause vs power-cycle the NIC between combos).
+# Sweep v3 stream-echo alongside the TCP echo baseline across pipeline depths.
 # Examples:
 #   just echo-matrix                                   # default sweep at 8x8
 #   just echo-matrix "send-recv tcp" "1 8 32" 8 10 1024
 [positional-arguments]
-echo-matrix transports="send-recv read-ring credit-ring tcp" in_flights="1 4 16 64" cpus="8" duration="10" payload="64" mw_fallback="true" settle="15" reboot_between="false" ring_queue_depth="0": inventory
+echo-matrix transports="send-recv read-ring credit-ring tcp" in_flights="1 4 16 64" cpus="8" duration="10" payload="64" settle="15" reboot_between="false" ring_queue_depth="0": inventory
     @python3 {{quote(COLLECTOR)}} --inventory {{quote(INVENTORY)}} --output {{quote(BENCH_OUT)}} --legacy echo "$@"
 
 # Summarize flat results with charts, or regenerate a collection's CSV and Markdown.

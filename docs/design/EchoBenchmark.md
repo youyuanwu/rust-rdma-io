@@ -1,6 +1,8 @@
 # Direct Transport Echo Benchmark (`--mode echo`)
 
-**Status**: ✅ Implemented — [`tests/rdma-io-bench/src/echo.rs`](../../tests/rdma-io-bench/src/echo.rs)
+**Status**: Historical v1 [implementation](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/tests/rdma-io-bench/src/echo.rs).
+For current runs see [v3 stream echo](../bench/scenarios/echo.md).
+
 **Purpose**: Measure raw transport request/response performance without the tonic/gRPC stack.
 
 ## 1. Motivation
@@ -27,7 +29,7 @@ each connection keeps outstanding so pipelining depth can be swept directly.
 
 ## 2. Where it sits in the stack
 
-`echo` is generic over the [`Transport`](../../rdma-io/src/transport.rs) trait, so
+`echo` is generic over the [`Transport`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/transport.rs) trait, so
 one implementation covers all three RDMA transports plus a raw-TCP baseline.
 
 ```mermaid

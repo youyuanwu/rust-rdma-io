@@ -265,7 +265,7 @@ impl AsyncCmId {
 
     /// Decompose into the inner `EventChannel` and `CmId`.
     ///
-    /// Used when transferring ownership to a message transport.
+    /// Used when transferring ownership of both CM resources.
     pub fn into_parts(self) -> (EventChannel, CmId) {
         let mut this = ManuallyDrop::new(self);
         unsafe {

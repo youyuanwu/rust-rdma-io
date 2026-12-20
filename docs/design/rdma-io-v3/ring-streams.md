@@ -185,9 +185,9 @@ slots alone does not bound the number of bytes in a variable-size ring.
 
 ## Read-ring fast path
 
-Retain the existing [write admission and heartbeat](../../../rdma-io/src/read_ring_transport.rs#L1372),
-[proactive refresh](../../../rdma-io/src/read_ring_transport.rs#L1498) and
-[early doorbell repost](../../../rdma-io/src/read_ring_transport.rs#L1680).
+Retain the existing [write admission and heartbeat](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs#L1372),
+[proactive refresh](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs#L1498) and
+[early doorbell repost](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs#L1680).
 The 32-byte token advertises the writable payload ring and separate
 read-only head. Only the sender reads the head; it never reads payloads.
 

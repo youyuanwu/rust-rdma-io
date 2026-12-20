@@ -9,7 +9,6 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::task::{Context, Poll};
 
 use rdma_io_sys::*;
 
@@ -37,25 +36,6 @@ pub trait CqNotifier: Send + Sync {
     /// Returns when the fd has data (a CQ event notification).
     /// The caller must then drain all events and re-arm.
     fn readable(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
-
-    /// Poll-based readiness check for the comp_channel fd.
-    ///
-    /// Returns `Ready(Ok(()))` when the fd is (or was recently) readable.
-    /// The caller must drain all events from the comp_channel to avoid
-    /// lost wakeups with edge-triggered epoll.
-    fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-}
-
-/// State for poll-based CQ completion drain.
-///
-/// Tracks position in the drain-after-arm loop for `poll_completions()`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum CqPollState {
-    /// Start a fresh drain-after-arm cycle.
-    #[default]
-    Idle,
-    /// CQ was armed and polled empty; waiting for fd readiness.
-    WaitingFd,
 }
 
 /// Async completion queue poller.
@@ -137,63 +117,9 @@ impl AsyncCq {
         &self.cq
     }
 
-    /// Poll-based completion drain using the drain-after-arm pattern.
-    ///
-    /// External `state` tracks where we are in the arm → drain → wait loop.
-    /// Used by `AsyncRead`/`AsyncWrite` trait impls that need `Poll`-based APIs.
-    ///
-    /// # Edge-triggered safety
-    ///
-    /// After `poll_readable` returns Ready (which clears tokio's readiness
-    /// flag), we drain ALL events from the comp_channel. This ensures
-    /// EPOLLET correctly fires for the next new event.
-    pub fn poll_completions(
-        &self,
-        cx: &mut Context<'_>,
-        state: &mut CqPollState,
-        wc_buf: &mut [WorkCompletion],
-    ) -> Poll<Result<usize>> {
-        loop {
-            if *state == CqPollState::WaitingFd {
-                match self.notifier.poll_readable(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(crate::Error::Verbs(e))),
-                    Poll::Ready(Ok(())) => {
-                        // Drain ALL comp_channel events to stay safe with EPOLLET.
-                        // poll_readable cleared tokio's readiness flag, so we must
-                        // empty the fd completely — any leftover event won't trigger
-                        // a new edge and would be lost.
-                        self.drain_channel_events()?;
-                        *state = CqPollState::Idle;
-                    }
-                }
-            }
-
-            // Arm + drain
-            self.cq.req_notify(false)?;
-            let n = self.cq.poll(wc_buf)?;
-            if n > 0 {
-                return Poll::Ready(Ok(n));
-            }
-
-            // No completions — wait for fd
-            match self.notifier.poll_readable(cx) {
-                Poll::Pending => {
-                    *state = CqPollState::WaitingFd;
-                    return Poll::Pending;
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(crate::Error::Verbs(e))),
-                Poll::Ready(Ok(())) => {
-                    self.drain_channel_events()?;
-                    // Loop back to arm+drain
-                }
-            }
-        }
-    }
-
     /// Drain all pending events from the comp_channel.
     ///
-    /// Required after `poll_readable` (which clears tokio's edge-triggered
+    /// Required after `readable` (which clears tokio's edge-triggered
     /// readiness flag) to ensure the fd is truly empty. Any leftover event
     /// would not trigger a new EPOLLET notification.
     fn drain_channel_events(&self) -> Result<()> {

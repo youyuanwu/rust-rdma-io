@@ -1,6 +1,10 @@
 # Quinn over RDMA — Design Document
 
-**Status:** Implemented  
+**Status:** Historical. The experimental Quinn crate, HTTP/3 tests and `rh3`
+benchmark were removed with the v1 message transports. Revisit integration
+when QMUX is available. The paths below refer to the
+[pre-retirement tree](https://github.com/youyuanwu/rust-rdma-io/tree/9ef75ae971fb912b1fb0bf634df85c1bc03b1806).
+
 **Date:** 2026-03-14  
 **Crate:** `rdma-io-quinn`  
 **Source:** `rdma-io-quinn/src/lib.rs`  

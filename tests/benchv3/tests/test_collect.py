@@ -93,7 +93,7 @@ class CollectionTests(unittest.TestCase):
     def test_asymmetric_smt_pair_and_framing(self):
         points = list(collect.plan(collect.settings({"connections": "2,16"}), HOSTS))
         for p in points:
-            if p["mode"] in ("rh1", "rh2"):
+            if p["transport"] != "tcp":
                 self.assertEqual(p["api_version"], "v3")
             else:
                 self.assertNotIn("api_version", p)
@@ -102,9 +102,9 @@ class CollectionTests(unittest.TestCase):
             if p["mode"].startswith(("rh1", "tcp1")):
                 self.assertEqual(p["in_flight"], 1)
             if p["payload"] == 8192 and "ring" in p["transport"]:
-                self.assertEqual(p["ring_max_msg"], 8192 if p["mode"] == "echo" else 9216)
+                self.assertEqual(p["ring_max_msg"], 8192 if p["mode"] == "stream-echo" else 9216)
         self.assertEqual({p["mode"] for p in points if p["transport"] == "read-ring"},
-                         {"echo", "rh2", "rh1"})
+                         {"stream-echo", "rh2", "rh1"})
 
     def test_only_v3_streams_and_single_tcp_reference(self):
         cfg = collect.settings(dict(api_versions="v3", connections=2, in_flight=4,
@@ -154,7 +154,7 @@ class CollectionTests(unittest.TestCase):
                          {(1, 1), (1, 4), (3, 1), (3, 4)})
         self.assertFalse(cfg["adaptive"])
         for bad in ({"repeats": 0}, {"typo": "x"}, {"transports": "invalid"},
-                    {"reboot": "yes"}, {"payload": 8192, "ring_max_msg": 1500}):
+                    {"reboot": "yes"}, {"payload": 8192, "ring_max_msg": 16385}):
             with self.assertRaises(ValueError):
                 list(collect.plan(collect.settings(bad), HOSTS))
 
@@ -172,8 +172,8 @@ class CollectionTests(unittest.TestCase):
 
     def test_legacy_matrices_preserve_order_controls_and_failure_status(self):
         args = Mock(legacy="bench", inventory="hosts", output=self.root,
-                    options=["rh2 rh3 tcp", "read-ring send-recv", "2", "3", "64",
-                             "false", "15", "false", "4"])
+                    options=["rh2 stream-echo tcp", "read-ring send-recv", "2", "3", "64",
+                             "15", "false", "4"])
         launcher = Mock(side_effect=[1, 0, 0, 0, 0])
         with patch.object(collect.run_matrix, "ansible_launcher", return_value=launcher), \
                 patch.object(collect.time, "sleep") as sleep:
@@ -182,18 +182,19 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(sleep.call_count, 4)
         cases = [json.loads(call.args[0][0]) for call in launcher.call_args_list]
         self.assertEqual([(p["bench_mode"], p["bench_transport"]) for p in cases],
-                         [("rh2", "read-ring"), ("rh2", "send-recv"), ("rh3", "read-ring"),
-                          ("rh3", "send-recv"), ("tcp", "tcp")])
+                         [("rh2", "read-ring"), ("rh2", "send-recv"), ("stream-echo", "read-ring"),
+                          ("stream-echo", "send-recv"), ("tcp", "tcp")])
         self.assertEqual(cases[-1], dict(bench_out_dir=str(self.root), bench_mode="tcp",
                          bench_transport="tcp", bench_threads="2", bench_connections="2",
-                         bench_duration="3", bench_payload="64", bench_require_mw="false",
+                         bench_duration="3", bench_payload="64",
                          bench_in_flight="4"))
         echo = list(collect.legacy_points("echo", ["tcp read-ring", "1 4", "1", "3",
-                                                   "64", "true", "0", "false", "128"]))
+                                                   "64", "0", "false", "128"]))
         self.assertEqual(len(echo), 4)
-        self.assertEqual(echo[-1], dict(mode="echo", transport="read-ring", in_flight="4",
+        self.assertEqual(echo[0]["mode"], "echo")
+        self.assertEqual(echo[-1], dict(mode="stream-echo", transport="read-ring", in_flight="4",
                          connections="1", threads="1", duration="3", payload="64",
-                         mw_fallback="true", ring_queue_depth="128"))
+                         ring_queue_depth="128"))
         shell = list(collect.legacy_points("shell", ["rh2", "read-ring", "1 4", "1 2", "5", "64"]))
         self.assertEqual([(p["connections"], p["threads"]) for p in shell],
                          [("1", "1"), ("1", "2"), ("4", "1"), ("4", "2")])

@@ -1,8 +1,7 @@
 //! Shared plumbing for the protocol benchmark modes (`grpc`, `h1`).
 //!
 //! Holds the option bundles the client/server binaries build from their CLI
-//! args and hand to the per-protocol modules, plus the connection-retry helper
-//! and the RDMA setup-error hint used across those modules.
+//! args and hand to the per-protocol modules, plus the connection-retry helper.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,7 +19,7 @@ pub struct ClientOpts {
     pub connect: SocketAddr,
     pub connections: usize,
     pub threads: usize,
-    /// Concurrent in-flight RPCs per connection (h2/h3). HTTP/1.1 has no
+    /// Concurrent in-flight RPCs per connection (h2). HTTP/1.1 has no
     /// multiplexing and treats this as 1.
     pub in_flight: usize,
     pub warmup: u64,
@@ -44,22 +43,6 @@ pub struct ServerOpts {
     pub completion_mode: crate::streams::FdMode,
     pub cert: PathBuf,
     pub key: PathBuf,
-}
-
-/// Wrap an RDMA setup error with a hint when a ring transport hits EINVAL,
-/// which on Azure NICs means Memory Windows are unsupported (`max_mw=0`).
-pub fn transport_setup_error(transport: &str, err: rdma_io::Error) -> Box<dyn std::error::Error> {
-    if transport != "send-recv" {
-        format!(
-            "transport '{transport}' failed during RDMA setup: {err}\n\
-             hint: read-ring and credit-ring auto-detect Memory Window support and \
-             fall back to the MR rkey on NICs that report max_mw=0 (e.g. Azure MANA). \
-             If you passed --require-mw on such a NIC, drop it to allow the fallback."
-        )
-        .into()
-    } else {
-        format!("transport '{transport}' failed during RDMA setup: {err}").into()
-    }
 }
 
 /// Establish one connection with bounded retries and backoff.

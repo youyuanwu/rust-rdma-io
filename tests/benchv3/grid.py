@@ -13,7 +13,7 @@ are a fixed pair. Nothing is tuned per run — see ``docs/benchv3/scenario-matri
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 # --- Fixed grid axes (docs/benchv3/scenario-matrix.md) ----------------------
@@ -30,8 +30,7 @@ PAYLOADS: Tuple[int, ...] = (64, 8192)
 
 #: Payload that triggers the ring message-size bump on ring transports.
 LARGE_PAYLOAD: int = 8192
-#: Ring message size for a large *raw* payload (echo): the ring message is exactly
-#: the payload bytes, so the payload itself is the required size.
+#: Size the unframed echo path to avoid fragmenting a large request.
 RING_MAX_MSG_LARGE: int = 8192
 #: Ring message size for a large *framed* payload (gRPC / HTTP-1.1): the on-wire
 #: message is ``payload + framing`` — gRPC adds protobuf + gRPC-prefix + HTTP/2
@@ -68,11 +67,11 @@ class Path:
 # Keep historical modes in their original row order for archived reports only.
 _ALL_PATHS: Tuple[Path, ...] = (
     # echo
-    Path("echo", "send-recv", "echo", "send-recv"),
-    Path("echo", "read-ring (arm-park)", "echo", "read-ring"),
+    Path("echo", "send-recv", "stream-echo", "send-recv"),
+    Path("echo", "read-ring (arm-park)", "stream-echo", "read-ring"),
     Path("echo", "read-ring (busy-poll)", "echo-busy", "read-ring"),
     Path("echo", "read-ring (thread-per-core park)", "echo-park", "read-ring"),
-    Path("echo", "credit-ring", "echo", "credit-ring"),
+    Path("echo", "credit-ring", "stream-echo", "credit-ring"),
     Path("echo", "kernel baseline", "echo", "tcp"),
     # gRPC (rh2)
     Path("grpc", "send-recv", "rh2", "send-recv"),
@@ -98,6 +97,10 @@ _PATH_BY_MODE_TRANSPORT: Dict[Tuple[str, str], Path] = {
     (p.mode, p.transport): p for p in _ALL_PATHS
 }
 assert len(_PATH_BY_MODE_TRANSPORT) == len(_ALL_PATHS), "ambiguous (mode,transport) mapping"
+# Archived v1 RDMA echo used the same labels but different message semantics.
+for path in PATHS:
+    if path.mode == "stream-echo":
+        _PATH_BY_MODE_TRANSPORT["echo", path.transport] = replace(path, mode="echo")
 
 
 def paths_for(scenario: str) -> List[Path]:
@@ -181,8 +184,7 @@ def _ring_max_msg_for(scenario: str, transport: str, payload: int) -> Optional[i
     Echo carries the raw payload (message == payload), so it uses the payload
     size directly. gRPC and HTTP/1.1 wrap the payload in protocol framing +
     (for HTTP/1.1) TLS, so the on-wire ring message exceeds the payload and needs
-    the larger framed size — otherwise the ring transport truncates (echo) /
-    fragments (byte-stream) the message. See the benchv1 sizing rationale.
+    the larger framed size to avoid fragmenting the message.
     """
     if payload == LARGE_PAYLOAD and transport in RING_TRANSPORTS:
         if scenario in FRAMED_SCENARIOS:
