@@ -148,6 +148,12 @@ property; verbs cannot discover it. Use the credit ring if uncertain.
 
 ## Wire contract
 
+This section describes the implemented wire formats. The proposed
+[graceful shutdown protocol](stream-shutdown.md) introduces a
+[common 32-byte token and eight-byte control region](stream-shutdown.md#ring-control-region)
+for both rings without an extra setup exchange. SEND/RECV would own its
+receives instead of using a managed pool. Both peers must upgrade together.
+
 The Rust API version is not a protocol version. Do not add a v3 header,
 change the token versions or introduce negotiation messages.
 
