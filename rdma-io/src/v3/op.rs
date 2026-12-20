@@ -15,6 +15,7 @@ pub(super) mod private {
         pub(in crate::v3) sge: Option<Sge>,
         pub(in crate::v3) remote: Option<(u64, u32)>,
         pub(in crate::v3) imm: Option<u32>,
+        pub(in crate::v3) atomic: Option<(u64, u64)>,
     }
 
     impl Prepared {
@@ -27,6 +28,7 @@ pub(super) mod private {
                 sge: (len != 0).then(|| Sge::new(addr, len, lkey)),
                 remote: None,
                 imm: None,
+                atomic: None,
             })
         }
 
@@ -100,6 +102,8 @@ pub(super) mod private {
         Recv,
         Read,
         Write,
+        CompareAndSwap,
+        FetchAndAdd,
     }
 
     impl Kind {
@@ -108,6 +112,8 @@ pub(super) mod private {
                 Self::Send => Some(imm.map_or(WrOpcode::Send, WrOpcode::SendWithImm)),
                 Self::Write => Some(imm.map_or(WrOpcode::RdmaWrite, WrOpcode::RdmaWriteWithImm)),
                 Self::Read => Some(WrOpcode::RdmaRead),
+                Self::CompareAndSwap => Some(WrOpcode::AtomicCmpAndSwp),
+                Self::FetchAndAdd => Some(WrOpcode::AtomicFetchAndAdd),
                 Self::Recv => None,
             }
         }
@@ -119,7 +125,10 @@ pub(super) mod private {
             Kind::Recv => Direction::Recv,
             _ => Direction::Send,
         };
-        const IS_READ: bool = matches!(Self::KIND, Kind::Read);
+        const USES_READ_CREDIT: bool = matches!(
+            Self::KIND,
+            Kind::Read | Kind::CompareAndSwap | Kind::FetchAndAdd
+        );
 
         fn prepare(&mut self, pd: &ProtectionDomain) -> Result<Prepared>;
 
@@ -229,6 +238,139 @@ impl<B: RdmaBufMut> private::Sealed<(Result<()>, B)> for Read<B> {
             self.buf.set_len(self.buf.capacity())
         });
         (result, self.buf)
+    }
+}
+
+fn prepare_atomic(
+    buf: &mut impl RdmaBufMut,
+    pd: &ProtectionDomain,
+    remote: RemoteRegion,
+    offset: usize,
+    compare_add: u64,
+    swap: u64,
+) -> Result<private::Prepared> {
+    if !provider::supports_atomics(pd.context()) {
+        return Err(Error::InvalidArg(
+            "device does not support RDMA atomics".into(),
+        ));
+    }
+    let lkey = buf::local_key(buf, pd)?;
+    let dst = buf.as_mut_slice();
+    let addr = dst.as_mut_ptr() as u64;
+    if dst.len() < 8 || !addr.is_multiple_of(8) {
+        return Err(Error::InvalidArg(
+            "atomics require an aligned 8-byte destination".into(),
+        ));
+    }
+    let mut prepared =
+        private::Prepared::new(addr, 8, lkey)?.with_remote(remote, offset, RemoteAccess::Atomic)?;
+    prepared.atomic = Some((compare_add, swap));
+    Ok(prepared)
+}
+
+fn finish_atomic<B: RdmaBufMut>(
+    mut buf: B,
+    completion: private::Terminal,
+    opcode: WcOpcode,
+) -> (Result<u64>, B) {
+    let result = completion.0.and_then(|wc| {
+        if wc.opcode() != opcode || wc.byte_len() != 8 {
+            return Err(Error::ConnectionFault("invalid atomic completion"));
+        }
+        buf.set_len(8)?;
+        Ok(u64::from_ne_bytes(
+            buf.as_slice().try_into().expect("8-byte result"),
+        ))
+    });
+    (result, buf)
+}
+
+/// Compare and conditionally replace a remote word. The first eight bytes
+/// of `buf` must be aligned and receive the original native-endian value.
+pub struct CompareAndSwap<B> {
+    buf: B,
+    remote: RemoteRegion,
+    offset: usize,
+    compare: u64,
+    swap: u64,
+}
+
+impl<B: RdmaBufMut> CompareAndSwap<B> {
+    pub fn new(buf: B, remote: RemoteRegion, offset: usize, compare: u64, swap: u64) -> Self {
+        Self {
+            buf,
+            remote,
+            offset,
+            compare,
+            swap,
+        }
+    }
+
+    pub fn into_inner(self) -> B {
+        self.buf
+    }
+}
+
+impl<B: RdmaBufMut + 'static> Operation for CompareAndSwap<B> {
+    type Output = (Result<u64>, B);
+}
+
+impl<B: RdmaBufMut> private::Sealed<(Result<u64>, B)> for CompareAndSwap<B> {
+    const KIND: private::Kind = private::Kind::CompareAndSwap;
+
+    fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
+        prepare_atomic(
+            &mut self.buf,
+            pd,
+            self.remote,
+            self.offset,
+            self.compare,
+            self.swap,
+        )
+    }
+
+    fn finish(self, completion: private::Terminal) -> (Result<u64>, B) {
+        finish_atomic(self.buf, completion, WcOpcode::CompSwap)
+    }
+}
+
+/// Add to a remote word. The first eight bytes of `buf` must be aligned
+/// and receive the original native-endian value.
+pub struct FetchAndAdd<B> {
+    buf: B,
+    remote: RemoteRegion,
+    offset: usize,
+    add: u64,
+}
+
+impl<B: RdmaBufMut> FetchAndAdd<B> {
+    pub fn new(buf: B, remote: RemoteRegion, offset: usize, add: u64) -> Self {
+        Self {
+            buf,
+            remote,
+            offset,
+            add,
+        }
+    }
+
+    pub fn into_inner(self) -> B {
+        self.buf
+    }
+}
+
+impl<B: RdmaBufMut + 'static> Operation for FetchAndAdd<B> {
+    type Output = (Result<u64>, B);
+}
+
+impl<B: RdmaBufMut> private::Sealed<(Result<u64>, B)> for FetchAndAdd<B> {
+    const KIND: private::Kind = private::Kind::FetchAndAdd;
+
+    fn prepare(&mut self, pd: &ProtectionDomain) -> Result<private::Prepared> {
+        prepare_atomic(&mut self.buf, pd, self.remote, self.offset, self.add, 0)
+    }
+
+    fn finish(self, completion: private::Terminal) -> (Result<u64>, B) {
+        finish_atomic(self.buf, completion, WcOpcode::FetchAdd)
     }
 }
 

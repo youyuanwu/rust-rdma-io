@@ -46,6 +46,8 @@ pub enum RemoteAccess {
     Read,
     Write,
     ReadWrite,
+    /// Compare-and-swap and fetch-and-add only, not ordinary READ or WRITE.
+    Atomic,
 }
 
 impl RemoteAccess {
@@ -55,6 +57,7 @@ impl RemoteAccess {
             Self::Read => AccessFlags::REMOTE_READ,
             Self::Write => write,
             Self::ReadWrite => AccessFlags::REMOTE_READ | write,
+            Self::Atomic => AccessFlags::LOCAL_WRITE | AccessFlags::REMOTE_ATOMIC,
         }
     }
 }
@@ -102,13 +105,27 @@ impl RemoteRegion {
     /// Check a transfer against the advertised rights and bounds, not the
     /// current state of the peer's registration.
     pub fn checked_addr(self, offset: usize, len: usize, access: RemoteAccess) -> Result<u64> {
-        if self.access != RemoteAccess::ReadWrite && self.access != access {
+        if self.access != access
+            && !matches!(
+                (self.access, access),
+                (
+                    RemoteAccess::ReadWrite,
+                    RemoteAccess::Read | RemoteAccess::Write
+                )
+            )
+        {
             return Err(Error::InvalidArg("remote access not permitted".into()));
         }
         if offset > self.capacity || len > self.capacity - offset {
             return Err(Error::InvalidArg("transfer exceeds remote region".into()));
         }
-        Ok(self.addr + offset as u64)
+        let addr = self.addr + offset as u64;
+        if access == RemoteAccess::Atomic && (len != 8 || !addr.is_multiple_of(8)) {
+            return Err(Error::InvalidArg(
+                "atomics require an aligned 8-byte remote word".into(),
+            ));
+        }
+        Ok(addr)
     }
 }
 
@@ -379,6 +396,7 @@ impl Lifecycle {
             VerbsQp::Managed { retired, .. } => {
                 retired.get_or_init(|| RetiredQp(self.clone()));
             }
+            #[cfg(test)]
             VerbsQp::Raw(_) => self.exports.finish(true),
         }
         Ok(())
@@ -593,11 +611,22 @@ mod tests {
 
     #[test]
     fn descriptors_reject_unadvertised_access() {
-        for (allowed, denied) in [(Read, Write), (Write, Read)] {
+        for (allowed, denied) in [
+            (Read, Write),
+            (Write, Read),
+            (Atomic, Read),
+            (Atomic, Write),
+        ] {
             let region = RemoteRegion::new(0, 0, 8, allowed).unwrap();
             assert_eq!(region.checked_addr(0, 8, allowed).unwrap(), 0);
             assert!(region.checked_addr(0, 8, denied).is_err());
             assert!(region.checked_addr(0, 0, ReadWrite).is_err());
         }
+        let rw = RemoteRegion::new(0, 0, 8, ReadWrite).unwrap();
+        assert!(rw.checked_addr(0, 8, Atomic).is_err());
+        let atomic = RemoteRegion::new(1, 0, 15, Atomic).unwrap();
+        assert!(atomic.checked_addr(0, 8, Atomic).is_err());
+        assert_eq!(atomic.checked_addr(7, 8, Atomic).unwrap(), 8);
+        assert!(atomic.checked_addr(7, 4, Atomic).is_err());
     }
 }

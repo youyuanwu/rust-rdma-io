@@ -101,7 +101,56 @@ impl Provider for ManaRoce {
 }
 
 #[derive(Default)]
-pub(crate) struct ProviderCache(OnceLock<Kind>);
+pub(crate) struct ProviderCache(OnceLock<DeviceInfo>);
+
+struct DeviceInfo {
+    kind: Kind,
+    atomics: bool,
+}
+
+fn device_info(ctx: &Context) -> &DeviceInfo {
+    ctx.provider.0.get_or_init(|| {
+        let mut info = DeviceInfo {
+            kind: Kind::Default,
+            atomics: false,
+        };
+        if ctx.transport_type() == Some(IBV_TRANSPORT_IB) {
+            match ctx.query_device() {
+                Ok(attr) => {
+                    info.atomics = attr.atomic_cap != rdma_io_sys::IBV_ATOMIC_NONE;
+                    if cfg!(target_os = "linux") {
+                        info.kind = Kind::for_device((attr.vendor_id, attr.vendor_part_id));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "device query failed; using standard verbs checks without atomics");
+                }
+            }
+        }
+        info
+    })
+}
+
+pub(super) fn supports_atomics(ctx: &Context) -> bool {
+    device_info(ctx).atomics
+}
+
+pub(super) fn atomic_responder(qp: &VerbsQp) -> bool {
+    if !supports_atomics(qp.pd().context()) {
+        return false;
+    }
+    let mask = rdma_io_sys::IBV_QP_ACCESS_FLAGS | rdma_io_sys::IBV_QP_MAX_DEST_RD_ATOMIC;
+    match query_qp(qp, mask as i32) {
+        Ok(attr) => {
+            attr.max_dest_rd_atomic != 0
+                && attr.qp_access_flags & rdma_io_sys::IBV_ACCESS_REMOTE_ATOMIC != 0
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cannot determine QP responder rights; disabling atomic exports");
+            false
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -110,19 +159,6 @@ enum Kind {
 }
 
 impl Kind {
-    fn detect(ctx: &Context) -> Self {
-        if !cfg!(target_os = "linux") || ctx.transport_type() != Some(IBV_TRANSPORT_IB) {
-            return Self::Default;
-        }
-        match ctx.query_device() {
-            Ok(attr) => Self::for_device((attr.vendor_id, attr.vendor_part_id)),
-            Err(error) => {
-                tracing::warn!(%error, "device identification failed; using standard verbs checks");
-                Self::Default
-            }
-        }
-    }
-
     fn for_device(id: (u32, u32)) -> Self {
         match id {
             (0x1414, 3) => Self::ManaRoce,
@@ -146,12 +182,8 @@ impl Kind {
     }
 }
 
-fn kind(ctx: &Context) -> Kind {
-    *ctx.provider.0.get_or_init(|| Kind::detect(ctx))
-}
-
 pub(super) fn for_context(ctx: &Context) -> &'static dyn Provider {
-    kind(ctx).provider()
+    device_info(ctx).kind.provider()
 }
 
 pub(super) fn validate_read_completion(
@@ -159,7 +191,7 @@ pub(super) fn validate_read_completion(
     wc: WorkCompletion,
     expected: usize,
 ) -> Result<()> {
-    kind(ctx).validate_read_completion(wc, expected)
+    device_info(ctx).kind.validate_read_completion(wc, expected)
 }
 
 fn query_qp(qp: &VerbsQp, mask: i32) -> io::Result<ibv_qp_attr> {

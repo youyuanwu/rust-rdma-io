@@ -76,10 +76,9 @@ class TestExpand(unittest.TestCase):
             self.assertNotIn("busy", c.mode)
             self.assertNotIn("park", c.mode)
 
-    def test_stream_coordinates_explicitly_request_v3(self):
+    def test_coordinates_select_transport_without_api_override(self):
         for c in grid.expand(VCPU):
-            version = c.bench_vars(10, 3).get("bench_api_version")
-            self.assertEqual(version, "v3" if c.transport != "tcp" else None)
+            self.assertNotIn("bench_api_version", c.bench_vars(10, 3))
             if c.scenario == "echo":
                 self.assertEqual(c.mode, "echo" if c.transport == "tcp" else "stream-echo")
 

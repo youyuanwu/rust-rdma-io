@@ -17,10 +17,9 @@
   vars:
     # Allow setup time per connection.
     client_timeout: "{{ (bench_duration | default(10) | int) + (bench_warmup | default(5) | int) + 30 + (bench_connections | default(1) | int) }}"
-    stream_suffix: "{{ ('-' ~ bench_api_version if bench_api_version is defined else '') ~ ('-' ~ bench_completion_mode if bench_completion_mode is defined else '') }}"
+    stream_suffix: "{{ '-' ~ bench_completion_mode if bench_completion_mode is defined else '' }}"
     stream_args: >-
       --mode {{ bench_mode | default('rh2') | quote }}
-      {{ '--api-version ' ~ (bench_api_version | quote) if bench_api_version is defined else '' }}
       {{ '--completion-mode ' ~ (bench_completion_mode | quote) if bench_completion_mode is defined else '' }}
       --transport {{ bench_transport | default('send-recv') | quote }}
       --connections {{ bench_connections | default(1) | quote }}
@@ -30,20 +29,20 @@
       --ring-queue-depth {{ bench_ring_queue_depth | default(0) | quote }}
       --cert ~/certs/cert.pem --key ~/certs/key.pem
   tasks:
-    - name: Reject retired transports and memory window options
+    - name: Reject retired transports, API selection and memory window options
       ansible.builtin.assert:
         that:
           - bench_mode | default('rh2') in ['rh1', 'rh2', 'stream-echo', 'echo', 'tcp', 'tcp1']
           - bench_mode | default('rh2') != 'echo' or bench_transport | default('send-recv') == 'tcp'
           - bench_require_mw is undefined and bench_mw_fallback is undefined
+          - bench_api_version is undefined
 
-    - name: Require a v3 stream for explicit API or FD selection
+    - name: Require a stream for explicit FD selection
       ansible.builtin.assert:
         that:
           - bench_mode | default('rh2') in ['rh1', 'rh2', 'stream-echo']
-          - bench_api_version | default('v3') == 'v3'
-          - bench_completion_mode | default('fd') in ['fd', 'shared-fd']
-      when: bench_api_version is defined or bench_completion_mode is defined
+          - bench_completion_mode in ['fd', 'shared-fd']
+      when: bench_completion_mode is defined
 
     - name: Stop any existing server
       ansible.builtin.shell: &stop_server |

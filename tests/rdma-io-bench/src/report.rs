@@ -4,7 +4,7 @@ use serde::Serialize;
 #[derive(Serialize)]
 pub struct BenchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_version: Option<crate::streams::ApiVersion>,
+    pub api_version: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_mode: Option<crate::streams::FdMode>,
     pub mode: String,
@@ -124,7 +124,7 @@ impl BenchResult {
 
     pub fn print_text(&self) {
         if let Some(version) = self.api_version {
-            println!("RDMA API:     {version:?}");
+            println!("RDMA API:     {version}");
         }
         if let Some(mode) = self.completion_mode {
             println!("Completion:   {mode:?}");

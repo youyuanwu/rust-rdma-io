@@ -21,9 +21,9 @@ On establishment the progress task queries `max_rd_atomic` before publishing
 the connected QP. For an IB/RoCE CM connection **only** `EOPNOTSUPP` permits
 falling back to `rdma_init_qp_attr` for RTS, with `IBV_QP_MAX_QP_RD_ATOMIC`
 present in the returned mask. These are the [CM settings used for RTS](https://github.com/linux-rdma/rdma-core/blob/v50.0/librdmacm/cma.c#L1307-L1324),
-not the device maximum. Both paths cap outbound READs at the same requested
+not the device maximum. Both paths cap outbound READs and atomics together at the same requested
 initiator depth as v1 (`ConnParam::default()`, currently one). A negotiated
-zero remains zero. Missing or failed discovery logs a warning and leaves READ
+zero remains zero. Missing or failed discovery logs a warning and leaves READ and atomic initiation
 disabled without disabling SEND, RECV or WRITE. No device query runs on the
 submission path.
 
@@ -34,9 +34,14 @@ on this context. These are limits, not the number of slots currently free.
 Both rings check queue sizes before preposting. `read_capacity` is zero
 until establishment; the read ring checks it before publishing either key.
 
+`atomic_initiator` requires an IB/RoCE device advertising atomics and nonzero
+`read_capacity`. `atomic_responder` independently requires device support,
+nonzero `max_dest_rd_atomic` and remote atomic access on the established QP.
+Failure to query responder rights disables atomic exports, not unrelated I/O.
+
 Future capability reporting should include scatter/gather
 limits, inline capacity and optional features such
-as Type-2 windows and atomics. Use actual QP limits and negotiated connection
+as Type-2 windows. Use actual QP limits and negotiated connection
 parameters, not just device maxima. Reject unsupported requirements during
 setup; do not require optional features for unrelated operations.
 
@@ -66,7 +71,7 @@ a completed ticket before retrying; waiting for another CQE cannot help.
 
 The [registry](../../../rdma-io/src/v3/registry.rs) checks all budgets and
 installs a route or registers a `futures` one-shot waiter under the same
-per-direction lock. READ takes a credit along with its send slot. A waiter
+per-direction lock. READ, CAS and FAA each take a shared credit along with a send slot. A waiter
 blocked on that credit does not prevent a SEND or WRITE from using a free
 slot. A notification reserves nothing. Immediate admission
 returns `Error::WouldBlock` on lock contention or temporary saturation.
@@ -85,7 +90,7 @@ Do not spin, retry provider errors as `Error::WouldBlock` or introduce an overfl
 | Outstanding operation budget | Per-QP shared state | Result collected, or detached operation retired |
 | Send or receive WR | QP | Corresponding completion reaped |
 | Completion capacity | CQ owner across all attached QPs | Within a QP after reaping; across QPs after retirement |
-| Outstanding READ | QP | READ completes |
+| Outstanding READ, CAS or FAA | QP | Operation completes |
 
 For example, an uncollected READ result still holds a buffer and counts
 against the operation budget, but no longer occupies a hardware READ slot.

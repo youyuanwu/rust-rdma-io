@@ -92,7 +92,7 @@ We provide both:
 - **Borrowed MR** (`MemoryRegion<'a>`) — ties MR lifetime to buffer via `PhantomData<&'a mut [u8]>`
 - **Owned MR** (`OwnedMemoryRegion`) — owns its buffer (`Box<[u8]>`), freed on deregistration
 
-> **Implementation**: See `mr.rs`. Also includes `RemoteMr` descriptor for one-sided operations and `OwnedMemoryRegion::to_remote()` for remote MR exchange.
+> **Implementation**: See `mr.rs`. For one-sided access use [v3 remote grants](rdma-io-v3/teardown.md#remote-access).
 
 ---
 
@@ -128,7 +128,7 @@ We provide both:
 
 - `MemoryRegion<'a>` — borrowed, `OwnedMemoryRegion` — owned
 - Both expose `lkey()`, `rkey()`, `as_slice()`, `as_mut_slice()`
-- `RemoteMr` — lightweight descriptor (addr, rkey, len) for one-sided ops
+- `v3::RemoteRegion` — peer descriptor with address, rkey, capacity and permissions
 
 ### 4.6 Work Completion (`wc.rs`)
 
@@ -160,9 +160,10 @@ rdma_cm provides TCP-like connection semantics over RDMA. This is the primary wa
 
 ---
 
-## 6. Async Completion Polling
+## 6. Async Completion Polling (historical v1)
 
-> **Implementation**: See `async_cq.rs`, `tokio_notifier.rs`, `async_qp.rs`. Full async design in [AsyncIntegration.md](AsyncIntegration.md).
+> The v1 pollers below have been retired. See [completion modes](rdma-io-v3/completion-modes.md)
+> and [runtime adapters](rdma-io-v3/execution.md#fd-readiness-and-runtime-adapters) for v3.
 
 ### Design
 
@@ -331,10 +332,10 @@ The FFI layer generates enums as `u32` type aliases with module-level constants.
 
 ### Async Phase E: One-sided + Atomics ✅
 
-- `RemoteMr` type + `OwnedMemoryRegion::to_remote()` for remote MR descriptors
+- `RemoteMr` and `OwnedMemoryRegion::to_remote()` were retired in favor of v3 remote grants.
 - `SendWr::atomic()` builder for CAS/FAA work requests
-- `AsyncQp` retains `compare_and_swap()` and `fetch_and_add()`. Use
-  [v3](rdma-io-v3/README.md) for `read()`, `write()` and `write_with_imm()`.
+- `AsyncQp` is retired. Use [v3](rdma-io-v3/operations.md) for `read()`,
+  `write()`, `write_with_imm()`, `compare_and_swap()` and `fetch_and_add()`.
 - Tests: RDMA WRITE + READ roundtrip on siw — 1 test
 - Note: RDMA WRITE with IMM (iWARP limitation) and atomics (`ATOMIC_NONE` on siw) require InfiniBand/RoCE hardware
 - See [AsyncIntegration.md](AsyncIntegration.md) for remaining phase (F)

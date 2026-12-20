@@ -165,6 +165,8 @@ def report(directory: Path):
         raise ValueError(f"incomplete collection: {status['error']}")
     skipped = set(status["skipped"])
     versioned = any("api_version" in p for p in config["points"])
+    archived_versions = config["settings"].get("api_versions", [])
+    per_load = config["settings"].get("per_load", False) or bool(archived_versions)
     groups = defaultdict(list)
     rows = []
     for index, point in enumerate(config["points"]):
@@ -182,7 +184,7 @@ def report(directory: Path):
                        cores=cpu / r["duration_secs"] if cpu is not None else None,
                        p50_us=r["latency_us"]["p50"], p99_us=r["latency_us"]["p99"],
                        peak_rss_kb=r.get("peak_rss_kb"), gbps=r["throughput_rps"] * r["payload_bytes"] * 8e-9)
-            if versioned or "api_versions" in config["settings"]:
+            if versioned or per_load:
                 row["api_version"] = r.get("api_version", "-")
             if "rxe" in r:
                 row.update(max_us=r["latency_us"]["max"], **r["rxe"])
@@ -200,13 +202,13 @@ def report(directory: Path):
         writer.writeheader()
         writer.writerows(rows)
     title = "RDMA vs TCP"
-    if "api_versions" in config["settings"]:
-        title = "RDMA stream API comparison" if "v1" in config["settings"]["api_versions"] else "RDMA v3 streams"
+    if per_load:
+        title = "RDMA stream API comparison" if "v1" in archived_versions else "RDMA v3 streams"
     lines = [f"# {title}", "", f"- **Date:** {config['date']}",
              f"- **Environment:** [{directory.parent.name}](environment.json)",
              f"- **Commit:** `{config['commit']}`", f"- **Command:** `{config['command']}`",
              f"- {len(rows)} samples; {len(skipped)} points skipped after saturation. [Plan](config.json)", ""]
-    if "api_versions" in config["settings"]:
+    if per_load:
         (directory / "report.md").write_text("\n".join(lines + api_comparison(rows)) + "\n")
         print(f"Report: {directory / 'report.md'}")
         return

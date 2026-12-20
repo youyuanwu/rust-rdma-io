@@ -358,7 +358,7 @@ feeds a real WRITE_WITH_IMM completion to `ReceiveRing`,
 copies partial records while registered and races further RXE WRITEs with
 copies. It accounts for the sole writer before teardown. This tests the
 software provider, **not** hardware DMA, key revocation or the Rust memory
-model. [Public integration tests](../../../rdma-io-tests/tests/safe_api_tests.rs)
+model. [Public integration tests](../../../rdma-io-tests/tests/safe_api_tests/rings.rs)
 cover plain writes on RXE and SIW and credit-ring traffic on RXE in all
 completion modes. On Linux `7.0.0-1020-azure`, `ibverbs-providers`
 `50.0-2ubuntu0.2`, MANA loopback tests also covered bidirectional wrap and

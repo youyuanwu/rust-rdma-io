@@ -128,8 +128,12 @@ pub struct QueuePair(Arc<Endpoint>);
 pub struct QpCapabilities {
     pub send_capacity: usize,
     pub recv_capacity: usize,
-    /// Concurrent outbound READs. Zero until the CM handshake completes.
+    /// Concurrent outbound READs and atomics combined. Zero until established.
     pub read_capacity: usize,
+    /// Can initiate CAS/FAA against a peer's atomic grant.
+    pub atomic_initiator: bool,
+    /// Can publish atomic grants on this connection.
+    pub atomic_responder: bool,
     pub immediate_data: bool,
 }
 
@@ -139,10 +143,16 @@ impl Endpoint {
             .submitter
             .upgrade()
             .ok_or(Error::ConnectionFault("QP retired"))?;
+        let read_capacity = qp.registry.read_capacity();
         Ok(QpCapabilities {
             send_capacity: qp.registry.capacity(Direction::Send),
             recv_capacity: qp.registry.capacity(Direction::Recv),
-            read_capacity: qp.registry.read_capacity(),
+            read_capacity,
+            atomic_initiator: read_capacity != 0
+                && super::provider::supports_atomics(self.pd.context()),
+            atomic_responder: qp
+                .atomic_responder
+                .load(std::sync::atomic::Ordering::Acquire),
             immediate_data: self.pd.context().transport_type()
                 == Some(rdma_io_sys::IBV_TRANSPORT_IB),
         })
@@ -226,12 +236,24 @@ impl QueuePair {
     ///
     /// Reclaim after closure. On iWARP, READ-capable grants must be
     /// smaller than one system page. See [`PreparedExport::publish`].
+    /// [`RemoteAccess::Atomic`] requires an atomic responder and an
+    /// eight-byte-aligned allocation of at least eight bytes.
     pub fn export(&self, bytes: Vec<u8>, access: RemoteAccess) -> Result<PreparedExport> {
         self.0.check_export_open()?;
         if bytes.is_empty() {
             return Err(Error::InvalidArg(
                 "cannot export an empty allocation".into(),
             ));
+        }
+        if access == RemoteAccess::Atomic {
+            if !self.capabilities()?.atomic_responder {
+                return Err(Error::InvalidArg("QP cannot export atomic memory".into()));
+            }
+            if bytes.len() < 8 || !bytes.as_ptr().addr().is_multiple_of(8) {
+                return Err(Error::InvalidArg(
+                    "atomic export requires an aligned 8-byte word".into(),
+                ));
+            }
         }
         Ok(PreparedExport {
             endpoint: Arc::downgrade(&self.0),
@@ -324,6 +346,36 @@ impl QueuePair {
         offset: usize,
     ) -> (Result<()>, B) {
         self.submit(op::Read::new(buf, remote, offset)).await
+    }
+
+    /// Replace an aligned remote word if it equals `compare`. Returns the
+    /// original value even on mismatch, and the registered result buffer.
+    /// See [`op::CompareAndSwap`] for buffer requirements. `offset` is in bytes.
+    pub async fn compare_and_swap<B: RdmaBufMut + 'static>(
+        &self,
+        buf: B,
+        remote: RemoteRegion,
+        offset: usize,
+        compare: u64,
+        swap: u64,
+    ) -> (Result<u64>, B) {
+        self.submit(op::CompareAndSwap::new(buf, remote, offset, compare, swap))
+            .await
+    }
+
+    /// Add to an aligned remote word, returning the original value and
+    /// the registered result buffer. The offset is in bytes.
+    /// See [`op::FetchAndAdd`] for buffer requirements. Dropping a posted
+    /// operation does not cancel the addition.
+    pub async fn fetch_and_add<B: RdmaBufMut + 'static>(
+        &self,
+        buf: B,
+        remote: RemoteRegion,
+        offset: usize,
+        add: u64,
+    ) -> (Result<u64>, B) {
+        self.submit(op::FetchAndAdd::new(buf, remote, offset, add))
+            .await
     }
 
     /// Write `buf.len()` bytes at a byte offset within the remote region.

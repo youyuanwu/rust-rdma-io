@@ -92,7 +92,7 @@ build-rxe:
 
 # Build with futures-only async (no tokio).
 build-no-tokio:
-    cargo build --no-default-features --features async
+    cargo build -p rdma-io --no-default-features
 
 # Run clippy across the workspace, denying warnings.
 clippy:

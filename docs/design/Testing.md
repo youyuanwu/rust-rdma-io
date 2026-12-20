@@ -464,7 +464,11 @@ tests/
 - **iWARP RDMA WRITE with IMM**: iWARP (RFC 5040) does not define RDMA Write with Immediate Data — that's an InfiniBand-specific operation. siw correctly rejects it. API method exists for InfiniBand/RoCE but is untestable on siw.
 - **siw atomic support**: siw reports `ATOMIC_NONE` — no atomic CAS or FAA support. The `compare_and_swap()` and `fetch_and_add()` API methods require InfiniBand/RoCE hardware with `ATOMIC_HCA` or `ATOMIC_GLOB` capability.
 
-### Current Test Suite (37 tests)
+### Historical v1 Test Suite (37 tests)
+
+The async CQ and QP test binaries have been retired. See the
+[v3 test guide](rdma-io-v3/README.md#validation) for current coverage,
+including CAS and FAA in `safe_api_tests`.
 
 | Category | Count | Description |
 |----------|-------|-------------|

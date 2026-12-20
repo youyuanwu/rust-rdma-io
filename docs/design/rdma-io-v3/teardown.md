@@ -63,7 +63,7 @@ contracts tie buffer reuse to completion retrieval. Inline SEND/WRITE
 sources are an exception after posting returns, not an exception to WR
 accounting. For a [failed completion](https://man7.org/linux/man-pages/man3/ibv_poll_cq.3.html),
 only `wr_id`, `qp_num`, `status` and `vendor_err` are valid. Recover the
-operation kind from the registry, not `wc.opcode`. A failed READ or RECV
+operation kind from the registry, not `wc.opcode`. A failed READ, RECV, CAS or FAA
 does not establish valid payload bytes.
 
 ## Controlled shutdown
@@ -192,7 +192,7 @@ There is no MR, key or strong QP reference yet. Drop frees the allocation
 normally; `into_inner()` recovers it. `publish()` rechecks admission and
 registers a [dedicated MR](../../../rdma-io/src/v3/remote.rs). Only initialized
 bytes are registered, never spare capacity or a pool containing other leases.
-`RemoteAccess::{Read, Write, ReadWrite}` selects the peer's rights; writes
+`RemoteAccess::{Read, Write, ReadWrite, Atomic}` selects the peer's rights; writes and atomics
 also require local write permission. A direct key is **PD-scoped**. Each
 v3 CM connection gets a fresh PD. Before exposing it, the driver seals
 both raw and CM QP creation on that PD. No second QP can bypass retirement.
@@ -362,7 +362,7 @@ Provider-specific recovery still requires evidence that DMA stopped.
 
 ## Verification before enabling safe reclamation
 
-The [public tests](../../../rdma-io-tests/tests/safe_api_tests.rs) exercise
+The [public tests](../../../rdma-io-tests/tests/safe_api_tests/one_sided.rs) exercise
 release and failure in FD and busy-poll modes:
 
 - **Detached release.** A premature acknowledgement cannot release the

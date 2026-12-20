@@ -248,4 +248,4 @@ if self.next_send_size < MAX_SEND_SIZE {
 
 - [rsocket internals](../background/Rsocket.md#internal-implementation-analysis) — Full RDMA API analysis
 - [async_stream.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) — Current implementation
-- [async_cq.rs](../../rdma-io/src/async_cq.rs) — CQ polling / drain-after-arm pattern
+- [async_cq.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs) — CQ polling / drain-after-arm pattern

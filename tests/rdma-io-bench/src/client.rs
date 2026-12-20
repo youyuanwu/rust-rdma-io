@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use rdma_io_bench::common::ClientOpts;
-use rdma_io_bench::streams::{self, ApiVersion, FdMode};
+use rdma_io_bench::streams::{self, FdMode};
 use rdma_io_bench::{echo, grpc, h1};
 
 #[derive(Parser)]
@@ -14,10 +14,6 @@ struct Args {
 
     #[arg(long, default_value = "rh2")]
     mode: String,
-
-    /// RDMA byte-stream implementation (rh1, rh2 and stream-echo).
-    #[arg(long, value_enum)]
-    api_version: Option<ApiVersion>,
 
     /// V3 completion queues: per connection (fd, default) or per driver (shared-fd).
     #[arg(long, value_enum)]
@@ -109,8 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    ApiVersion::validate(
-        args.api_version,
+    streams::validate(
         &args.mode,
         &args.transport,
         args.ring_max_msg,

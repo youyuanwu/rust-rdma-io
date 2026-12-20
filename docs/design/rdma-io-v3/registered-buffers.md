@@ -11,10 +11,11 @@ valid registration and exclusive access for the duration of DMA.
 | Trait | Used by | Contract |
 |---|---|---|
 | `RdmaBuf` | SEND, WRITE | Readable, initialized payload of `len()` bytes |
-| `RdmaBufMut: RdmaBuf` | RECV, READ | Exclusive destination with a bounded writable `capacity()` |
+| `RdmaBufMut: RdmaBuf` | RECV, READ, CAS, FAA | Exclusive destination with a bounded writable `capacity()` |
 
 Keep payload length separate from capacity. SEND and WRITE use the payload
-length. READ fills the selected writable range. A successful message receive
+length. READ fills the selected writable range. [CAS and FAA](operations.md#remote-atomics)
+write one aligned eight-byte word. A successful message receive
 sets the payload length to the completion's byte count. Neither a failed
 operation nor a remote-write doorbell marks new bytes initialized. Safe slice
 access never exposes uninitialized storage. Registration keys and protection
@@ -151,7 +152,7 @@ while waiting for SEND completion. There is no implicit copy fallback or
 reserved forwarding capacity.
 
 For symmetric forwarding, the application or transport must ensure a
-matching receive is posted at the peer. The [tiny-pool test](../../../rdma-io-tests/tests/safe_api_tests.rs)
+matching receive is posted at the peer. The [tiny-pool test](../../../rdma-io-tests/tests/safe_api_tests/connections.rs)
 exchanges one message each way before echoing both simultaneously:
 
 - With **two slots**, each peer forwards one lease in place and leaves

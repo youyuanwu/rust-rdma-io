@@ -70,9 +70,9 @@ pub use op::{Operation, RecvEvent};
 pub use post::PostError;
 pub(crate) use provider::ProviderCache;
 pub use qp::{CloseReason, PreparedQueuePair, QpCapabilities, QueuePair};
-#[cfg(feature = "tokio")]
-pub use reactor::TokioReactor;
 pub use reactor::{FdNotifier, Reactor};
+#[cfg(feature = "tokio")]
+pub use reactor::{TokioFdNotifier, TokioReactor};
 pub use remote::{
     ExportId, ExportedRegion, ExportedU32, PreparedExport, RemoteAccess, RemoteRegion, SharedExport,
 };

@@ -100,7 +100,9 @@ impl Table {
             return Err(Error::InvalidArg("queue has no operation capacity".into()));
         }
         if read && self.read_limit == 0 {
-            return Err(Error::InvalidArg("QP has no outbound READ capacity".into()));
+            return Err(Error::InvalidArg(
+                "QP has no outbound READ/atomic capacity".into(),
+            ));
         }
         if self.retained == self.operation_limit {
             return Err(Error::UncollectedResults);
@@ -118,13 +120,13 @@ impl Table {
     fn install<'a, Op: Operation>(&mut self, table: &'a Queue, op: Op) -> Posting<'a, Op> {
         let index = self.free.pop().expect("capacity checked under table lock");
         let (cell, ticket) = OpCell::new(op);
-        self.reads += u8::from(Op::IS_READ);
+        self.reads += u8::from(Op::USES_READ_CREDIT);
         let slot = &mut self.slots[index];
         slot.entry = Some(Entry {
             cell,
             phase: Phase::Posting,
             detached: false,
-            read: Op::IS_READ,
+            read: Op::USES_READ_CREDIT,
         });
         Posting {
             table,
@@ -353,7 +355,7 @@ impl Registry {
             Err(TryLockError::WouldBlock) => return Err((Error::WouldBlock, op)),
             Err(TryLockError::Poisoned(err)) => panic!("registry poisoned: {err}"),
         };
-        match state.check_capacity(Op::IS_READ) {
+        match state.check_capacity(Op::USES_READ_CREDIT) {
             Ok(()) => Ok(state.install(table, op)),
             Err(error) => Err((error, op)),
         }
@@ -365,17 +367,17 @@ impl Registry {
         loop {
             let mut waiter = {
                 let mut state = queue.lock().unwrap();
-                match state.check_capacity(Op::IS_READ) {
+                match state.check_capacity(Op::USES_READ_CREDIT) {
                     Ok(()) => return Ok(state.install(queue, op)),
                     Err(Error::WouldBlock) => {
                         let (sender, receiver) = oneshot::channel();
                         state.waiters.push_back(Waiting {
-                            read: Op::IS_READ,
+                            read: Op::USES_READ_CREDIT,
                             sender,
                         });
-                        // A woken READ may have lost the READ credit while
+                        // A woken READ or atomic may have lost the shared credit while
                         // general send capacity is still available.
-                        if retry && Op::IS_READ && state.check_capacity(false).is_ok() {
+                        if retry && Op::USES_READ_CREDIT && state.check_capacity(false).is_ok() {
                             drop(state);
                             notify(queue);
                         }
@@ -666,6 +668,39 @@ mod tests {
     impl Wake for Signal {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test_log::test]
+    fn atomic_results_require_credit_and_a_matching_full_completion() {
+        use crate::v3::{RdmaBuf, RdmaBufMut, RegisteredBuf, RemoteAccess, RemoteRegion, op};
+
+        let pd = require_rdma_device!().alloc_pd().unwrap();
+        let registry = registry(2, 2);
+        let remote = RemoteRegion::new(0, 1, 8, RemoteAccess::Atomic).unwrap();
+        let mut buf = RegisteredBuf::register(&pd, vec![0; 8]).unwrap();
+        buf.set_len(0).unwrap();
+        let op = op::CompareAndSwap::new(buf, remote, 0, 0, 1);
+        let Err((Error::InvalidArg(_), op)) = registry.try_register(op) else {
+            panic!("CAS must not post with zero negotiated credits");
+        };
+        registry.set_read_limit(1);
+        let mut buf = op.into_inner();
+        for (opcode, len) in [
+            (rdma_io_sys::IBV_WC_FETCH_ADD, 8),
+            (rdma_io_sys::IBV_WC_COMP_SWAP, 4),
+        ] {
+            let post = registry
+                .try_register(op::CompareAndSwap::new(buf, remote, 0, 0, 1))
+                .unwrap_or_else(|(e, _)| panic!("{e}"));
+            let mut wc = completion(post.wr_id(), len);
+            wc.inner.opcode = opcode;
+            let ticket = post.posted().unwrap();
+            registry.dispatch(Direction::Send, wc).unwrap();
+            let (result, returned) = ticket.now_or_never().unwrap();
+            assert!(matches!(result, Err(Error::ConnectionFault(_))));
+            assert!(returned.is_empty());
+            buf = returned;
         }
     }
 

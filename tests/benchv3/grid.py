@@ -169,8 +169,6 @@ class Coordinate:
             "bench_duration": duration,
             "bench_warmup": warmup,
         }
-        if self.mode in STREAM_MODES:
-            v["bench_api_version"] = "v3"
         if self.ring_max_msg is not None:
             v["bench_ring_max_msg"] = self.ring_max_msg
         if self.target_rps is not None:
