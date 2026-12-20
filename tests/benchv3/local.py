@@ -83,7 +83,7 @@ def listening(server, log, ip):
 
 def attempt(binaries, env, point, directory, name):
     common = []
-    for key in ("mode", "api_version", "transport", "threads", "connections", "in_flight",
+    for key in ("mode", "api_version", "transport", "threads", "connections", "in_flight", "payload",
                 "ring_max_msg", "ring_queue_depth"):
         if key in point:
             common.extend(["--" + key.replace("_", "-"), str(point[key])])
@@ -100,7 +100,7 @@ def attempt(binaries, env, point, directory, name):
             with raw.open("w") as output, client_log.open("w") as errors:
                 subprocess.run(["taskset", "-c", str(env["client_cpu"]),
                                 binaries / "rdma-bench-client", "--connect", addr, *common,
-                                "--payload", str(point["payload"]), "--report", "json",
+                                "--report", "json",
                                 "--warmup", str(point["warmup"]), "--duration", str(point["duration"])],
                                stdout=output, stderr=errors, check=True,
                                timeout=point["warmup"] + point["duration"] + 30 + point["connections"])

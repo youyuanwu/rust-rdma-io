@@ -57,6 +57,7 @@ struct Args {
     #[arg(long, default_value_t = 5)]
     warmup: u64,
 
+    /// Payload bytes. For SEND/RECV stream-echo, match the server's --payload.
     #[arg(long, default_value_t = 64)]
     payload: usize,
 

@@ -39,6 +39,10 @@ struct Args {
     #[arg(long, default_value_t = 2)]
     connections: usize,
 
+    /// SEND/RECV stream-echo payload size in bytes. Match the client.
+    #[arg(long, default_value_t = 64)]
+    payload: usize,
+
     /// Tokio worker threads (0 = runtime default). Match the client for CPU comparisons.
     #[arg(long, default_value_t = 0)]
     threads: usize,
@@ -65,6 +69,7 @@ impl Args {
         ServerOpts {
             bind: self.bind,
             connections: self.connections,
+            payload: self.payload,
             completion_mode: self.completion_mode.unwrap_or_default(),
             cert: self.cert.clone(),
             key: self.key.clone(),

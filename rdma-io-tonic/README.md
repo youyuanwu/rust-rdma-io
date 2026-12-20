@@ -43,9 +43,13 @@ Server::builder()
     .await?;
 ```
 
-The factory accepts one connection at a time. Handle retries inside the
-factory. An error ends the incoming stream. Tonic can log an incoming error
-and return success at EOF; inspect the stream errors separately if needed.
+The factory accepts one connection at a time. `RdmaIncoming::new` reports a
+failed peer as `io::ErrorKind::ConnectionAborted` and calls the factory again
+on the next poll. This also lets `tonic-tls` continue accepting. A closed
+listener or stopped driver ends the stream after reporting the error.
+Use `RdmaIncoming::fail_fast` to end after any error, as the benchmarks do.
+Tonic can return success at EOF, so inspect incoming errors separately
+when they must fail the server.
 
 ### Client
 

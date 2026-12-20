@@ -280,7 +280,7 @@ async fn run_h1_clients(
 /// OpenSSL/TLS layer as `rh2`, on the raw RDMA byte stream. Hands each accepted
 /// connection to [`serve_h1_conn`].
 pub(crate) async fn run_stream_server(
-    incoming: impl tonic_tls::Incoming<Error = rdma_io::Error> + Unpin,
+    incoming: impl tonic_tls::Incoming<Error = std::io::Error> + Unpin,
     opts: &ServerOpts,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error>> {

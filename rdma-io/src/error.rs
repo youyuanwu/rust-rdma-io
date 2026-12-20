@@ -45,6 +45,10 @@ pub enum Error {
     #[error("connection fault: {0}")]
     ConnectionFault(&'static str),
 
+    /// The listener can no longer accept connections, even on a fresh attempt.
+    #[error("listener closed: {0}")]
+    ListenerClosed(&'static str),
+
     /// A setup, handshake or forced drain exceeded its deadline.
     #[error("timed out: {0}")]
     Timeout(&'static str),

@@ -224,8 +224,10 @@ just bench-collect profile=smoke api_versions=v3 transports=send-recv \
   The stream report shows per-metric medians across repeats at each load. The CSV
   includes each sample's `api_version`. Explicit `api_version` in `run-bench`
   adds the version to flat filenames; omitting it preserves legacy names.
-- Use `send-recv`, `read-ring` or `credit-ring`. Send/recv uses 64 KiB
-  slots: `in_flight + 1` send slots and `max(8, 2 * in_flight)`
+- Use `send-recv`, `read-ring` or `credit-ring`. For `send-recv`, match
+  `--payload` on **both** `stream-echo` endpoints. The runners pass it to
+  both automatically. Slots are `min(payload, 65536)` bytes for echo and
+  64 KiB for `rh1` and `rh2`. There are `in_flight + 1` send slots and `max(8, 2 * in_flight)`
   receive slots per endpoint. This leaves room for another burst before the
   driver reposts consumed receives. V3 sizes both queues to the local pools.
   Read-ring uses `max(16, 2 * in_flight)` by default. V3 credit-ring needs room

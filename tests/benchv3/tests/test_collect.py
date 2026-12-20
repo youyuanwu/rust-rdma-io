@@ -71,12 +71,13 @@ class CollectionTests(unittest.TestCase):
     def test_local_failed_shutdown_preserves_logs_not_results(self):
         (self.root / "logs").mkdir()
         env = dict(link="rxe0/1", ip="192.0.2.1", server_cpu=2, client_cpu=4)
-        _, points = local.plan({})
+        _, points = local.plan(dict(transport="send-recv", payload=8192))
         server = Mock(returncode=1)
         server.poll.return_value = None
 
         def start(command, **kwargs):
-            kwargs["stderr"].write("v3 server listening on 192.0.2.1:45678 (stream-echo/read-ring, Fd)\n")
+            self.assertEqual(command[command.index("--payload") + 1], "8192")
+            kwargs["stderr"].write("v3 server listening on 192.0.2.1:45678 (stream-echo/send-recv, Fd)\n")
             kwargs["stderr"].flush()
             return server
 
@@ -86,6 +87,8 @@ class CollectionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "server exited 1"):
                 local.attempt(self.root, env, points[0], self.root, "00000-1")
         self.assertIn("192.0.2.1:45678", client.call_args.args[0])
+        command = client.call_args.args[0]
+        self.assertEqual(command[command.index("--payload") + 1], "8192")
         server.terminate.assert_called_once()
         self.assertTrue((self.root / "logs/00000-1-server.log").exists())
         self.assertFalse(list((self.root / "results").iterdir()))

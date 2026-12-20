@@ -69,6 +69,23 @@ impl ApiVersion {
     }
 }
 
+fn send_recv_config(mode: &str, depth: usize, payload: usize) -> rdma_io::Result<SendRecvConfig> {
+    let mut config = SendRecvConfig::for_depth(depth)?;
+    if mode == "stream-echo" {
+        if payload == 0 {
+            return Err(rdma_io::Error::InvalidArg(
+                "empty stream-echo payload".into(),
+            ));
+        }
+        // Echo writes at most one request at a time. Larger requests still
+        // use the standard stream fragmentation limit.
+        let size = payload.min(config.send.buffer_size);
+        config.send.buffer_size = size;
+        config.recv.buffer_size = size;
+    }
+    Ok(config)
+}
+
 fn read_pipeline(queue: usize, depth: usize) -> usize {
     if queue == 0 {
         (depth * 2).max(16)
@@ -274,7 +291,7 @@ pub async fn v3_client(
             completion,
             async |handle, protocols| match transport {
                 "send-recv" => {
-                    let config = SendRecvConfig::for_depth(opts.in_flight)?;
+                    let config = send_recv_config(mode, opts.in_flight, opts.payload)?;
                     let open = move |addr| {
                         let driver = handle.clone();
                         async move { SendRecvStream::connect(&driver, addr, config).await }
@@ -320,7 +337,7 @@ async fn serve<I>(
     shutdown: impl Future<Output = ()>,
 ) -> BenchResult
 where
-    I: tonic_tls::Incoming<Error = rdma_io::Error> + Unpin,
+    I: tonic_tls::Incoming<Error = std::io::Error> + Unpin,
     I::Io: Connected,
 {
     match mode {
@@ -337,7 +354,7 @@ pub(crate) async fn serve_connections<I, F>(
     handler: impl Fn(I::Io) -> F,
 ) -> BenchResult
 where
-    I: tonic_tls::Incoming<Error = rdma_io::Error> + Unpin,
+    I: tonic_tls::Incoming<Error = std::io::Error> + Unpin,
     F: Future<Output = ()> + Send + 'static,
 {
     tokio::pin!(shutdown);
@@ -372,8 +389,8 @@ pub async fn v3_server(
         );
         match transport {
             "send-recv" => {
-                let config = SendRecvConfig::for_depth(depth)?;
-                let streams = RdmaIncoming::new(move || {
+                let config = send_recv_config(mode, depth, opts.payload)?;
+                let streams = RdmaIncoming::fail_fast(move || {
                     let l = listener.clone();
                     async move { SendRecvStream::accept(&l, config).await }
                 });
@@ -381,7 +398,7 @@ pub async fn v3_server(
             }
             "read-ring" => {
                 let config = read_config(size, queue, depth);
-                let streams = RdmaIncoming::new(move || {
+                let streams = RdmaIncoming::fail_fast(move || {
                     let l = listener.clone();
                     let protocols = protocols.clone();
                     async move { protocols.drive(ReadRingStream::accept(&l, config).await?) }
@@ -390,7 +407,7 @@ pub async fn v3_server(
             }
             "credit-ring" => {
                 let config = credit_config(size, queue)?;
-                let streams = RdmaIncoming::new(move || {
+                let streams = RdmaIncoming::fail_fast(move || {
                     let l = listener.clone();
                     let protocols = protocols.clone();
                     async move { protocols.drive(CreditRingStream::accept(&l, config).await?) }
@@ -406,6 +423,22 @@ pub async fn v3_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn echo_pool_budget_scales_with_payload_without_changing_queue_depths() {
+        let echo = send_recv_config("stream-echo", 512, 64).unwrap();
+        let bytes = |pool: rdma_io::v3::PoolConfig| pool.buffer_count * pool.buffer_size;
+        assert!((bytes(echo.send) + bytes(echo.recv)) * 256 < 25 * 1024 * 1024);
+        let odd = send_recv_config("stream-echo", 4, 4093).unwrap();
+        assert_eq!((odd.send.buffer_size, odd.recv.buffer_size), (4093, 4093));
+        for (mode, payload) in [("rh1", 64), ("rh2", 64), ("stream-echo", 128 * 1024)] {
+            let config = send_recv_config(mode, 512, payload).unwrap();
+            assert_eq!(config.send.buffer_count, echo.send.buffer_count);
+            assert_eq!(config.recv.buffer_count, echo.recv.buffer_count);
+            assert_eq!(config.send.buffer_size, 64 * 1024);
+            assert_eq!(config.recv.buffer_size, 64 * 1024);
+        }
+    }
 
     #[test]
     fn shared_fd_reserves_all_qp_slots() {
@@ -485,15 +518,14 @@ mod tests {
 
     #[tokio::test]
     async fn accept_failure_ends_the_run_instead_of_retrying() {
-        let incoming = RdmaIncoming::<SendRecvStream>::new(|| async {
-            Err(rdma_io::Error::ConnectionFault("test accept failure"))
-        });
+        let fail = || async { Err(rdma_io::Error::ConnectionFault("test accept failure")) };
+        let incoming = RdmaIncoming::<SendRecvStream>::fail_fast(fail);
         let err = serve_connections(incoming, std::future::pending(), echo::stream_echo_conn)
             .await
             .unwrap_err();
-        assert!(matches!(
-            err.downcast_ref::<rdma_io::Error>(),
-            Some(rdma_io::Error::ConnectionFault("test accept failure"))
-        ));
+        assert!(err.to_string().contains("test accept failure"));
+        let mut incoming = RdmaIncoming::<SendRecvStream>::fail_fast(fail);
+        assert!(incoming.next().await.unwrap().is_err());
+        assert!(incoming.next().await.is_none());
     }
 }

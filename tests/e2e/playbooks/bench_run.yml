@@ -25,6 +25,7 @@
       --transport {{ bench_transport | default('send-recv') | quote }}
       --connections {{ bench_connections | default(1) | quote }}
       --in-flight {{ bench_in_flight | default(1) | quote }}
+      --payload {{ bench_payload | default(64) | quote }}
       --ring-max-msg {{ bench_ring_max_msg | default(1500) | quote }}
       --ring-queue-depth {{ bench_ring_queue_depth | default(0) | quote }}
       --cert ~/certs/cert.pem --key ~/certs/key.pem
@@ -105,7 +106,6 @@
               --threads "{{ bench_threads | default(1) }}" \
               --duration "{{ bench_duration | default(10) }}" \
               --warmup "{{ bench_warmup | default(5) }}" \
-              --payload "{{ bench_payload | default(64) }}" \
               {{ ('--target-rps ' ~ bench_target_rps) if (bench_target_rps is defined) else '' }} \
               --report json
           register: bench_result

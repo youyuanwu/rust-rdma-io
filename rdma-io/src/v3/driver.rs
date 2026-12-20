@@ -286,14 +286,18 @@ impl Listener {
     }
 
     /// Wait for a request and create its QP for explicit preposting before
-    /// [`PreparedQueuePair::establish`].
+    /// [`PreparedQueuePair::establish`]. [`Error::ListenerClosed`] means
+    /// the listener or its driver has stopped accepting connections.
     pub async fn prepare_accept(&self, depths: QueueDepths) -> Result<PreparedQueuePair> {
-        let (setup, rx) = self.driver.setup(depths.attributes()?)?;
+        let (setup, rx) = self
+            .driver
+            .setup(depths.attributes()?)
+            .map_err(|_| Error::ListenerClosed("driver shutting down"))?;
         self.accepts
             .unbounded_send(setup)
-            .map_err(|_| Error::ConnectionFault("listener closed"))?;
+            .map_err(|_| Error::ListenerClosed("accept queue closed"))?;
         rx.await
-            .map_err(|_| self.driver.setup_error())?
+            .map_err(|_| Error::ListenerClosed("accept queue closed"))?
             .map(PreparedQueuePair)
     }
 
@@ -825,7 +829,7 @@ impl<R: Reactor> Progress<R> {
                     Ok(None) => {
                         let _ = setup
                             .reply
-                            .send(Err(Error::ConnectionFault("listener device removed")));
+                            .send(Err(Error::ListenerClosed("device removed")));
                         return false;
                     }
                     Ok(Some(cm)) => ready.push((setup, Ok(cm))),
@@ -1592,9 +1596,12 @@ pub(super) mod tests {
                 assert!(waiting.as_mut().now_or_never().is_none());
                 tokio::task::yield_now().await;
                 handle.shutdown();
-                assert!(waiting.await.is_err());
+                assert!(matches!(waiting.await, Err(Error::ListenerClosed(_))));
                 progress.await.unwrap().unwrap();
-                assert!(listener.accept().await.is_err());
+                assert!(matches!(
+                    listener.accept().await,
+                    Err(Error::ListenerClosed(_))
+                ));
             })
             .await
             .unwrap();

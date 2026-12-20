@@ -147,6 +147,12 @@ def load_records(results_dir: str, run_id: Optional[str] = None) -> List[Record]
     modes = {r.mode for r in records if r.scenario == "echo" and r.transport != "tcp"}
     if "stream-echo" in modes and len(modes) > 1:
         raise ValueError("cannot mix raw and stream RDMA echo results; select a single --run-id")
+    # The tables have no API or completion-mode axis. Do not let input
+    # order choose which variant occupies a cell. TCP is unversioned.
+    streams = [r for r in records if r.mode in grid.STREAM_MODES]
+    for field in ("api_version", "completion_mode"):
+        if len({r.data.get(field) for r in streams}) > 1:
+            raise ValueError(f"cannot mix RDMA {field} values; select a single --run-id")
     return records
 
 

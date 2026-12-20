@@ -112,8 +112,10 @@ Fixed sizes — message-rate vs bandwidth.
 >
 > `9216` clears the ~8215 B framed message while still leaving 7 ring slots
 > (`65536 / 9216`); don't push it toward the ring capacity or backpressure breaks. The
-> grid sets this automatically (`bench_ring_max_msg`). `send-recv` uses a 64 KiB stream
-> buffer and is unaffected. See the [run-procedure](run-procedure.md).
+> grid sets this automatically (`bench_ring_max_msg`). `send-recv` uses the echo
+> payload size (capped at 64 KiB) or 64 KiB for framed workloads. At depth 512
+> and 256 connections, 64 B echo requests need about 24 MiB per endpoint for
+> the registered send and receive pools. See the [run-procedure](run-procedure.md).
 
 ## The grid
 

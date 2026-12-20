@@ -40,6 +40,7 @@ pub struct ClientOpts {
 pub struct ServerOpts {
     pub bind: SocketAddr,
     pub connections: usize,
+    pub payload: usize,
     pub completion_mode: crate::streams::FdMode,
     pub cert: PathBuf,
     pub key: PathBuf,

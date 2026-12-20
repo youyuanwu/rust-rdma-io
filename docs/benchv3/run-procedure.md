@@ -147,7 +147,9 @@ scenario's framing:
 
 `9216` clears the ~8215 B framed message while still leaving 7 ring slots (`65536 / 9216`); do not
 push it toward the ring capacity or backpressure breaks (read-ring hangs, credit-ring collapses).
-`send-recv` uses 64 KiB buffers; the TCP baseline is unaffected by this ring knob.
+`send-recv` uses payload-sized echo buffers capped at 64 KiB and 64 KiB
+buffers for HTTP/1.1 and gRPC. Pass the same `--payload` to both endpoints
+for stream echo. The TCP baseline is unaffected by this ring knob.
 The matrix runner sets the right value automatically (`bench_ring_max_msg`).
 
 ```

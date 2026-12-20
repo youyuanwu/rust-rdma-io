@@ -154,7 +154,9 @@ coordinates, payloads, repeats, days, and machines never overwrite each other. A
 `run-summary-<runid>.json` records which coordinates succeeded or failed (a single coordinate
 failure — including a launcher error such as a missing `ansible-playbook` — never aborts the sweep).
 When a `results/` directory accumulates multiple sweeps or SKUs, pass `report.py --run-id <id>` to
-scope a report to one sweep. `report.py` ignores the `.meta.json` sidecars and the run summary
+scope a report to one sweep. The fixed-grid report rejects mixed RDMA stream API versions
+and completion modes, including missing versus explicit metadata. TCP baselines remain
+unversioned. `report.py` ignores the `.meta.json` sidecars and the run summary
 when parsing results (it reads the sidecars only for caption provenance).
 
 A single coordinate failure never aborts the sweep — it is recorded and the sweep continues.
