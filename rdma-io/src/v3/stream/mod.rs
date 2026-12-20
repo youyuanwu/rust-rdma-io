@@ -9,7 +9,7 @@ mod send_recv;
 
 pub use credit::{CreditRingConfig, CreditRingDriver, CreditRingStream};
 pub use read::{ReadRingConfig, ReadRingDriver, ReadRingStream};
-pub use send_recv::{SendRecvConfig, SendRecvStream};
+pub use send_recv::{SendRecvConfig, SendRecvDriver, SendRecvStream};
 
 use crate::v3::{PostError, RdmaBufMut, RegisteredBuf};
 use crate::{Error, Result};

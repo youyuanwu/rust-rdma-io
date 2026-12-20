@@ -11,7 +11,7 @@ use rdma_io::v3::stream::{
 use rdma_io::v3::{RdmaDriver, TokioReactor};
 use rdma_io_tests::greeter_service::{GreeterClient, GreeterServer, MyGreeter};
 use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for, retry_addr_in_use};
-use rdma_io_tonic::{Handoff, RdmaConnector, RdmaIncoming, TokioRdmaStream};
+use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 use tonic::transport::{Channel, Endpoint, Server};
@@ -46,13 +46,13 @@ pub async fn run(
     let tasks = Arc::new(Mutex::new(JoinSet::new()));
 
     macro_rules! supervised {
-        ($stream:ty, $config:expr, $pair:path) => {{
+        ($stream:ty, $config:expr) => {{
             let server_tasks = tasks.clone();
             let incoming = RdmaIncoming::new(move || {
                 let listener = listener.clone();
                 let tasks = server_tasks.clone();
                 async move {
-                    let (stream, progress) = $pair(<$stream>::accept(&listener, $config).await?);
+                    let (stream, progress) = <$stream>::accept(&listener, $config).await?;
                     tasks.lock().unwrap().spawn(progress);
                     Ok(stream)
                 }
@@ -62,11 +62,10 @@ pub async fn run(
                 let driver = driver.clone();
                 let tasks = client_tasks.clone();
                 async move {
-                    let connection = retry_addr_in_use("tonic connect", || {
+                    let (stream, progress) = retry_addr_in_use("tonic connect", || {
                         <$stream>::connect(&driver, addr, $config)
                     })
                     .await?;
-                    let (stream, progress) = $pair(connection);
                     tasks.lock().unwrap().spawn(progress);
                     Ok(stream)
                 }
@@ -76,17 +75,9 @@ pub async fn run(
     }
 
     let server = match protocol {
-        Protocol::SendRecv(config) => supervised!(SendRecvStream, config, Handoff::new),
-        Protocol::CreditRing => supervised!(
-            CreditRingStream,
-            CreditRingConfig::default(),
-            std::convert::identity
-        ),
-        Protocol::ReadRing => supervised!(
-            ReadRingStream,
-            ReadRingConfig::default(),
-            std::convert::identity
-        ),
+        Protocol::SendRecv(config) => supervised!(SendRecvStream, config),
+        Protocol::CreditRing => supervised!(CreditRingStream, CreditRingConfig::default()),
+        Protocol::ReadRing => supervised!(ReadRingStream, ReadRingConfig::default()),
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut tasks = std::mem::take(&mut *tasks.lock().unwrap());

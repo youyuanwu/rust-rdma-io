@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, ready};
 
 use futures::future::BoxFuture;
+use futures::task::AtomicWaker;
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::lifecycle::Lifecycle;
@@ -85,50 +85,79 @@ impl SendRecvConfig {
 
 type SendTicket = Submitted<op::Send<RegisteredBuf>>;
 const DRAINED: u8 = 2;
+const BUDGET: usize = 32;
 
 enum Phase {
     Open,
     Sealed,
+    PostingFin,
     FinPosted(SendTicket),
     FinSent,
     DrainedPosted(SendTicket),
     Closing,
-    Finished,
+}
+
+enum Repost {
+    Idle,
+    Posting,
+    Deferred(RegisteredBuf),
+    Stopped,
+}
+
+struct State {
+    phase: Phase,
+    posting_send: bool,
+    sends: VecDeque<SendTicket>,
+    receives: VecDeque<Submitted<op::Recv<RegisteredBuf>>>,
+    readable: VecDeque<RegisteredBuf>,
+    offset: usize,
+    repost: Repost,
+    peer_fin: bool,
+    peer_drained: bool,
+    invalid_receive: bool,
+    failure: Option<Error>,
 }
 
 struct Control {
     qp: QueuePair,
+    role: StreamRole,
+    pool: RegisteredBufPool,
+    state: Mutex<State>,
+    reader: AtomicWaker,
+    writer: AtomicWaker,
     life: Lifecycle,
 }
 
 impl AbortTarget for Control {
     fn abort(&self) {
         if self.life.abort() {
-            self.qp.abort();
+            self.stop();
         }
     }
 }
 
 /// An ordered byte stream over plain RC SEND/RECV, with no wire framing.
 ///
-/// Keep the caller's v3 driver running. Writes post one SEND and may accept
+/// Drive both [`SendRecvDriver`] and the shared RDMA driver from setup.
+/// Writes post one SEND and may accept
 /// a prefix. Flush waits for local completions, not peer consumption. Close
-/// seals writes and sends FIN; reads remain available. Both peers must read
-/// through EOF and drive [`Self::finish`] under a caller-supplied deadline.
-/// Dropping an unfinished stream aborts it. Keep reading while writing on
+/// seals writes and sends FIN; reads remain available. Normal drop releases
+/// unread data and requests graceful shutdown. Keep reading while writing on
 /// both peers: unread data eventually exhausts the bounded receive queues.
 pub struct SendRecvStream {
     control: Arc<Control>,
-    role: StreamRole,
-    pool: RegisteredBufPool,
-    sends: VecDeque<SendTicket>,
-    receives: VecDeque<Submitted<op::Recv<RegisteredBuf>>>,
-    partial: Option<(RegisteredBuf, usize)>,
-    repost: Option<RegisteredBuf>,
-    eof: bool,
-    phase: Phase,
+}
+
+/// Collects SEND completions, takes over receives at write shutdown and
+/// completes the FIN/DRAINED barrier. Success includes local QP retirement.
+/// Bound the wait for peer FIN; dropping an unfinished driver aborts it.
+#[must_use = "drive this future alongside the stream and check its result"]
+pub struct SendRecvDriver {
+    control: Arc<Control>,
     closed: BoxFuture<'static, CloseReason>,
-    retirement: Option<BoxFuture<'static, Result<()>>>,
+    reason: Option<CloseReason>,
+    retirement: BoxFuture<'static, Result<()>>,
+    done: bool,
 }
 
 impl Drop for SendRecvStream {
@@ -148,7 +177,7 @@ impl SendRecvStream {
         driver: &DriverHandle,
         addr: SocketAddr,
         config: SendRecvConfig,
-    ) -> Result<Self> {
+    ) -> Result<(Self, SendRecvDriver)> {
         let role = StreamRole::Connector;
         let depths = config.queue_depths(role)?;
         let prepared = driver.prepare_connect(addr, depths).await?;
@@ -156,7 +185,10 @@ impl SendRecvStream {
     }
 
     /// Accept with stream-owned receives posted before the handshake.
-    pub async fn accept(listener: &Listener, config: SendRecvConfig) -> Result<Self> {
+    pub async fn accept(
+        listener: &Listener,
+        config: SendRecvConfig,
+    ) -> Result<(Self, SendRecvDriver)> {
         let role = StreamRole::Acceptor;
         let depths = config.queue_depths(role)?;
         let prepared = listener.prepare_accept(depths).await?;
@@ -168,7 +200,7 @@ impl SendRecvStream {
         config: SendRecvConfig,
         depths: QueueDepths,
         role: StreamRole,
-    ) -> Result<Self> {
+    ) -> Result<(Self, SendRecvDriver)> {
         let caps = prepared.capabilities()?;
         let count = depths.recv as usize;
         if caps.recv_capacity < count || caps.send_capacity < depths.send as usize {
@@ -192,28 +224,35 @@ impl SendRecvStream {
         let qp = prepared.establish().await?;
         let sender = qp.clone();
         let receiver = qp.clone();
-        let retirement = async move {
-            match receiver.closed().await {
-                CloseReason::LocalClose | CloseReason::PeerDisconnected => receiver.retired().await,
-                _ => Err(Error::ConnectionFault("SEND/RECV connection failed")),
-            }
-        };
-        Ok(Self {
-            control: Arc::new(Control {
-                qp,
-                life: Lifecycle::default(),
-            }),
+        let control = Arc::new(Control {
+            qp,
             role,
             pool,
-            sends: VecDeque::new(),
-            receives,
-            partial: None,
-            repost: None,
-            eof: false,
-            phase: Phase::Open,
+            life: Lifecycle::default(),
+            reader: AtomicWaker::new(),
+            writer: AtomicWaker::new(),
+            state: Mutex::new(State {
+                phase: Phase::Open,
+                posting_send: false,
+                sends: VecDeque::with_capacity(depths.send as usize),
+                receives,
+                readable: VecDeque::with_capacity(count),
+                offset: 0,
+                repost: Repost::Idle,
+                peer_fin: false,
+                peer_drained: false,
+                invalid_receive: false,
+                failure: None,
+            }),
+        });
+        let driver = SendRecvDriver {
+            control: control.clone(),
             closed: Box::pin(async move { sender.closed().await }),
-            retirement: Some(Box::pin(retirement)),
-        })
+            reason: None,
+            retirement: Box::pin(async move { receiver.retired().await }),
+            done: false,
+        };
+        Ok((Self { control }, driver))
     }
 
     /// Request forced teardown. This does not establish DMA retirement.
@@ -226,298 +265,553 @@ impl SendRecvStream {
         StreamAbort::new(&self.control)
     }
 
-    fn failed(&self) -> bool {
-        self.control.life.aborted()
-    }
-
-    fn fail(&self, error: Error) -> io::Error {
-        self.abort();
-        io::Error::other(error)
-    }
-
-    fn poll_retirement(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // After the first CM cause, abort cannot wake closed() again. The
-        // receive/finish waiter must not depend on another CQE to notice it.
-        self.control.life.progress.register(cx.waker());
-        if self.failed() {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
-        }
-        if let Some(wait) = &mut self.retirement {
-            let result = ready!(wait.as_mut().poll(cx));
-            self.retirement = None;
-            result.map_err(|error| self.fail(error))?;
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    fn repost(&mut self, slot: RegisteredBuf) -> Result<()> {
-        if self.control.qp.close_reason().is_some() {
-            return Ok(());
-        }
-        match self.control.qp.try_submit(op::Recv::new(slot)) {
-            Ok(ticket) => self.receives.push_back(ticket),
-            Err(PostError::Rejected(Error::WouldBlock, op)) => {
-                self.repost = Some(op.into_inner());
-            }
-            // Still deliver successful messages queued before disconnect.
-            Err(PostError::Rejected(Error::ConnectionFault(_), _))
-                if self.control.qp.is_closing() => {}
-            Err(error) => return Err(post_error(error)),
-        }
-        Ok(())
-    }
-
-    // Return None only after collecting all posted slots. A CM event or an
-    // unused flushed slot can precede dispatch of a successful receive.
-    fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<RegisteredBuf>>> {
-        while let Some(ticket) = self.receives.front_mut() {
-            let (result, buf) = ready!(Pin::new(ticket).poll(cx));
-            self.receives.pop_front();
-            if flushed(&result) {
-                continue;
-            }
-            match result.map_err(|error| self.fail(error))? {
-                RecvEvent::Message { imm: None, .. } => return Poll::Ready(Ok(Some(buf))),
-                _ => {
-                    return Poll::Ready(Err(
-                        self.fail(Error::ConnectionFault("expected a plain SEND"))
-                    ));
-                }
-            }
-        }
-        Poll::Ready(Ok(None))
-    }
-
-    fn poll_required(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<RegisteredBuf>> {
-        let next = match self.poll_receive(cx)? {
-            Poll::Ready(next) => next,
-            Poll::Pending => {
-                ready!(self.poll_retirement(cx))?;
-                ready!(self.poll_receive(cx))?
-            }
-        };
-        match next {
-            Some(buf) => Poll::Ready(Ok(buf)),
-            None => {
-                self.abort();
-                Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
-            }
-        }
-    }
-
     fn poll_bytes(
         &mut self,
         cx: &mut Context<'_>,
         capacity: usize,
         copy: impl FnOnce(&[u8]),
     ) -> Poll<io::Result<usize>> {
-        if capacity == 0 || self.eof {
+        if capacity == 0 {
             return Poll::Ready(Ok(0));
         }
-        if self.failed() {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
-        }
-        if self.partial.is_none() {
-            if let Some(slot) = self.repost.take() {
-                self.repost(slot).map_err(|error| self.fail(error))?;
-                if self.repost.is_some() {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
+        let control = &self.control;
+        control.reader.register(cx.waker());
+        let mut state = control.state.lock().unwrap();
+        if !control.life.aborted() {
+            if matches!(state.repost, Repost::Posting | Repost::Deferred(_))
+                || matches!(state.phase, Phase::PostingFin)
+            {
+                return Poll::Pending;
+            }
+            if matches!(state.phase, Phase::Open)
+                && state.failure.is_none()
+                && state.readable.is_empty()
+                && !state.peer_fin
+            {
+                // The mutex is the collector claim. After sealing, only the
+                // driver can replace the waker of a cancelled read.
+                match state.collect_one(cx, control.role) {
+                    Ok(false) => return Poll::Pending,
+                    Ok(true) if state.peer_fin => {
+                        drop(state);
+                        control.life.progress.wake();
+                        return Poll::Ready(Ok(0));
+                    }
+                    Ok(true) if state.readable.is_empty() => {
+                        drop(state);
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    Ok(true) => {}
+                    Err(error) => {
+                        control.fail(state, error);
+                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+                    }
                 }
             }
-            let buf = ready!(self.poll_required(cx))?;
-            if buf.is_empty() {
-                // Never repost FIN. The connector already has a DRAINED slot.
-                self.eof = true;
+        }
+        let Some(buf) = state.readable.front() else {
+            if state.peer_fin {
                 return Poll::Ready(Ok(0));
             }
-            self.partial = Some((buf, 0));
-        }
-        let (buf, offset) = self.partial.as_mut().unwrap();
-        let n = capacity.min(buf.len() - *offset);
-        copy(&buf.as_slice()[*offset..*offset + n]);
-        *offset += n;
-        if *offset == buf.len() {
-            let (slot, _) = self.partial.take().unwrap();
-            if let Err(error) = self.repost(slot) {
-                // The bytes have already been copied into the caller's buffer.
-                tracing::error!(%error, "SEND/RECV repost failed");
-                self.abort();
+            if control.life.aborted() {
+                let kind = if control.qp.close_reason() == Some(CloseReason::PeerDisconnected) {
+                    io::ErrorKind::UnexpectedEof
+                } else {
+                    io::ErrorKind::ConnectionAborted
+                };
+                return Poll::Ready(Err(kind.into()));
+            }
+            return Poll::Pending;
+        };
+        let len = buf.len();
+        let n = capacity.min(len - state.offset);
+        copy(&buf.as_slice()[state.offset..state.offset + n]);
+        state.offset += n;
+        if state.offset == len {
+            if control.life.aborted() {
+                state.repost = Repost::Stopped;
+            }
+            if let Some(slot) = state.consume() {
+                drop(state);
+                control.repost(slot);
             }
         }
         Poll::Ready(Ok(n))
     }
 
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.failed() {
+        self.control.writer.register(cx.waker());
+        let state = self.control.state.lock().unwrap();
+        if state.failure.is_some() || self.control.life.aborted() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        while let Some(ticket) = self.sends.front_mut() {
-            match Pin::new(ticket).poll(cx) {
-                Poll::Ready((Ok(()), _)) => {
-                    self.sends.pop_front();
-                }
-                Poll::Ready((Err(error), _)) => return Poll::Ready(Err(self.fail(error))),
-                Poll::Pending => return self.poll_send_failure(cx),
-            }
+        if state.sends.is_empty() && !state.posting_send {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
         }
-        Poll::Ready(Ok(()))
-    }
-
-    // A quarantined operation may never return its buffer.
-    fn poll_send_failure(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let reason = ready!(self.closed.as_mut().poll(cx));
-        self.abort();
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            format!("connection ended with outstanding SENDs: {reason:?}"),
-        )))
     }
 
     fn poll_send(&mut self, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
         if bufs.iter().all(|buf| buf.is_empty()) {
             return Poll::Ready(Ok(0));
         }
-        if !matches!(self.phase, Phase::Open) || self.control.qp.close_reason().is_some() {
+        let control = &self.control;
+        control.writer.register(cx.waker());
+        let mut state = control.state.lock().unwrap();
+        if !matches!(state.phase, Phase::Open)
+            || state.failure.is_some()
+            || control.life.aborted()
+            || control.qp.close_reason().is_some()
+        {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let drained = self.poll_drain(cx)?.is_ready();
-        let (n, ticket) = ready!(self.poll_post(cx, bufs, drained))?;
-        self.sends.push_back(ticket);
-        Poll::Ready(Ok(n))
+        state.posting_send = true;
+        drop(state);
+        let result = control.post(bufs);
+        let mut state = control.state.lock().unwrap();
+        state.posting_send = false;
+        let idle = state.sends.is_empty();
+        let resume = state.failure.is_some() || !matches!(state.phase, Phase::Open);
+        let output = match result {
+            Ok(Some((n, ticket))) => {
+                state.sends.push_back(ticket);
+                Poll::Ready(Ok(n))
+            }
+            Ok(None) => Poll::Pending,
+            Err(error) => {
+                control.fail(state, error);
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+        };
+        drop(state);
+        if resume || (idle && output.is_ready()) {
+            control.life.progress.wake();
+        }
+        if idle && output.is_pending() {
+            cx.waker().wake_by_ref();
+        }
+        output
     }
 
-    fn poll_post(
-        &mut self,
-        cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-        drained: bool,
-    ) -> Poll<io::Result<(usize, SendTicket)>> {
-        // The oldest ticket wakes us on capacity pressure. With no outstanding
-        // tickets only transient lock contention remains, which has no waker.
-        let blocked = || {
-            if drained {
-                cx.waker().wake_by_ref();
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let control = &self.control;
+        control.writer.register(cx.waker());
+        let mut state = control.state.lock().unwrap();
+        if state.failure.is_some() || control.life.aborted() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        match state.phase {
+            Phase::Open => {
+                state.phase = Phase::Sealed;
+                drop(state);
+                control.life.progress.wake();
+                Poll::Pending
             }
-            Poll::Pending
-        };
-        let mut slot = match self.pool.try_acquire() {
-            Ok(slot) => slot,
-            Err(Error::WouldBlock) => return blocked(),
-            Err(error) => return Poll::Ready(Err(self.fail(error))),
-        };
-        let capacity = slot.capacity();
-        let n = super::gather(&mut slot, bufs, capacity).map_err(|error| self.fail(error))?;
-        match self.control.qp.try_submit(op::Send::new(slot)) {
-            Ok(ticket) => Poll::Ready(Ok((n, ticket))),
-            Err(PostError::Rejected(Error::WouldBlock | Error::UncollectedResults, _)) => blocked(),
-            Err(PostError::Rejected(error, _) | PostError::Fault(error)) => {
-                Poll::Ready(Err(self.fail(error)))
-            }
+            Phase::Sealed | Phase::PostingFin | Phase::FinPosted(_) => Poll::Pending,
+            _ => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl State {
+    fn consume(&mut self) -> Option<RegisteredBuf> {
+        let slot = self.readable.pop_front()?;
+        self.offset = 0;
+        if matches!(self.repost, Repost::Idle) {
+            self.repost = Repost::Posting;
+            Some(slot)
+        } else {
+            None
         }
     }
 
-    fn check_trailing(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if let Poll::Ready(Some(_)) = self.poll_receive(cx)? {
-            return Err(self.fail(Error::ConnectionFault("unexpected SEND after FIN")));
+    // A flushed unused receive is not the end of the successful prefix.
+    fn collect_one(&mut self, cx: &mut Context<'_>, role: StreamRole) -> Result<bool> {
+        let Some(ticket) = self.receives.front_mut() else {
+            return Ok(false);
+        };
+        let Poll::Ready((result, buf)) = Pin::new(ticket).poll(cx) else {
+            return Ok(false);
+        };
+        self.receives.pop_front();
+        if self.invalid_receive || flushed(&result) {
+            return Ok(true);
+        }
+        if let Err(error) = self.apply_receive(role, result, buf) {
+            self.invalid_receive = true;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn apply_receive(
+        &mut self,
+        role: StreamRole,
+        result: Result<RecvEvent>,
+        buf: RegisteredBuf,
+    ) -> Result<()> {
+        if !matches!(result?, RecvEvent::Message { imm: None, .. }) {
+            return Err(Error::ConnectionFault("expected a plain SEND"));
+        }
+        if self.peer_fin {
+            if role != StreamRole::Connector
+                || self.peer_drained
+                || buf.as_slice() != [DRAINED]
+                || matches!(self.phase, Phase::Open | Phase::Sealed | Phase::PostingFin)
+            {
+                return Err(Error::ConnectionFault("unexpected SEND after FIN"));
+            }
+            self.peer_drained = true;
+        } else if buf.is_empty() {
+            self.peer_fin = true;
+            self.repost = Repost::Stopped;
+        } else {
+            self.readable.push_back(buf);
         }
         Ok(())
     }
 
-    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.failed() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if matches!(self.phase, Phase::Open) {
-            self.phase = Phase::Sealed;
-        }
-        if matches!(self.phase, Phase::Sealed) {
-            ready!(self.poll_drain(cx))?;
-            if self.eof {
-                // A DRAINED already visible before FIN submission is premature.
-                self.check_trailing(cx)?;
-            }
-            let (_, ticket) = ready!(self.poll_post(cx, &[], true))?;
-            self.phase = Phase::FinPosted(ticket);
-        }
-        if let Phase::FinPosted(ticket) = &mut self.phase {
-            let Poll::Ready((result, _)) = Pin::new(ticket).poll(cx) else {
-                return self.poll_send_failure(cx);
+    fn collect_sends(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        for _ in 0..BUDGET {
+            let Some(ticket) = self.sends.front_mut() else {
+                break;
             };
-            result.map_err(|error| self.fail(error))?;
-            self.phase = Phase::FinSent;
+            let Poll::Ready((result, _)) = Pin::new(ticket).poll(cx) else {
+                return Ok(());
+            };
+            self.sends.pop_front();
+            result?;
         }
-        Poll::Ready(Ok(()))
+        if let Phase::FinPosted(ticket) | Phase::DrainedPosted(ticket) = &mut self.phase
+            && let Poll::Ready((result, _)) = Pin::new(ticket).poll(cx)
+        {
+            result?;
+            self.phase = if matches!(self.phase, Phase::FinPosted(_)) {
+                Phase::FinSent
+            } else {
+                Phase::Closing
+            };
+        }
+        Ok(())
+    }
+}
+
+impl Control {
+    fn stop(&self) {
+        self.qp.abort();
+        self.reader.wake();
+        self.writer.wake();
     }
 
-    /// After reading EOF, finish local writes and the shutdown handshake,
-    /// then wait for QP retirement. Returns `InvalidInput` before read EOF.
-    /// Cancelling the wait preserves progress; both peers must resume it.
-    /// Success describes this endpoint only, not the peer's final outcome.
-    pub async fn finish(&mut self) -> io::Result<()> {
-        if !self.eof {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "read through EOF before finish",
-            ));
+    // Internal QP abort flushes the RQ. Only explicit abort or driver
+    // cancellation may interrupt collection of the remaining receive tickets.
+    fn fail(&self, mut state: MutexGuard<'_, State>, error: Error) {
+        let first = state.failure.is_none();
+        state.failure.get_or_insert(error);
+        if !matches!(state.repost, Repost::Posting) {
+            state.repost = Repost::Stopped;
         }
-        poll_fn(|cx| self.poll_shutdown(cx)).await?;
-        if matches!(self.phase, Phase::Finished) {
-            return Ok(());
+        drop(state);
+        if first {
+            self.stop();
+        } else {
+            self.reader.wake();
         }
-        if matches!(self.phase, Phase::FinSent) {
-            match self.role {
-                StreamRole::Connector => {
-                    let buf = poll_fn(|cx| self.poll_required(cx)).await?;
-                    if buf.as_slice() != [DRAINED] || self.control.qp.is_closing() {
-                        return Err(
-                            self.fail(Error::ConnectionFault("expected DRAINED before disconnect"))
-                        );
-                    }
-                    self.control.qp.request_close();
-                    self.phase = Phase::Closing;
-                }
-                StreamRole::Acceptor => {
-                    let (_, ticket) = poll_fn(|cx| {
-                        self.check_trailing(cx)?;
-                        self.poll_post(cx, &[IoSlice::new(&[DRAINED])], true)
-                    })
-                    .await?;
-                    self.phase = Phase::DrainedPosted(ticket);
+        self.life.progress.wake();
+    }
+
+    fn post(&self, bufs: &[IoSlice<'_>]) -> Result<Option<(usize, SendTicket)>> {
+        let mut slot = match self.pool.try_acquire() {
+            Ok(slot) => slot,
+            Err(Error::WouldBlock) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let capacity = slot.capacity();
+        let n = super::gather(&mut slot, bufs, capacity)?;
+        match self.qp.try_submit(op::Send::new(slot)) {
+            Ok(ticket) => Ok(Some((n, ticket))),
+            Err(PostError::Rejected(Error::WouldBlock | Error::UncollectedResults, _)) => Ok(None),
+            Err(error) => Err(post_error(error)),
+        }
+    }
+
+    // Posting excludes both collectors until the accepted ticket is at the
+    // FIFO tail. No mutex is held across verbs.
+    fn repost(&self, slot: RegisteredBuf) {
+        let posted = if self.qp.close_reason().is_none() {
+            Some(self.qp.try_submit(op::Recv::new(slot)))
+        } else {
+            None
+        };
+        let mut state = self.state.lock().unwrap();
+        let resume = !matches!(state.phase, Phase::Open) || state.failure.is_some();
+        state.repost = match posted {
+            Some(Ok(ticket)) => {
+                state.receives.push_back(ticket);
+                if state.failure.is_some() {
+                    Repost::Stopped
+                } else {
+                    Repost::Idle
                 }
             }
+            Some(Err(PostError::Rejected(Error::WouldBlock, op))) if state.failure.is_none() => {
+                Repost::Deferred(op.into_inner())
+            }
+            Some(Err(PostError::Rejected(Error::ConnectionFault(_), _)))
+                if self.qp.is_closing() =>
+            {
+                Repost::Stopped
+            }
+            Some(Err(error)) => {
+                state.repost = Repost::Stopped;
+                self.fail(state, post_error(error));
+                return;
+            }
+            None => Repost::Stopped,
+        };
+        let deferred = matches!(state.repost, Repost::Deferred(_));
+        drop(state);
+        if resume || deferred {
+            self.life.progress.wake();
         }
-        poll_fn(|cx| self.poll_finish(cx)).await
+    }
+}
+
+impl SendRecvDriver {
+    /// Observe application drop, not write shutdown. The detached wait retains
+    /// neither the driver nor the QP.
+    pub fn released(&self) -> impl Future<Output = std::time::Instant> + Send + 'static + use<> {
+        self.control.life.released()
     }
 
-    fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // Peer disconnect can overtake the acceptor's last SEND CQE. Require
-        // its actual success, and check for extra messages even during drain.
-        let retirement = self.poll_retirement(cx)?;
-        self.check_trailing(cx)?;
-        if let Phase::DrainedPosted(ticket) = &mut self.phase {
-            let (result, _) = ready!(Pin::new(ticket).poll(cx));
-            result.map_err(|error| self.fail(error))?;
-            self.phase = Phase::Closing;
+    fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let control = &self.control;
+        control.life.progress.register(cx.waker());
+        if self.reason.is_none()
+            && let Poll::Ready(reason) = self.closed.as_mut().poll(cx)
+        {
+            self.reason = Some(reason);
         }
-        ready!(retirement);
-        if !self.receives.is_empty() {
+        let mut state = control.state.lock().unwrap();
+        if control.life.is_released() && matches!(state.phase, Phase::Open) {
+            state.phase = Phase::Sealed;
+        }
+        if control.life.aborted() {
+            return Poll::Ready(Err(Error::ConnectionFault("SEND/RECV aborted")));
+        }
+        if state.failure.is_none() {
+            let before = state.sends.len();
+            let fin = matches!(state.phase, Phase::FinPosted(_));
+            if let Err(error) = state.collect_sends(cx) {
+                control.fail(state, error);
+                return Poll::Pending;
+            }
+            let collected = before - state.sends.len();
+            if collected > 0 || (fin && matches!(state.phase, Phase::FinSent)) {
+                drop(state);
+                control.writer.wake();
+                if collected == BUDGET {
+                    cx.waker().wake_by_ref();
+                }
+                state = control.state.lock().unwrap();
+            }
+            // Peer disconnect can overtake the acceptor's final DRAINED CQE.
+            if let Some(reason) = self.reason
+                && !matches!(
+                    (control.role, reason, &state.phase),
+                    (
+                        StreamRole::Connector,
+                        CloseReason::LocalClose,
+                        Phase::Closing
+                    ) | (
+                        StreamRole::Acceptor,
+                        CloseReason::PeerDisconnected,
+                        Phase::DrainedPosted(_) | Phase::Closing
+                    )
+                )
+            {
+                control.fail(
+                    state,
+                    Error::ConnectionFault("unexpected SEND/RECV disconnect"),
+                );
+                return Poll::Pending;
+            }
+        }
+
+        match state.repost {
+            Repost::Posting => return Poll::Pending,
+            Repost::Deferred(_) => {
+                let Repost::Deferred(slot) = std::mem::replace(&mut state.repost, Repost::Posting)
+                else {
+                    unreachable!()
+                };
+                drop(state);
+                control.repost(slot);
+                control.reader.wake();
+                state = control.state.lock().unwrap();
+                if matches!(state.repost, Repost::Posting | Repost::Deferred(_)) {
+                    return Poll::Pending;
+                }
+            }
+            _ => {}
+        }
+        if matches!(state.phase, Phase::Open) && state.failure.is_none() && !state.peer_fin {
             return Poll::Pending;
         }
-        let expected = match self.role {
-            StreamRole::Connector => CloseReason::LocalClose,
-            StreamRole::Acceptor => CloseReason::PeerDisconnected,
+
+        // Inspect the entire ready prefix before authorizing FIN, including
+        // a premature DRAINED behind data, a retry, or a budget boundary.
+        let empty = state.readable.is_empty();
+        let peer_fin = state.peer_fin;
+        let mut collected = 0;
+        while collected < BUDGET {
+            match state.collect_one(cx, control.role) {
+                Ok(false) => break,
+                Ok(true) => collected += 1,
+                Err(error) => {
+                    control.fail(state, error);
+                    return Poll::Pending;
+                }
+            }
+        }
+        let notify = (empty && !state.readable.is_empty()) || peer_fin != state.peer_fin;
+        let result = if collected == BUDGET {
+            drop(state);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else if state.failure.is_some() {
+            let drained = state.receives.is_empty() && !state.posting_send;
+            drop(state);
+            if drained {
+                Poll::Ready(Err(Error::ConnectionFault("SEND/RECV failed")))
+            } else {
+                Poll::Pending
+            }
+        } else {
+            self.advance(cx, state)
         };
-        if self.control.qp.close_reason() != Some(expected) {
-            return Poll::Ready(Err(
-                self.fail(Error::ConnectionFault("unexpected disconnect"))
-            ));
+        if notify {
+            control.reader.wake();
         }
-        if !self.control.life.finish() {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        result
+    }
+
+    fn advance(&self, cx: &mut Context<'_>, mut state: MutexGuard<'_, State>) -> Poll<Result<()>> {
+        let control = &self.control;
+        if control.life.aborted() {
+            return Poll::Ready(Err(Error::ConnectionFault("SEND/RECV aborted")));
         }
-        self.phase = Phase::Finished;
-        Poll::Ready(Ok(()))
+        match state.phase {
+            Phase::Sealed if state.sends.is_empty() && !state.posting_send => {
+                state.phase = Phase::PostingFin;
+                drop(state);
+                let result = control.post(&[]);
+                let mut state = control.state.lock().unwrap();
+                state.phase = match result {
+                    Ok(Some((_, ticket))) => Phase::FinPosted(ticket),
+                    Ok(None) => Phase::Sealed,
+                    Err(error) => {
+                        state.phase = Phase::Sealed;
+                        control.fail(state, error);
+                        return Poll::Pending;
+                    }
+                };
+                drop(state);
+                control.reader.wake();
+                cx.waker().wake_by_ref();
+            }
+            Phase::FinSent if state.peer_fin && control.role == StreamRole::Acceptor => {
+                drop(state);
+                match control.post(&[IoSlice::new(&[DRAINED])]) {
+                    Ok(Some((_, ticket))) => {
+                        control.state.lock().unwrap().phase = Phase::DrainedPosted(ticket)
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        control.fail(control.state.lock().unwrap(), error);
+                        return Poll::Pending;
+                    }
+                }
+                cx.waker().wake_by_ref();
+            }
+            Phase::FinSent if state.peer_drained => {
+                if control.qp.is_closing() {
+                    control.fail(
+                        state,
+                        Error::ConnectionFault("expected DRAINED before disconnect"),
+                    );
+                    return Poll::Pending;
+                }
+                state.phase = Phase::Closing;
+                drop(state);
+                control.qp.request_close();
+            }
+            Phase::Closing if self.reason.is_some() && state.receives.is_empty() => {
+                return Poll::Ready(Ok(()));
+            }
+            _ => {}
+        }
+        Poll::Pending
+    }
+
+    fn discard(&self, cx: &mut Context<'_>) {
+        for _ in 0..BUDGET {
+            let mut state = self.control.state.lock().unwrap();
+            if state.readable.is_empty()
+                || matches!(state.repost, Repost::Posting | Repost::Deferred(_))
+            {
+                return;
+            }
+            if let Some(slot) = state.consume() {
+                drop(state);
+                self.control.repost(slot);
+            }
+        }
+        cx.waker().wake_by_ref();
+    }
+}
+
+impl Future for SendRecvDriver {
+    type Output = Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let result = self.turn(cx);
+        if self.control.life.is_released() && !self.control.life.aborted() {
+            self.discard(cx);
+        }
+        let result = match ready!(result) {
+            Ok(()) => ready!(self.retirement.as_mut().poll(cx)),
+            Err(error) => Err(error),
+        };
+        self.done = true;
+        let control = &self.control;
+        if result.is_ok() && control.life.finish() {
+            control.life.progress.take();
+            return Poll::Ready(Ok(()));
+        }
+        control.life.abort();
+        control.stop();
+        let error = control
+            .state
+            .lock()
+            .unwrap()
+            .failure
+            .take()
+            .or(result.err());
+        Poll::Ready(Err(
+            error.unwrap_or(Error::ConnectionFault("SEND/RECV aborted"))
+        ))
+    }
+}
+
+impl Drop for SendRecvDriver {
+    fn drop(&mut self) {
+        if !self.done {
+            self.control.life.abort();
+            self.control.stop();
+        }
     }
 }
 
@@ -606,6 +900,161 @@ impl tokio::io::AsyncWrite for SendRecvStream {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn failed_send_drains_dispatched_reply_before_reporting_error() {
+        use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
+        use crate::v3::op::private::Direction;
+        use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+        use crate::wc::WorkCompletion;
+        use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+
+        let device = require_rdma_device!(loopback);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        for mode in CompletionMode::TEST_MODES {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (handle, driver) = RdmaDriver::builder()
+                    .reactor(TokioReactor)
+                    .completion_mode(mode)
+                    .build(ctx.clone())
+                    .unwrap();
+                let driver = tokio::spawn(driver.run());
+                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let config = SendRecvConfig::default();
+                let role = StreamRole::Connector;
+                let depths = config.queue_depths(role).unwrap();
+                for fin in [false, true] {
+                    let prepared = handle
+                        .prepare_connect(listener.local_addr(), depths)
+                        .await
+                        .unwrap();
+                    let submitter = prepared.0.submitter.upgrade().unwrap();
+                    let ((mut stream, mut connection), peer) = tokio::try_join!(
+                        SendRecvStream::establish(prepared, config, depths, role),
+                        listener.accept()
+                    )
+                    .unwrap();
+                    assert!(stream.read(&mut [0]).now_or_never().is_none());
+                    let buf = RegisteredBuf::register(peer.pd(), b"last".to_vec()).unwrap();
+                    let (result, mut buf) = peer.send(buf).await;
+                    result.unwrap();
+                    if fin {
+                        buf.set_len(0).unwrap();
+                        peer.send(buf).await.0.unwrap();
+                    }
+
+                    // Dispatch a failed SEND with no hardware WR, before any
+                    // receive is collected, and leave the reader unpolled.
+                    let slot = stream.control.pool.try_acquire().unwrap();
+                    let posting = submitter
+                        .registry
+                        .try_register(op::Send::new(slot))
+                        .map_err(|(error, _)| error)
+                        .unwrap();
+                    let mut wc = WorkCompletion::default();
+                    wc.inner.qp_num = submitter.registry.qp_num();
+                    wc.inner.wr_id = posting.wr_id();
+                    wc.inner.status = rdma_io_sys::IBV_WC_WR_FLUSH_ERR;
+                    stream
+                        .control
+                        .state
+                        .lock()
+                        .unwrap()
+                        .sends
+                        .push_back(posting.posted().unwrap());
+                    submitter.dispatch(Direction::Send, wc).unwrap();
+                    drop(submitter);
+                    assert!((&mut connection).now_or_never().is_none());
+                    assert!(stream.flush().await.is_err());
+                    assert!(matches!(
+                        connection.await,
+                        Err(Error::WorkCompletion {
+                            status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+                            ..
+                        })
+                    ));
+                    let mut reply = Vec::new();
+                    assert_eq!(stream.read_to_end(&mut reply).await.is_ok(), fin);
+                    assert_eq!(reply, b"last");
+                    assert_eq!(stream.read(&mut [0]).await.is_ok(), fin);
+                    peer.retired().await.unwrap();
+                }
+                handle.shutdown();
+                driver.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?} failure drain timed out"));
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn takeover_rejects_ready_drained_across_a_batch_boundary() {
+        use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
+        use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+        use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+
+        let device = require_rdma_device!(loopback);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        for mode in CompletionMode::TEST_MODES {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (handle, driver) = RdmaDriver::builder()
+                    .reactor(TokioReactor)
+                    .completion_mode(mode)
+                    .build(ctx.clone())
+                    .unwrap();
+                let driver = tokio::spawn(driver.run());
+                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let mut config = SendRecvConfig::default();
+                config.recv.buffer_count = BUDGET;
+                config.recv.buffer_size = 1;
+                let role = StreamRole::Connector;
+                let depths = config.queue_depths(role).unwrap();
+                let prepared = handle
+                    .prepare_connect(listener.local_addr(), depths)
+                    .await
+                    .unwrap();
+                let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
+                let ((mut stream, connection), peer) = tokio::try_join!(
+                    SendRecvStream::establish(prepared, config, depths, role),
+                    listener.accept()
+                )
+                .unwrap();
+                let mut slot = RegisteredBuf::register(peer.pd(), vec![7]).unwrap();
+                for _ in 0..BUDGET {
+                    let (result, buf) = peer.send(slot).await;
+                    result.unwrap();
+                    slot = buf;
+                }
+                slot.set_len(0).unwrap();
+                let (result, mut slot) = peer.send(slot).await;
+                result.unwrap();
+                slot.as_mut_slice()[0] = DRAINED;
+                slot.set_len(1).unwrap();
+                peer.send(slot).await.0.unwrap();
+                // A peer SEND completion alone does not imply local dispatch.
+                while registry.unresolved() != 1 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(stream.close().now_or_never().is_none());
+                assert!(matches!(
+                    connection.await,
+                    Err(Error::ConnectionFault("unexpected SEND after FIN"))
+                ));
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, [7; BUDGET]);
+                peer.retired().await.unwrap();
+                handle.shutdown();
+                driver.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?} takeover timed out"));
+        }
+    }
+
     #[test]
     fn pipeline_depth_must_fit_both_receive_windows() {
         let max = (i32::MAX as usize - 3) / 2;
@@ -630,7 +1079,7 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[test_log::test(tokio::test(flavor = "current_thread"))]
-    async fn abort_wakes_finish_after_close_without_waiting_for_retirement() {
+    async fn abort_wakes_driver_after_close_without_waiting_for_retirement() {
         use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
         use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
         use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
@@ -665,36 +1114,32 @@ mod tests {
                     .unwrap();
                 // As in the export retirement test, hold the last verbs QP owner.
                 let last = prepared.0.submitter.upgrade().unwrap();
-                let (mut client, mut server) = tokio::try_join!(
+                let ((mut client, mut finish), (mut server, server_driver)) = tokio::try_join!(
                     SendRecvStream::establish(prepared, config, depths, role),
                     SendRecvStream::accept(&listener, config)
                 )
                 .unwrap();
-                tokio::try_join!(client.close(), server.close()).unwrap();
-                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
-                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+                assert!(client.close().now_or_never().is_none());
+                assert!(server.close().now_or_never().is_none());
                 let abort = client.abort_handle();
                 let qp = client.control.qp.clone();
-                let mut finish = std::pin::pin!(client.finish());
                 tokio::select! {
                     result = &mut finish => panic!("retired with live owner: {result:?}"),
-                    result = server.finish() => result.unwrap(),
+                    result = server_driver => result.unwrap(),
                 }
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
                 assert_eq!(qp.closed().await, CloseReason::LocalClose);
                 let signal = Arc::new(Signal(AtomicBool::new(false)));
                 let waker = Waker::from(signal.clone());
                 assert!(
-                    finish
-                        .as_mut()
+                    Pin::new(&mut finish)
                         .poll(&mut Context::from_waker(&waker))
                         .is_pending()
                 );
                 assert!(abort.abort());
                 assert!(signal.0.load(Ordering::Acquire));
-                assert_eq!(
-                    finish.await.unwrap_err().kind(),
-                    io::ErrorKind::ConnectionAborted
-                );
+                assert!(finish.await.is_err());
                 assert!(qp.retired().now_or_never().is_none());
                 drop(last);
                 qp.retired().await.unwrap();
@@ -765,15 +1210,25 @@ mod tests {
                             }
                         }
                     };
-                    let ((mut receiver, registry), mut sender) =
+                    let (((mut receiver, mut inbound), registry), (mut sender, outbound)) =
                         tokio::try_join!(receiver, sender).unwrap();
-                    receiver.close().await.unwrap();
+                    let outbound = tokio::spawn(outbound);
+                    tokio::select! {
+                        result = receiver.close() => result.unwrap(),
+                        result = &mut inbound => panic!("early exit: {result:?}"),
+                    }
                     let mut byte = [0];
-                    let posted = sender.receives.len();
+                    let posted = sender.control.state.lock().unwrap().receives.len();
                     assert_eq!(sender.read(&mut byte).await.unwrap(), 0);
-                    assert_eq!(sender.receives.len(), posted - 1);
+                    assert_eq!(
+                        sender.control.state.lock().unwrap().receives.len(),
+                        posted - 1
+                    );
                     sender.write_all(b"ab").await.unwrap();
-                    receiver.read_exact(&mut byte).await.unwrap();
+                    tokio::select! {
+                        result = receiver.read_exact(&mut byte) => result.unwrap(),
+                        result = &mut inbound => panic!("early exit: {result:?}"),
+                    }
                     assert_eq!(byte, [b'a']);
 
                     // Hold the one free operation slot without posting a hardware WR.
@@ -784,37 +1239,38 @@ mod tests {
                         .unwrap();
                     receiver.read_exact(&mut byte).await.unwrap();
                     assert_eq!(byte, [b'b']);
-                    assert!(receiver.repost.is_some());
+                    assert!(matches!(
+                        receiver.control.state.lock().unwrap().repost,
+                        Repost::Deferred(_)
+                    ));
                     sender.write_all(b"cd").await.unwrap();
                     sender.close().await.unwrap();
-                    if sender.role == StreamRole::Acceptor {
+                    if sender.control.role == StreamRole::Acceptor {
                         // Require even DRAINED to complete before retrying the repost.
-                        poll_fn(|cx| {
-                            assert!(
-                                std::pin::pin!(sender.finish())
-                                    .as_mut()
-                                    .poll(cx)
-                                    .is_pending()
-                            );
-                            if matches!(sender.phase, Phase::Closing) {
-                                Poll::Ready(())
-                            } else {
-                                Poll::Pending
-                            }
-                        })
-                        .await;
+                        while !matches!(sender.control.state.lock().unwrap().phase, Phase::Closing)
+                        {
+                            assert!(!outbound.is_finished());
+                            tokio::task::yield_now().await;
+                        }
                     }
                     for _ in 0..2 {
+                        assert!((&mut inbound).now_or_never().is_none());
                         assert!(receiver.read(&mut byte).now_or_never().is_none());
-                        assert_eq!(receiver.receives.len(), depths.recv as usize - 1);
+                        assert_eq!(
+                            receiver.control.state.lock().unwrap().receives.len(),
+                            depths.recv as usize - 1
+                        );
                     }
                     drop(hold.unposted().unwrap());
+                    inbound.await.unwrap();
+                    outbound.await.unwrap().unwrap();
                     let mut tail = Vec::new();
                     receiver.read_to_end(&mut tail).await.unwrap();
                     assert_eq!(tail, b"cd");
-                    assert_eq!(receiver.receives.len(), depths.recv as usize - 1);
-                    assert!(receiver.repost.is_none());
-                    tokio::try_join!(receiver.finish(), sender.finish()).unwrap();
+                    assert!(matches!(
+                        receiver.control.state.lock().unwrap().repost,
+                        Repost::Stopped
+                    ));
                 }
                 client.shutdown();
                 server.shutdown();

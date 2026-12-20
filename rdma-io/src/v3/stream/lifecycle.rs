@@ -3,12 +3,11 @@
 #![forbid(unsafe_code)]
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use futures::future::{FutureExt, Shared};
 use futures::task::AtomicWaker;
 
 const ACTIVE: u8 = 0;
@@ -19,8 +18,8 @@ const FINISHED: u8 = 2;
 pub(super) struct Lifecycle {
     outcome: AtomicU8,
     pub progress: AtomicWaker,
-    released: Released,
-    observers: OnceLock<Shared<Released>>,
+    released: Arc<OnceLock<Instant>>,
+    observers: Observers,
 }
 
 impl Lifecycle {
@@ -41,13 +40,16 @@ impl Lifecycle {
     }
 
     pub fn is_released(&self) -> bool {
-        self.released.0.at.get().is_some()
+        self.released.get().is_some()
     }
 
     pub fn released(&self) -> impl Future<Output = Instant> + Send + 'static + use<> {
-        self.observers
-            .get_or_init(|| self.released.clone().shared())
-            .clone()
+        let observer = Arc::new(AtomicWaker::new());
+        self.observers.register(&observer);
+        Released {
+            at: self.released.clone(),
+            observer,
+        }
     }
 
     fn commit(&self, outcome: u8) -> bool {
@@ -61,32 +63,70 @@ impl Lifecycle {
         if std::thread::panicking() {
             self.commit(ABORTED);
         }
-        if self.released.0.at.set(Instant::now()).is_ok() {
+        if self.released.set(Instant::now()).is_ok() {
             self.progress.wake();
-            self.released.0.observer.wake();
+            self.observers.release();
         }
     }
 }
 
 #[derive(Default)]
-struct Notice {
-    at: OnceLock<Instant>,
-    observer: AtomicWaker,
+struct Observers {
+    registrations: AtomicUsize,
+    waiters: Mutex<Vec<Weak<AtomicWaker>>>,
 }
 
-/// The shared observer future registers one waker independent of progress.
-/// Retaining the notice keeps neither the connection state nor the QP alive.
-#[derive(Clone, Default)]
-struct Released(Arc<Notice>);
+impl Observers {
+    // Closing registration hands notification to the last racing registrant.
+    // Drop never waits for a registration lock or allocates a waiter list.
+    const CLOSED: usize = 1 << (usize::BITS - 1);
+
+    fn register(&self, observer: &Arc<AtomicWaker>) {
+        if self
+            .registrations
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < Self::CLOSED).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return;
+        }
+        let mut waiters = self.waiters.lock().unwrap();
+        waiters.retain(|w| w.strong_count() != 0);
+        waiters.push(Arc::downgrade(observer));
+        drop(waiters);
+        if self.registrations.fetch_sub(1, Ordering::AcqRel) == Self::CLOSED + 1 {
+            self.notify();
+        }
+    }
+
+    fn release(&self) {
+        if self.registrations.fetch_or(Self::CLOSED, Ordering::AcqRel) == 0 {
+            self.notify();
+        }
+    }
+
+    fn notify(&self) {
+        let waiters = std::mem::take(&mut *self.waiters.try_lock().expect("registration closed"));
+        for observer in waiters.into_iter().filter_map(|w| w.upgrade()) {
+            observer.wake();
+        }
+    }
+}
+
+struct Released {
+    at: Arc<OnceLock<Instant>>,
+    observer: Arc<AtomicWaker>,
+}
 
 impl Future for Released {
     type Output = Instant;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Instant> {
-        self.0.observer.register(cx.waker());
-        match self.0.at.get() {
+        self.observer.register(cx.waker());
+        match self.at.get() {
             Some(&at) => {
-                self.0.observer.take();
+                self.observer.take();
                 Poll::Ready(at)
             }
             None => Poll::Pending,
@@ -151,6 +191,32 @@ mod tests {
         assert!(at >= before);
         assert_eq!(released.now_or_never(), Some(at));
         assert_eq!(second.now_or_never(), Some(at));
+    }
+
+    #[test]
+    fn release_does_not_wait_for_observer_registration() {
+        let life = Lifecycle::default();
+        let mut first = life.released();
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        assert!(
+            Pin::new(&mut first)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        std::thread::scope(|scope| {
+            let guard = life.observers.waiters.lock().unwrap();
+            let registering = scope.spawn(|| life.released());
+            while life.observers.registrations.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            life.release();
+            assert!(life.is_released());
+            drop(guard);
+            let second = registering.join().unwrap();
+            assert!(signal.0.load(Ordering::Acquire));
+            assert_eq!(first.now_or_never(), second.now_or_never());
+        });
     }
 
     #[test]

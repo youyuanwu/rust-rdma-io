@@ -11,7 +11,7 @@ use rdma_io::v3::stream::{
     SendRecvStream, StreamAbort, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
-use rdma_io_tonic::{Handoff, RdmaConnector, RdmaIncoming, TokioRdmaStream};
+use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -314,7 +314,7 @@ async fn with_driver<T>(
             }
             result = &mut work => result,
         };
-        // Latch failure before dropping the owner can trigger a late handoff.
+        // Latch failure before dropping the owner requests graceful shutdown.
         if result.is_err() {
             protocols.abort.cancel();
         }
@@ -328,7 +328,7 @@ async fn with_driver<T>(
         Ok(value) => match timeout_at(deadline, Protocols::finish(&mut tasks)).await {
             Ok(Err(error)) => Err(error),
             Ok(Ok(())) if Instant::now() < deadline => Ok(value),
-            _ => Err("v3 stream handoff or retirement timed out".into()),
+            _ => Err("v3 stream shutdown or retirement timed out".into()),
         },
         Err(error) => Err(error),
     };
@@ -432,9 +432,9 @@ pub async fn v3_client(
                         let driver = handle.clone();
                         let protocols = protocols.clone();
                         async move {
-                            let (stream, drain) =
-                                Handoff::new(SendRecvStream::connect(&driver, addr, config).await?);
-                            protocols.drive(stream.abort_handle(), drain)?;
+                            let (stream, connection) =
+                                SendRecvStream::connect(&driver, addr, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
                             Ok(stream)
                         }
                     };
@@ -586,9 +586,8 @@ pub async fn v3_server(
                         let l = listener.clone();
                         let protocols = protocols.clone();
                         async move {
-                            let (stream, drain) =
-                                Handoff::new(SendRecvStream::accept(&l, config).await?);
-                            protocols.drive(stream.abort_handle(), drain)?;
+                            let (stream, connection) = SendRecvStream::accept(&l, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
                             Ok(stream)
                         }
                     });

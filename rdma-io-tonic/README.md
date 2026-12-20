@@ -13,7 +13,7 @@ server/client/bidirectional streaming and optional mTLS via OpenSSL.
 Run a driver on each endpoint. Use the local RDMA address on the server and
 the destination address on the client. Keep the driver running while tonic
 uses the connection. For graceful teardown, supervise the
-[SEND/RECV handoff](#supervised-shutdown) or [ring connection driver](#ring-buffer-transports)
+[connection driver](#supervised-shutdown) for every stream
 and join its result before calling `handle.shutdown()` and awaiting `progress.await??`.
 
 ```rust
@@ -25,6 +25,7 @@ let ctx = resolve_context(&TokioReactor, addr).await?;
 let (handle, driver) = RdmaDriver::builder().reactor(TokioReactor).build(ctx)?;
 let progress = tokio::spawn(driver.run());
 let config = SendRecvConfig::default();
+let tasks = std::sync::Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new()));
 ```
 
 ### Server
@@ -35,9 +36,15 @@ use rdma_io_tonic::RdmaIncoming;
 use tonic::transport::Server;
 
 let listener = Arc::new(handle.listen(addr).await?);
+let server_tasks = tasks.clone();
 let incoming = RdmaIncoming::new(move || {
     let listener = listener.clone();
-    async move { SendRecvStream::accept(&listener, config).await }
+    let tasks = server_tasks.clone();
+    async move {
+        let (stream, connection) = SendRecvStream::accept(&listener, config).await?;
+        tasks.lock().unwrap().spawn(connection);
+        Ok(stream)
+    }
 });
 Server::builder()
     .add_service(my_service)
@@ -60,9 +67,15 @@ use rdma_io_tonic::RdmaConnector;
 use tonic::transport::Endpoint;
 
 let driver = handle.clone();
+let client_tasks = tasks.clone();
 let connector = RdmaConnector::new(move |addr| {
     let driver = driver.clone();
-    async move { SendRecvStream::connect(&driver, addr, config).await }
+    let tasks = client_tasks.clone();
+    async move {
+        let (stream, connection) = SendRecvStream::connect(&driver, addr, config).await?;
+        tasks.lock().unwrap().spawn(connection);
+        Ok(stream)
+    }
 });
 let channel = Endpoint::from_static("http://10.0.0.1:50051")
     .connect_with_connector(connector)
@@ -72,32 +85,33 @@ let client = MyServiceClient::new(channel);
 
 ### Supervised shutdown
 
-The basic factories above drop the SEND/RECV stream when tonic releases the adapter.
-Dropping an unfinished SEND/RECV stream is abortive. For graceful transport shutdown,
-reserve one slot in a caller-owned supervisor per connection, including
-reconnects. Wrap the stream in `Handoff` before returning it to the factory:
+Start a connection driver in each factory, including reconnects. Normal
+adapter drop releases the reader and requests graceful shutdown. Collect
+results as connections finish. After stopping admission and releasing all
+channels, join the remaining tasks under a caller-owned deadline:
 
 ```rust
-use rdma_io_tonic::Handoff;
-
-let stream = SendRecvStream::connect(&driver, addr, config).await?;
-let (adapter, drain) = Handoff::<SendRecvStream>::new(stream);
-let abort = adapter.abort_handle();
-let task = tokio::spawn(drain);
-// Return adapter to tonic; retain abort and task in the supervisor.
+let mut pending = std::mem::take(&mut *tasks.lock().unwrap());
+while let Some(result) = pending.join_next().await {
+    result??;
+}
+handle.shutdown();
+progress.await??;
 ```
 
-`abort` is a cloneable weak handle. On timeout, call `abort.abort()` even
+For timeout handling, keep `let abort = stream.abort_handle()` before
+returning the stream. On timeout, call `abort.abort()` even
 if the adapter is still held by HTTP/TLS. It cannot submit work or keep a
 QP alive. A failed upgrade does not establish success: check the task's
-join and transport results. SEND/RECV waits for adapter release without
-running a protocol loop. For driver-wide escalation see the
+join and transport results. Obtain `connection.released()` before spawning
+to [bound the wait after release](../docs/design/rdma-io-v3/managed-streams.md#bound-shutdown-without-limiting-connection-lifetime).
+For driver-wide escalation see the
 [shutdown contract](../docs/design/rdma-io-v3/stream-shutdown.md#deadlines-and-escalation).
 
 ### Ring Buffer Transports
 
-`ReadRingStream` and `CreditRingStream` return `(stream, connection_driver)`.
-Pass the stream directly to tonic without `Handoff`. Drive the connection
+`ReadRingStream` and `CreditRingStream` return the same `(stream, connection_driver)` pair.
+Pass the stream directly to tonic. Drive the connection
 future independently on both endpoints, including reconnects.
 For example, with an application-owned `Arc<Mutex<JoinSet<rdma_io::Result<()>>>>`
 named `tasks`:
@@ -122,8 +136,7 @@ let connector = RdmaConnector::new(move |addr| {
 Do the same for `ReadRingStream::accept`. Normal adapter drop wakes the
 connection driver to shut down writes and discard abandoned input through
 peer FIN. Its result establishes local transport retirement, not HTTP or
-TLS success. Obtain `connection_driver.released()` before spawning it to
-[bound the wait after release](../docs/design/rdma-io-v3/managed-streams.md#bound-shutdown-without-limiting-connection-lifetime).
+TLS success.
 Bound the entire wait, including adapter release. Join the tasks before
 driver shutdown, checking both join and protocol results; dropping a live
 protocol future aborts its connection. See the [benchmark](../tests/rdma-io-bench/src/streams.rs)

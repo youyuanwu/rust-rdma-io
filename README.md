@@ -41,13 +41,17 @@ let addr = "10.0.0.1:9999".parse()?;
 let ctx = resolve_context(&TokioReactor, addr).await?;
 let (handle, driver) = RdmaDriver::builder().reactor(TokioReactor).build(ctx)?;
 let progress = tokio::spawn(driver.run());
-let mut client = SendRecvStream::connect(&handle, addr, SendRecvConfig::default()).await?;
+let (mut client, connection) = SendRecvStream::connect(&handle, addr, SendRecvConfig::default()).await?;
+let transport = tokio::spawn(connection);
 client.write_all(b"hello async rdma").await?;
 client.shutdown().await?;
+drop(client); // Discard any unread reply.
+transport.await??; // Check local retirement before stopping the RDMA driver.
 handle.shutdown();
 progress.await??;
 ```
 
+In production, [bound the wait for peer shutdown](docs/design/rdma-io-v3/managed-streams.md#bound-shutdown-without-limiting-connection-lifetime).
 See the [stream examples](docs/design/rdma-io-v3/transport-migration.md)
 for server setup and ring protocols. Experimental Quinn and HTTP/3 support
 has been removed. We plan to revisit it when QMUX is available.
@@ -55,30 +59,44 @@ has been removed. We plan to revisit it when QMUX is available.
 ### tonic gRPC over RDMA
 
 ```rust
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use rdma_io::v3::stream::{SendRecvConfig, SendRecvStream};
 use rdma_io_tonic::{RdmaConnector, RdmaIncoming};
 
 // Server: run a driver as above on each endpoint.
+let tasks = Arc::new(Mutex::new(tokio::task::JoinSet::new()));
+let server_tasks = tasks.clone();
 let listener = Arc::new(handle.listen("10.0.0.1:50051".parse()?).await?);
 let incoming = RdmaIncoming::new(move || {
     let listener = listener.clone();
-    async move { SendRecvStream::accept(&listener, SendRecvConfig::default()).await }
+    let tasks = server_tasks.clone();
+    async move {
+        let (stream, connection) = SendRecvStream::accept(&listener, SendRecvConfig::default()).await?;
+        tasks.lock().unwrap().spawn(connection);
+        Ok(stream)
+    }
 });
 Server::builder()
     .add_service(my_service)
     .serve_with_incoming(incoming).await?;
 
 // Client
+let client_tasks = tasks.clone();
 let connector = RdmaConnector::new(move |addr| {
     let driver = handle.clone();
-    async move { SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).await }
+    let tasks = client_tasks.clone();
+    async move {
+        let (stream, connection) = SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).await?;
+        tasks.lock().unwrap().spawn(connection);
+        Ok(stream)
+    }
 });
 let channel = Endpoint::from_static("http://10.0.0.1:50051")
     .connect_with_connector(connector).await?;
 ```
 
-See [rdma-io-tonic](rdma-io-tonic/README.md) for ring progress and mTLS.
+Supervise and join the connection tasks before stopping the RDMA driver.
+See [rdma-io-tonic](rdma-io-tonic/README.md) for shutdown, rings and mTLS.
 
 ## Prerequisites
 

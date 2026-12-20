@@ -2,14 +2,13 @@
 
 [v3 overview](README.md) | [Stream shutdown](stream-shutdown.md) | [QP teardown](teardown.md)
 
-**Status: implemented for both rings; proposed for SEND/RECV.**
+**Status: implemented for all three protocols.**
+[`SendRecvDriver`](../../../rdma-io/src/v3/stream/send_recv.rs),
 [`ReadRingDriver`](../../../rdma-io/src/v3/stream/read.rs) and
 [`CreditRingDriver`](../../../rdma-io/src/v3/stream/credit.rs) use the
-[lifecycle state](../../../rdma-io/src/v3/stream/lifecycle.rs) and
-[receive ledger](../../../rdma-io/src/v3/stream/ring/receive.rs) to drain
-released streams without copying payloads. SEND/RECV still uses the
-[direct stream contract](stream-shutdown.md#application-contract),
-including explicit `finish()` and abortive drop of unfinished streams.
+[lifecycle state](../../../rdma-io/src/v3/stream/lifecycle.rs) to drain
+released streams without copying payloads. SEND/RECV recycles registered
+buffers; rings advance their [receive ledger](../../../rdma-io/src/v3/stream/ring/receive.rs).
 
 The stream owns application access;
 the connection driver owns protocol progress and transport lifetime from setup
@@ -28,17 +27,15 @@ driver-driven notification processing throughout the connection.
 A framework that takes an `AsyncRead + AsyncWrite` value can shut down
 writes, keep reading a final reply, then drop the value. It can also drop
 it without polling shutdown at all. Neither path calls the RDMA-specific
-`finish()` that completes the protocol barrier and observes local retirement.
+`finish()` that the original direct streams required to observe local retirement.
 
 Making `poll_shutdown` wait for peer EOF would break half-close: a client
 waiting for shutdown before reading its reply could block the server trying
 to write it. Reading and discarding that reply during shutdown would lose
 application data. `Drop` cannot wait for asynchronous work either.
 
-The remaining SEND/RECV [Handoff](../../../rdma-io-tonic/src/stream.rs) transfers
-the entire stream on drop, then splits it to drain reads and shut down
-writes concurrently. Instead, extend the existing ring progress futures
-and give SEND/RECV an active progress future too. The connection driver
+The former tonic handoff transferred the entire stream on drop, then
+split it to drain reads and shut down writes concurrently. The connection driver
 already owns the outstanding work when the application goes away. It can
 continue the protocol without a handoff channel, a reconstructed reader
 or a copy into a sink.
@@ -67,7 +64,7 @@ polling a connection driver does not poll the hardware CQs.
 
 ### What changes from the current shutdown contract
 
-This proposal supersedes the following **ownership** rules in
+This design supersedes the original **ownership** rules for
 [stream shutdown](stream-shutdown.md), not its wire protocol:
 
 | Original direct streams | Connection driver contract |
@@ -85,12 +82,11 @@ to the application.
 
 ## Connection driver API
 
-Both ring constructors return `(stream, connection_driver)` on success.
-SEND/RECV will adopt the same ownership model:
+All constructors return `(stream, connection_driver)` on success:
 
 | Protocol | Application stream | Connection driver |
 |---|---|---|
-| SEND/RECV (proposed) | `SendRecvStream` | `SendRecvDriver` |
+| SEND/RECV | `SendRecvStream` | `SendRecvDriver` |
 | Read ring | `ReadRingStream` | `ReadRingDriver` |
 | Credit ring | `CreditRingStream` | `CreditRingDriver` |
 
@@ -494,7 +490,7 @@ is one example, not a library default.
   `ReadRingDriver` and `CreditRingDriver`, not an additional task. Replace
   `finish()` with a check of the connection driver's result after the exchange.
   Callers relying on abortive stream drop must request abort explicitly.
-- Replace tonic's handoff implementation with the stream and driver pair.
+- Tonic uses the same stream and driver pair.
   Register the connection driver in the factory before returning the stream. Keep
   `Connected`, connection factories and OpenSSL's posted-write flush
   behavior in the [tonic adapter](../../../rdma-io-tonic/src/stream.rs).
@@ -505,7 +501,7 @@ is one example, not a library default.
   framework completed successfully.
 - The [HTTP/2 and TLS pre-handoff deadlock](../../bugs/credit-ring-tls-pre-handoff-deadlock.md)
   remains separate. Progress cannot discard data while both applications
-  still own their readers and are blocked writing. This proposal adds no
+  still own their readers and are blocked writing. This design adds no
   read-ahead or flow-control changes.
 
 ## Prototype and validation before migration
@@ -565,7 +561,7 @@ evidence that a delayed driver is free under other scheduling conditions.
 
 Start with the rings: reuse their shared state and progress loops, signal
 release on drop and add discard through the receive ledger. Then prototype
-SEND/RECV against today's direct and handoff paths as performance baselines.
+SEND/RECV against the previous direct and handoff paths as performance baselines.
 Measure CPU per operation, throughput, latency and wakeups with
 [one pinned worker per endpoint](../../bench/local-rxe-streams.md).
 Check the cost of synchronization and delayed slot recycling under load
