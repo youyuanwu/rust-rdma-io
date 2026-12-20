@@ -575,8 +575,8 @@ use. Follow the [reclamation and quarantine rules](teardown.md#safe-public-recla
 
 ### SEND/RECV review fixes
 
-**Status (2026-12-20):** both fixes are implemented and verified locally
-against `fb398ac`, pending integration. Neither changes the wire protocol,
+**Status (2026-12-20):** both fixes were verified locally against `fb398ac`
+and committed in `e67b83e`. Neither changes the wire protocol,
 queue depths, public API or RDMA core. Physical MANA validation for
 [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99) remains separate.
 
@@ -627,6 +627,14 @@ error without caller abort, preserved 0, 4 or 132 available bytes and
 returned EOF only with FIN. The RDMA driver still reported quarantine.
 
 ### Implemented streams
+
+The [read-ring barrier tests](../../../rdma-io/src/v3/stream/read/tests.rs)
+separate publication, CQ dispatch and ticket collection. The acceptor's
+word stays zero until it collects its FIN. With READY published, the
+connector stays open both while the READ is outstanding and after its CQE
+is dispatched. Collecting the result starts disconnect. Aborting instead
+fails the connector even if the acceptor cannot distinguish it from normal
+disconnect. Both schedules passed on RXE in all three completion modes.
 
 The [SEND/RECV repost test](../../../rdma-io/src/v3/stream/send_recv.rs)
 uses independent drivers and one data slot per endpoint. It holds the

@@ -143,6 +143,73 @@ async fn ready_waits_for_acceptor_fin_collection_not_just_delivery() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn disconnect_waits_for_ready_read_collection() {
+    run_modes(async |handle, listener| {
+        for abort in [false, true] {
+            let config = ReadRingConfig::default();
+            let prepared = handle
+                .prepare_connect(listener.local_addr(), config.depths())
+                .await
+                .unwrap();
+            let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
+            let ((mut client, mut cp), (mut server, mut sp)) = tokio::try_join!(
+                ReadRingStream::establish(
+                    prepared,
+                    config,
+                    config.validate().unwrap(),
+                    StreamRole::Connector,
+                ),
+                ReadRingStream::accept(listener, config),
+            )
+            .unwrap();
+            tokio::select! {
+                result = client.close() => result.unwrap(),
+                result = &mut cp => panic!("early connector exit: {result:?}"),
+            }
+            // Keep the connector paused until the acceptor has seen FIN,
+            // collected its own FIN and published READY.
+            tokio::select! {
+                result = async {
+                    assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+                    server.close().await
+                } => result.unwrap(),
+                result = &mut sp => panic!("early acceptor exit: {result:?}"),
+            }
+            while registry.unresolved() != config.recv_pipeline {
+                tokio::task::yield_now().await;
+            }
+
+            // Only unused receives remain. Post the probe and poll it again
+            // without yielding to the current-thread CQ dispatcher.
+            assert!((&mut cp).now_or_never().is_none());
+            assert_eq!(registry.unresolved(), config.recv_pipeline + 1);
+            assert!((&mut cp).now_or_never().is_none());
+            assert!(!client.shared.qp.is_closing());
+            while registry.unresolved() != config.recv_pipeline {
+                tokio::task::yield_now().await;
+            }
+            assert!(!client.shared.qp.is_closing());
+            if abort {
+                client.abort();
+            } else {
+                assert!((&mut cp).now_or_never().is_none());
+                assert!(client.shared.qp.is_closing());
+            }
+            let (local, remote) = tokio::join!(cp, sp);
+            if abort {
+                assert!(local.is_err(), "abort lost to READY; peer: {remote:?}");
+                client.shared.qp.retired().await.unwrap();
+                server.shared.qp.retired().await.unwrap();
+            } else {
+                local.unwrap();
+                remote.unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn panic_release_before_first_driver_poll_aborts_instead_of_sending_fin() {
     run_modes(async |handle, listener| {
         let config = ReadRingConfig::default();
