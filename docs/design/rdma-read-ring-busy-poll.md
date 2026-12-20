@@ -7,11 +7,11 @@ For current busy polling see [v3 completion modes](rdma-io-v3/completion-modes.m
 **Date:** 2026-07-10 (design)  
 **Builds on:** [rdma-read-ring-transport.md](rdma-read-ring-transport.md) — `ReadRingTransport` (wire/data path reused wholesale)  
 **Background:** [../background/RdmaMechanisms.md](../background/RdmaMechanisms.md) — *§Kernel bypass: which to poll, and busy-poll vs arm-and-park*  
-**Contrast:** [rdma-transport-layer.md](rdma-transport-layer.md), [`async_cq.rs`](../../rdma-io/src/async_cq.rs) — current arm-and-park model
+**Contrast:** [rdma-transport-layer.md](rdma-transport-layer.md), [`async_cq.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs) — current arm-and-park model
 
 ## 1. Motivation and the two modes
 
-Today every transport reaches the CQ through [`AsyncCq`](../../rdma-io/src/async_cq.rs), which
+Today every transport reaches the CQ through [`AsyncCq`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs), which
 implements an **arm-then-drain** hybrid: it *arms* the CQ (`ibv_req_notify_cq`), then drains with
 `ibv_poll_cq`, and if the CQ was empty it parks on the completion-channel **fd** via tokio's
 reactor, woken by an **MSI-X interrupt → epoll** round trip. That is the right default — it drops
@@ -119,7 +119,7 @@ returned completions. This is why both modes share one transport type and one in
 
 **The seam must reach into `AsyncQp` and the setup helpers, not just the transport.** Today
 `AsyncQp` owns concrete `AsyncCq`s and exposes `send_cq()`/`recv_cq()`
-([async_qp.rs](../../rdma-io/src/async_qp.rs)), and connection *setup* drains completions through
+([async_qp.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_qp.rs)), and connection *setup* drains completions through
 the QP before the transport exists. For busy-poll that raw access must go away: a busy-mode QP is
 created against the driver's shared CQs and **must not expose any `send_cq()`/`recv_cq()` or other
 raw CQ-polling path** to transport or setup code. Every wait — setup token/MW-bind completions and
@@ -513,7 +513,7 @@ build has been removed in favor of the code, which is now the source of truth:
 | Piece | Code |
 |---|---|
 | Completion-source seam (`ArmPark` + `Driver`) | [`completion_source.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/completion_source.rs) |
-| Poster QP (`new_poster`, `to_error()`, no raw CQ accessors) | [`async_qp.rs`](../../rdma-io/src/async_qp.rs) |
+| Poster QP (`new_poster`, `to_error()`, no raw CQ accessors) | [`async_qp.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_qp.rs) |
 | Per-core shared-CQ reaper, `qp_num` demux, reclaim barrier | `core_driver.rs` |
 | `ConnSlot` (inboxes, wakers, WR counters, lifecycle state) | `conn_slot.rs` |
 | Busy connect/accept, `ReadRingInner` split, reclaim handoff | [`read_ring_transport.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs) |
@@ -777,7 +777,7 @@ implementation review, in fix order.
 - [rdma-read-ring-transport.md](rdma-read-ring-transport.md) — the data path both modes reuse.
 - [../background/RdmaMechanisms.md](../background/RdmaMechanisms.md) — busy-poll vs arm-and-park,
   why a poll-only CQ needs no fd, completion→data ordering.
-- [`async_cq.rs`](../../rdma-io/src/async_cq.rs) — the arm-then-drain code `ArmParkSource` wraps and
+- [`async_cq.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs) — the arm-then-drain code `ArmParkSource` wraps and
   the deferred hybrid reuses.
 - [read-ring-concurrent-stream-deadlock.md](../bugs/read-ring-concurrent-stream-deadlock.md) —
   the single-owner / liveness invariants both modes preserve.
@@ -787,7 +787,7 @@ implementation review, in fix order.
 
 The seam is implemented in [`completion_source.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/completion_source.rs) (an enum
 with `ArmPark` and `Driver` variants) and the poster QP in
-[`async_qp.rs`](../../rdma-io/src/async_qp.rs); the code is the reference for exact signatures. The
+[`async_qp.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_qp.rs); the code is the reference for exact signatures. The
 design decisions it encodes, for future readers:
 
 1. **`CqPollState` lives inside `ArmParkSource`.** The drain-after-arm state moves off the transport

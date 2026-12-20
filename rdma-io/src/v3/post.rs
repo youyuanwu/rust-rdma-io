@@ -44,7 +44,7 @@ pub(super) trait Target: Send + Sync {
 
     /// # Safety
     /// The WR and its SGE must be valid for the call. The registry must
-    /// retain registered memory until completion, exclusively writable for READ.
+    /// retain registered memory until completion, exclusively writable for READ and atomics.
     unsafe fn post_send(&self, wr: &mut ibv_send_wr, bad: &mut *mut ibv_send_wr) -> i32;
 
     /// # Safety
@@ -74,6 +74,7 @@ pub(super) struct Submitter<Q> {
     pub(super) qp: Q,
     pub(super) registry: Registry,
     pub(super) flushed: AtomicBool,
+    pub(super) atomic_responder: AtomicBool,
 }
 
 impl<Q: Target> Submitter<Q> {
@@ -81,6 +82,7 @@ impl<Q: Target> Submitter<Q> {
         Self {
             registry: Registry::new(qp.qp_num(), send, recv),
             flushed: AtomicBool::new(false),
+            atomic_responder: AtomicBool::new(false),
             qp,
         }
     }
@@ -152,7 +154,10 @@ impl<Q: Target> Submitter<Q> {
             Some(opcode) => {
                 let mut request = SendWr::new(id, opcode).flags(SendFlags::SIGNALED);
                 if let Some((addr, rkey)) = prepared.remote {
-                    request = request.rdma(addr, rkey);
+                    request = match prepared.atomic {
+                        Some((compare_add, swap)) => request.atomic(addr, rkey, compare_add, swap),
+                        None => request.rdma(addr, rkey),
+                    };
                 }
                 let mut wr = request.build_raw();
                 wr.sg_list = sg_list;

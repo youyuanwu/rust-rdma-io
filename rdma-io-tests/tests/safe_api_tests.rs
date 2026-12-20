@@ -1386,6 +1386,147 @@ async fn safe_v3_immediate_messages_and_doorbells() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_atomic_operations() {
+    use rdma_io::Error;
+    use rdma_io::v3::{PostError, RemoteAccess, op};
+
+    run_v3_modes(require_v3_device!(atomic), async |handle, progress| {
+        let (client, server) = explicit_pair(&handle).await;
+        assert!(client.capabilities().unwrap().atomic_initiator);
+        assert!(server.capabilities().unwrap().atomic_responder);
+        let grant = server
+            .export(vec![0; 16], RemoteAccess::Atomic)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let remote = grant.descriptor();
+        let buf = RegisteredBuf::register(client.pd(), vec![0xff; 16]).unwrap();
+        let (old, buf) = client.compare_and_swap(buf, remote, 8, 0, 42).await;
+        assert_eq!(old.unwrap(), 0);
+        assert_eq!(buf.as_slice(), 0u64.to_ne_bytes());
+        let ticket = client
+            .try_submit(op::CompareAndSwap::new(buf, remote, 8, 0, 99))
+            .unwrap();
+        let (old, mut buf) = ticket.await;
+        assert_eq!(old.unwrap(), 42);
+        assert_eq!(buf.as_slice(), 42u64.to_ne_bytes());
+        assert_eq!(&buf.as_mut_slice()[8..], &[0xff; 8]);
+
+        let read_grant = server
+            .export(vec![1; 8], RemoteAccess::Read)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let other = RegisteredBuf::register(client.pd(), vec![0; 8]).unwrap();
+        let first = client
+            .try_submit(op::FetchAndAdd::new(buf, remote, 8, 5))
+            .unwrap();
+        // Without a driver turn the FAA holds the only negotiated READ/atomic credit.
+        let Err(PostError::Rejected(Error::WouldBlock, read)) =
+            client.try_submit(op::Read::new(other, read_grant.descriptor(), 0))
+        else {
+            panic!("READ bypassed the atomic credit");
+        };
+        let (result, other) = client.submit(read).await;
+        result.unwrap();
+        assert_eq!(other.as_slice(), &[1; 8]);
+        let (old, buf) = first.await;
+        assert_eq!(old.unwrap(), 42);
+        let ((a, _), (b, _)) = tokio::join!(
+            client.fetch_and_add(buf, remote, 8, 1),
+            client.fetch_and_add(other, remote, 8, 1),
+        );
+        let mut old = [a.unwrap(), b.unwrap()];
+        old.sort_unstable();
+        assert_eq!(old, [47, 48]);
+
+        let pool = RegisteredBufPool::new(
+            client.pd(),
+            PoolConfig {
+                buffer_size: 8,
+                buffer_count: 1,
+            },
+        )
+        .unwrap();
+        let buf = pool.try_acquire().unwrap();
+        drop(
+            client
+                .try_submit(op::FetchAndAdd::new(buf, remote, 8, 1))
+                .unwrap(),
+        );
+        assert_eq!(pool.available(), 0);
+        client.close().await.unwrap();
+        server.closed().await;
+        assert_eq!(pool.available(), 1);
+        let bytes = grant.reclaim().await.unwrap();
+        assert_eq!(&bytes[..8], &[0; 8]);
+        assert_eq!(&bytes[8..], &50u64.to_ne_bytes());
+        read_grant.reclaim().await.unwrap();
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_atomic_rejections_return_the_buffer() {
+    use rdma_io::Error;
+    use rdma_io::v3::{PostError, RemoteAccess, RemoteRegion, op};
+
+    let ctx = require_v3_device!();
+    let supported = ctx.transport_type() == Some(rdma_io_sys::IBV_TRANSPORT_IB)
+        && ctx.query_device().unwrap().atomic_cap != rdma_io_sys::IBV_ATOMIC_NONE;
+    run_v3_modes(ctx, async |handle, progress| {
+        let (client, server) = explicit_pair(&handle).await;
+        let export = server.export(vec![0; 16], RemoteAccess::Atomic);
+        let grant = if supported {
+            assert!(server.export(vec![0; 7], RemoteAccess::Atomic).is_err());
+            Some(export.unwrap().publish().unwrap())
+        } else {
+            assert!(matches!(export, Err(Error::InvalidArg(_))));
+            assert!(!client.capabilities().unwrap().atomic_initiator);
+            assert!(!server.capabilities().unwrap().atomic_responder);
+            None
+        };
+        let remote = match &grant {
+            Some(grant) => grant.descriptor(),
+            None => RemoteRegion::new(0, 0, 16, RemoteAccess::Atomic).unwrap(),
+        };
+        let rw =
+            RemoteRegion::new(remote.addr(), remote.rkey(), 16, RemoteAccess::ReadWrite).unwrap();
+        let buf = || RegisteredBuf::register(client.pd(), vec![7; 16]).unwrap();
+        for (view, region, offset) in [
+            (buf().slice(..7), remote, 0),
+            (buf().slice(1..), remote, 0),
+            (buf().slice(..), remote, 1),
+            (buf().slice(..), remote, 16),
+            (buf().slice(..), rw, 0),
+        ] {
+            let Err(PostError::Rejected(Error::InvalidArg(_), op)) =
+                client.try_submit(op::FetchAndAdd::new(view, region, offset, 1))
+            else {
+                panic!("invalid atomic operation accepted");
+            };
+            assert_eq!(op.into_inner().into_inner().as_slice(), &[7; 16]);
+        }
+        if !supported {
+            assert!(matches!(
+                client.try_submit(op::CompareAndSwap::new(buf(), remote, 0, 0, 1)),
+                Err(PostError::Rejected(Error::InvalidArg(_), _))
+            ));
+        }
+        client.abort();
+        if let Some(grant) = grant {
+            server.closed().await;
+            assert_eq!(grant.reclaim().await.unwrap(), vec![0; 16]);
+        }
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_one_sided_views_and_read_credit() {
     use rdma_io::Error;
     use rdma_io::v3::{PostError, RemoteAccess, RemoteRegion, op};
@@ -2093,7 +2234,7 @@ fn safe_multiple_resources() {
     // Everything dropped in reverse order — RAII handles it.
 }
 
-/// Verify iWARP device detection matches the `require_no_iwarp!` macro behavior.
+/// Verify iWARP device detection.
 /// If any iWARP device is present (siw), `any_device_is_iwarp()` returns true.
 /// Ring transports (CreditRing, ReadRing) require non-iWARP devices (InfiniBand/RoCE).
 #[test_log::test]

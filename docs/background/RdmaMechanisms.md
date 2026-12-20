@@ -219,7 +219,7 @@ CQE straight from memory) insert the necessary **acquire barrier** between "saw
 the CQE" and "read the data", so ordinary code gets this for free; only if you
 hand-roll CQE polling do you owe the fence yourself. This is why the async layer
 here reads received data only *after* `AsyncCq` returns the completion (see
-[async_cq.rs](../../rdma-io/src/async_cq.rs)), never by peeking at the ring.
+[async_cq.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs)), never by peeking at the ring.
 
 ### Plain Write — no completion, so you poll the buffer
 
@@ -355,7 +355,7 @@ cannot spin a core per connection). So:
 - **Many connections / async** → `ibv_poll_cq` fast-path **plus an arm+event idle
   fallback** — kernel-bypass while completions flow, and 0 CPU (a kernel wakeup)
   only when a connection goes idle. That is exactly the drain-after-arm hybrid in
-  [async_cq.rs](../../rdma-io/src/async_cq.rs) this library uses.
+  [async_cq.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs) this library uses.
 
 **Where the CPU actually goes in busy-poll.** A useful way to read the split: in
 busy-poll the **NIC/RDMA engine itself consumes no CPU at all** — moving the

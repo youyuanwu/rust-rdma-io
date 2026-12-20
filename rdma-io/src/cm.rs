@@ -539,9 +539,8 @@ impl CmId {
 /// # Teardown
 ///
 /// Must be dropped **before** the [`CmId`] that created it (since
-/// `rdma_destroy_id` requires the QP to be destroyed first). When used
-/// inside [`AsyncQp`](crate::async_qp::AsyncQp), field declaration order
-/// guarantees this.
+/// `rdma_destroy_id` requires the QP to be destroyed first). The v3 driver
+/// retains the creating ID until the QP is destroyed.
 pub struct CmQueuePair {
     qp: *mut ibv_qp,
     cm_id_raw: Option<NonNull<rdma_cm_id>>,

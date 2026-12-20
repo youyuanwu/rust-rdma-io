@@ -11,10 +11,11 @@ valid registration and exclusive access for the duration of DMA.
 | Trait | Used by | Contract |
 |---|---|---|
 | `RdmaBuf` | SEND, WRITE | Readable, initialized payload of `len()` bytes |
-| `RdmaBufMut: RdmaBuf` | RECV, READ | Exclusive destination with a bounded writable `capacity()` |
+| `RdmaBufMut: RdmaBuf` | RECV, READ, CAS, FAA | Exclusive destination with a bounded writable `capacity()` |
 
 Keep payload length separate from capacity. SEND and WRITE use the payload
-length. READ fills the selected writable range. A successful message receive
+length. READ fills the selected writable range. [CAS and FAA](operations.md#remote-atomics)
+write one aligned eight-byte word. A successful message receive
 sets the payload length to the completion's byte count. Neither a failed
 operation nor a remote-write doorbell marks new bytes initialized. Safe slice
 access never exposes uninitialized storage. Registration keys and protection

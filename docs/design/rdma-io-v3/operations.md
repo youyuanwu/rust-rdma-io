@@ -23,6 +23,8 @@ independently and let the application stop waiting.
 | `qp.recv()` | `Result<ReceivedBuf>` | Take the next message from the provided receive pool. |
 | `qp.read(buf, remote, offset)` | `(Result<()>, B)` | The local view contains the requested remote bytes. |
 | `qp.write(buf, remote, offset)` | `(Result<()>, B)` | The local write completed, not necessarily peer application consumption. |
+| `qp.compare_and_swap(buf, remote, offset, compare, swap)` | `(Result<u64>, B)` | Returns the previous value, replacing it only on equality. |
+| `qp.fetch_and_add(buf, remote, offset, add)` | `(Result<u64>, B)` | Returns the previous value and adds modulo 2^64. |
 | `qp.send_with_imm(buf, imm)` | `(Result<()>, B)` | SEND with a 32-bit immediate, including a control-only send. |
 | `qp.write_with_imm(buf, remote, offset, imm)` | `(Result<()>, B)` | WRITE with a remote receive notification, including zero-byte padding. |
 | `qp.bind_mw(region, range, access)` (provisional) | `Result<BoundWindow>` | A Type-2 window now grants the requested access to the range. |
@@ -82,11 +84,38 @@ agreed access period. Descriptor checks cannot detect stale keys. Await a
 successful READ before using its result or submitting dependent work.
 An error does not guarantee that destination bytes are unchanged.
 
+## Remote atomics
+
+Publish a dedicated allocation with `RemoteAccess::Atomic` on a QP with
+`atomic_responder` support. This grants CAS and FAA only. `ReadWrite` does
+not grant atomics. Exchange the resulting descriptor through the application
+protocol. The owner cannot access the bytes until [reclamation](teardown.md#remote-access).
+
+```rust
+let grant = server.export(10u64.to_ne_bytes().to_vec(), RemoteAccess::Atomic)?.publish()?;
+let remote = grant.descriptor();
+let buf = RegisteredBuf::register(client.pd(), vec![0; 8])?;
+let (old, buf) = client.compare_and_swap(buf, remote, 0, 10, 42).await;
+assert_eq!(old?, 10);
+let (old, buf) = client.fetch_and_add(buf, remote, 0, 1).await;
+assert_eq!(old?, 42);
+```
+
+Both operations require an atomic-capable IB/RoCE initiator and share
+[READ credits](resources.md#capabilities-and-admission). The remote address
+plus byte offset and the local destination must each be eight-byte aligned
+and have at least eight bytes available. Only the first eight bytes of the
+local view are written. Success requires the matching opcode and an eight-byte
+completion, sets the payload length to eight and returns the original word
+in native byte order. A CAS mismatch is a successful operation. Dropping a
+ticket does not undo a remote update; do not blindly retry an uncertain FAA.
+
 ## Typed submission
 
 Borrow the typed key idea from [Compio's driver](https://docs.rs/compio-driver/latest/compio_driver/).
 The [operation descriptors](../../../rdma-io/src/v3/op.rs) are `op::Send<B>`,
-`op::Recv<B>`, `op::Read<B>` and `op::Write<B>`. All support `into_inner()`
+`op::Recv<B>`, `op::Read<B>`, `op::Write<B>`, `op::CompareAndSwap<B>` and
+`op::FetchAndAdd<B>`. All support `into_inner()`
 to recover an unposted buffer.
 Each operation owns its inputs and defines its output through a sealed
 `Operation` trait. Only the library can construct the underlying work

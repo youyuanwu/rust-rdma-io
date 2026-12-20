@@ -2,12 +2,12 @@
 
 **Status: in progress.** [`rdma_io::v3`](../../../rdma-io/src/v3/mod.rs)
 provides [registered buffers](registered-buffers.md#fixed-buffers),
-[SEND, RECV, READ and WRITE descriptors](../../../rdma-io/src/v3/op.rs) and
+[SEND, RECV, READ, WRITE, CAS and FAA descriptors](../../../rdma-io/src/v3/op.rs) and
 [typed completion tickets](../../../rdma-io/src/v3/submitted.rs) without
 requiring any Cargo features. Build without Tokio using
 `cargo build -p rdma-io --no-default-features`.
 The internal [direct posting path](../../../rdma-io/src/v3/post.rs) supports
-all four operations with [waiting and immediate admission](resources.md#backpressure).
+all six operations with [waiting and immediate admission](resources.md#backpressure).
 The internal [completion driver](../../../rdma-io/src/v3/completion.rs)
 polls a CQ pair in bounded sweeps and routes batches to per-QP registries.
 The [FD backend](../../../rdma-io/src/v3/completion/fd.rs) can park on a
@@ -198,12 +198,10 @@ The application chooses the [graceful shutdown deadline](teardown.md#shutdown-ap
 It bounds the graceful wait, not the time required for safe reclamation.
 For busy-poll, the driver can run on a dedicated core.
 
-The legacy standalone SEND, RECV, READ and WRITE helpers and `poll_wr_id`
-have been retired. Use `QueuePair::send`, `recv_into`, `read`, `write` and
-their immediate-data variants, or submit a typed operation. Only the v3
-driver drains completion queues (CQs). Each future waits for its own result,
-not for the next CQ entry. [`AsyncQp`](../../../rdma-io/src/async_qp.rs)
-still provides compare-and-swap and fetch-and-add; v3 has no atomic verbs yet.
+The v1 async QP, CQ and CM wrappers have been retired. Use `QueuePair::send`,
+`recv_into`, `read`, `write`, [compare-and-swap and fetch-and-add](operations.md#remote-atomics),
+or submit a typed operation. Only the v3 driver drains its completion queues
+(CQs). Each future waits for its own result, not for the next CQ entry.
 
 ```text
 Application          QP futures + registered buffer leases
@@ -248,7 +246,7 @@ Verbs                post work           dispatch completions
    ring before read ring. Preserve the [wire contract](transport-migration.md#wire-contract)
    and the [read-ring fast path](ring-streams.md#read-ring-fast-path), not
    v1 Rust API compatibility.
-3. **Further RDMA capabilities.** Evaluate atomics, explicit invalidation,
+3. **Further RDMA capabilities.** Evaluate explicit invalidation,
    other QP types and performance extensions on their own merits. They need
    not be used by a transport to belong in the core.
 
@@ -273,6 +271,8 @@ after forwarding. The export test checks registration lifetime across driver
 shutdown and recovery of the original allocation when no peer used the key.
 The one-sided test writes a bounded payload, reads it back through a slice,
 and waits for a second READ before collecting the first ticket.
+Atomic tests check the selected device's capabilities, CAS match and mismatch,
+concurrent adds, shared READ credits, detached tickets and reclamation.
 The immediate-data test checks messages, doorbells and zero-byte operations
 on RXE. On SIW it checks pre-post rejection and continued ordinary I/O.
 The [revocation tests](teardown.md#verification-before-enabling-safe-reclamation)

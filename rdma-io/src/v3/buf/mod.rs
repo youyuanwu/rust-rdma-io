@@ -1,4 +1,4 @@
-//! Owned local buffers for SEND, RECV, READ and WRITE.
+//! Owned local buffers for two-sided and one-sided operations.
 
 use std::slice::SliceIndex;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ pub trait RdmaBuf: private::Sealed + Send {
     }
 }
 
-/// An exclusive RECV or READ destination. All storage is initialized.
+/// An exclusive RECV, READ or atomic destination. All storage is initialized.
 pub trait RdmaBufMut: RdmaBuf {
     /// Maximum payload length in bytes.
     fn capacity(&self) -> usize;

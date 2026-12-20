@@ -333,8 +333,8 @@ The FFI layer generates enums as `u32` type aliases with module-level constants.
 
 - `RemoteMr` type + `OwnedMemoryRegion::to_remote()` for remote MR descriptors
 - `SendWr::atomic()` builder for CAS/FAA work requests
-- `AsyncQp` retains `compare_and_swap()` and `fetch_and_add()`. Use
-  [v3](rdma-io-v3/README.md) for `read()`, `write()` and `write_with_imm()`.
+- `AsyncQp` is retired. Use [v3](rdma-io-v3/operations.md) for `read()`,
+  `write()`, `write_with_imm()`, `compare_and_swap()` and `fetch_and_add()`.
 - Tests: RDMA WRITE + READ roundtrip on siw — 1 test
 - Note: RDMA WRITE with IMM (iWARP limitation) and atomics (`ATOMIC_NONE` on siw) require InfiniBand/RoCE hardware
 - See [AsyncIntegration.md](AsyncIntegration.md) for remaining phase (F)

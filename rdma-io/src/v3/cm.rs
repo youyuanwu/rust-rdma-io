@@ -368,14 +368,18 @@ impl<N: FdNotifier> Connection<N> {
         let Poll::Ready(event) = self.source.poll_event(cx) else {
             return None;
         };
-        let reason = self
-            .phase
-            .on_event(event, || match qp.qp.read_limit(&self.source.owner.id) {
+        let reason = self.phase.on_event(event, || {
+            qp.atomic_responder.store(
+                provider::atomic_responder(&qp.qp),
+                std::sync::atomic::Ordering::Release,
+            );
+            match qp.qp.read_limit(&self.source.owner.id) {
                 Ok(limit) => qp.registry.set_read_limit(limit),
                 Err(error) => {
-                    tracing::warn!(%error, "cannot determine QP READ depth; disabling READ")
+                    tracing::warn!(%error, "cannot determine QP depth; disabling READ and atomic initiation")
                 }
-            });
+            }
+        });
         if reason.is_none() {
             // Recheck for a disconnect already queued on this same edge.
             cx.waker().wake_by_ref();

@@ -5,25 +5,6 @@
 pub mod test_helpers {
     use std::net::SocketAddr;
 
-    /// Returns `true` if **any** device is iWARP (e.g. siw present alongside rxe).
-    pub fn any_iwarp() -> bool {
-        rdma_io::device::any_device_is_iwarp()
-    }
-
-    /// Skip test if ANY device is iWARP. Used for tests that need
-    /// InfiniBand/RoCE features unsupported on iWARP (atomics, RDMA Write
-    /// with Immediate Data, etc.). Tests binding to 0.0.0.0 may have the
-    /// CM pick an iWARP device even if rxe is also present.
-    #[macro_export]
-    macro_rules! require_no_iwarp {
-        () => {
-            if rdma_io_tests::test_helpers::any_iwarp() {
-                tracing::warn!("SKIPPED: test requires no iWARP devices (siw detected)");
-                return;
-            }
-        };
-    }
-
     /// Returns `true` if a software RDMA device (siw or rxe) is present.
     ///
     /// The low-level verbs smoke tests (`sys_tests`, `safe_api_tests`) open the
@@ -51,25 +32,6 @@ pub mod test_helpers {
             "RDMA_REQUIRE_PROVIDER=1 but no rxe/siw software RDMA device is available"
         );
         present
-    }
-
-    /// Returns `true` if any local device advertises RDMA atomic support
-    /// (`atomic_cap != IBV_ATOMIC_NONE`).
-    ///
-    /// Some RoCE NICs (e.g. the Azure MANA RoCEv2 preview) do not support RDMA
-    /// atomics (CompareAndSwap / FetchAndAdd); tests exercising them gate on
-    /// this so they run on atomic-capable devices (rxe) and skip elsewhere.
-    pub fn supports_atomics() -> bool {
-        let devices = match rdma_io::device::devices() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        devices.iter().any(|d| {
-            d.open()
-                .and_then(|ctx| ctx.query_device())
-                .map(|attr| attr.atomic_cap != rdma_io_sys::IBV_ATOMIC_NONE)
-                .unwrap_or(false)
-        })
     }
 
     /// Skip test if no software RDMA device (siw/rxe) is present. See
@@ -115,20 +77,14 @@ pub mod test_helpers {
             }
             ctx
         }};
-    }
-
-    /// Skip test if no local device supports RDMA atomics. See
-    /// [`supports_atomics`].
-    #[macro_export]
-    macro_rules! require_atomics {
-        () => {
-            if !rdma_io_tests::test_helpers::supports_atomics() {
-                tracing::warn!(
-                    "SKIPPED: test requires RDMA atomic support (device atomic_cap == NONE)"
-                );
+        (atomic) => {{
+            let ctx = $crate::require_v3_device!(ib);
+            if ctx.query_device().unwrap().atomic_cap == rdma_io_sys::IBV_ATOMIC_NONE {
+                tracing::warn!("SKIPPED: test requires RDMA atomics on the selected device");
                 return;
             }
-        };
+            ctx
+        }};
     }
 
     /// Discover the first non-loopback IPv4 address (for siw0 over eth0).
@@ -184,196 +140,6 @@ pub mod test_helpers {
         }
     }
 
-    /// Number of attempts used for transient software-RDMA CM handshakes.
-    ///
-    /// siw can take noticeably longer than rxe to settle after a rejected
-    /// async-CM handshake, so the async-CQ tests need a wider retry window than
-    /// the generic EADDRINUSE port-release helpers below.
-    pub const TRANSIENT_CM_HANDSHAKE_ATTEMPTS: u64 = 10;
-
-    /// Backoff used between transient software-RDMA CM handshake retries.
-    pub fn transient_cm_retry_delay(attempt: u64) -> std::time::Duration {
-        std::time::Duration::from_millis(200 * (attempt + 1))
-    }
-
-    /// Returns `true` for transient CM errors that software RDMA can raise
-    /// during the connect handshake.
-    ///
-    /// Covers:
-    /// - `EADDRINUSE` (98): async CM port release
-    /// - `EINVAL` (22): stale/half-resolved route on a fresh CM ID
-    /// - `EPROTO` (71): protocol-level CM failure on the first connection
-    ///   attempt (observed on ARM/RXE — the device's internal state settles
-    ///   after the initial failure and subsequent attempts succeed)
-    /// - async CM event races surfaced as `InvalidArg("expected Established,
-    ///   got Rejected|Unreachable|ConnectError")`
-    ///
-    /// These failures are typically cleared by retrying the handshake with a
-    /// fresh CM ID.
-    pub fn is_transient_cm_error(err: &rdma_io::Error) -> bool {
-        matches!(err, rdma_io::Error::Verbs(io) if is_transient_cm_io_error(io))
-            || matches!(err, rdma_io::Error::InvalidArg(msg)
-            if msg.starts_with("expected Established, got ")
-                && matches!(
-                    msg.strip_prefix("expected Established, got "),
-                    Some("Rejected" | "Unreachable" | "ConnectError")
-                ))
-    }
-
-    fn is_transient_cm_io_error(error: &std::io::Error) -> bool {
-        error
-            .raw_os_error()
-            .is_some_and(|code| matches!(code.checked_abs(), Some(22 | 71 | 98)))
-            || is_transient_cm_event_message(&error.to_string())
-    }
-
-    fn is_transient_cm_event_message(message: &str) -> bool {
-        transient_cm_event(message).is_some_and(|(event, status)| {
-            matches!(
-                event,
-                "AddrError" | "RouteError" | "Rejected" | "Unreachable" | "ConnectError"
-            ) && is_transient_cm_status(status)
-        })
-    }
-
-    fn transient_cm_event(message: &str) -> Option<(&str, i32)> {
-        const ANCHOR: &str = "RDMA CM ";
-
-        let mut anchors = message.match_indices(ANCHOR);
-        let (anchor, _) = anchors.next()?;
-        if anchors.next().is_some()
-            || (anchor != 0 && !message.as_bytes()[anchor - 1].is_ascii_whitespace())
-        {
-            return None;
-        }
-
-        let prefix = &message[..anchor];
-        let has_listen_id = match prefix {
-            "" => true,
-            "inbound " => true,
-            _ => {
-                let address = prefix
-                    .strip_prefix("listener ")?
-                    .strip_suffix(' ')?
-                    .parse::<std::net::SocketAddr>()
-                    .ok()?;
-                if prefix != format!("listener {address} ") {
-                    return None;
-                }
-                false
-            }
-        };
-
-        let message = &message[anchor + ANCHOR.len()..];
-        let (event, status_and_ids) = message.split_once(" failed with status ")?;
-        let (status_token, ids) = status_and_ids.split_once(" for id=")?;
-        let status = status_token.parse::<i32>().ok()?;
-        if status.to_string() != status_token {
-            return None;
-        }
-
-        if has_listen_id {
-            let (id, listen_id) = ids.split_once(" listen_id=")?;
-            if !is_canonical_lower_hex(id) || !is_canonical_lower_hex(listen_id) {
-                return None;
-            }
-        } else if !is_canonical_lower_hex(ids) {
-            return None;
-        }
-
-        Some((event, status))
-    }
-
-    fn is_canonical_lower_hex(value: &str) -> bool {
-        let Some(digits) = value.strip_prefix("0x") else {
-            return false;
-        };
-        !digits.is_empty()
-            && (digits == "0" || !digits.starts_with('0'))
-            && digits
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    }
-
-    fn is_transient_cm_status(status: i32) -> bool {
-        matches!(status.checked_abs(), Some(22 | 71 | 98))
-    }
-
-    /// Bind an [`AsyncCmListener`] to `0.0.0.0:0`, retrying on `EADDRINUSE`.
-    ///
-    /// siw releases RDMA CM ports asynchronously, so a fresh bind — even to
-    /// port 0 — can transiently fail with `EADDRINUSE` right after a previous
-    /// test tore down its connections. Retries up to 5 times with backoff.
-    pub async fn bind_listener_with_retry() -> rdma_io::async_cm::AsyncCmListener {
-        use rdma_io::async_cm::AsyncCmListener;
-        let addr = bind_addr();
-        retry_addr_in_use("listener bind", || async { AsyncCmListener::bind(&addr) })
-            .await
-            .expect("listener bind failed")
-    }
-
-    /// Create an [`AsyncCmId`] client, resolve address+route, retrying on
-    /// `EADDRINUSE`.
-    ///
-    /// `resolve_addr(None, ..)` is where librdmacm binds the client's local
-    /// ephemeral CM port, so it is subject to the same siw async port-release
-    /// race as the listener bind. A fresh CM ID is created per attempt.
-    pub async fn connect_client_cm_with_retry(
-        connect_addr: &SocketAddr,
-    ) -> rdma_io::async_cm::AsyncCmId {
-        use rdma_io::async_cm::AsyncCmId;
-        use rdma_io::cm::PortSpace;
-        retry_addr_in_use("client resolve", || async {
-            let cm = AsyncCmId::new(PortSpace::Tcp)?;
-            cm.resolve_addr(None, connect_addr, 2000).await?;
-            cm.resolve_route(2000).await?;
-            Ok(cm)
-        })
-        .await
-        .expect("client resolve failed")
-    }
-
-    /// Establish a client [`AsyncCmId`] connection, retrying the entire
-    /// handshake on transient errors.
-    ///
-    /// `rdma_connect` cannot be retried on a rejected CM ID, so each attempt
-    /// builds a fresh CM ID (via [`connect_client_cm_with_retry`]), runs
-    /// `setup_qp` to create the QP (and any per-attempt resources) on it, then
-    /// connects. On a transient failure (`EADDRINUSE`, or `EINVAL` from a stale
-    /// route) the CM ID and QP state are dropped and the handshake is retried.
-    /// Returns the connected CM ID and the value produced by `setup_qp`.
-    pub async fn connect_client_with_retry<F, T>(
-        connect_addr: &SocketAddr,
-        mut setup_qp: F,
-    ) -> (rdma_io::async_cm::AsyncCmId, T)
-    where
-        F: FnMut(&rdma_io::async_cm::AsyncCmId) -> T,
-    {
-        use rdma_io::cm::ConnParam;
-        let mut last_err = None;
-        for attempt in 0..TRANSIENT_CM_HANDSHAKE_ATTEMPTS {
-            let cm = connect_client_cm_with_retry(connect_addr).await;
-            let qp_state = setup_qp(&cm);
-            match cm.connect(&ConnParam::default()).await {
-                Ok(()) => return (cm, qp_state),
-                Err(e) => {
-                    if is_transient_cm_error(&e) && attempt + 1 < TRANSIENT_CM_HANDSHAKE_ATTEMPTS {
-                        tracing::warn!("client connect attempt {attempt} {e}, retrying...");
-                        drop(qp_state);
-                        drop(cm);
-                        tokio::time::sleep(transient_cm_retry_delay(attempt)).await;
-                        last_err = Some(e);
-                        continue;
-                    }
-                    panic!("client connect failed: {e}");
-                }
-            }
-        }
-        panic!(
-            "client connect failed after {TRANSIENT_CM_HANDSHAKE_ATTEMPTS} attempts: {last_err:?}"
-        );
-    }
-
     /// Create a synchronous [`CmId`] client on `ch` and call `resolve_addr`,
     /// retrying on `EADDRINUSE`.
     ///
@@ -410,9 +176,7 @@ pub mod test_helpers {
 
 #[cfg(test)]
 mod tests {
-    use super::test_helpers::{
-        enforce_software_rdma_requirement, is_transient_cm_error, retry_addr_in_use,
-    };
+    use super::test_helpers::{enforce_software_rdma_requirement, retry_addr_in_use};
 
     #[tokio::test]
     async fn port_retry_restarts_setup_only_for_addr_in_use() {
@@ -439,36 +203,6 @@ mod tests {
     #[test]
     fn optional_provider_absence_still_allows_skip_guards() {
         assert!(!enforce_software_rdma_requirement(false, false));
-    }
-
-    #[test]
-    fn transient_cm_error_accepts_retryable_async_cm_events() {
-        for event in ["Rejected", "Unreachable", "ConnectError"] {
-            let err = rdma_io::Error::InvalidArg(format!("expected Established, got {event}"));
-            assert!(is_transient_cm_error(&err), "{event} should be retryable");
-        }
-    }
-
-    #[test]
-    fn transient_cm_error_accepts_eproto() {
-        // EPROTO (71) is returned by rdma_get_cm_event on ARM/RXE on the first
-        // connection attempt; subsequent attempts succeed once the device settles.
-        let err = rdma_io::Error::Verbs(std::io::Error::from_raw_os_error(71));
-        assert!(is_transient_cm_error(&err));
-    }
-
-    #[test]
-    fn transient_cm_error_accepts_all_retryable_errnos() {
-        for errno in [22, 71, 98] {
-            let err = rdma_io::Error::Verbs(std::io::Error::from_raw_os_error(errno));
-            assert!(is_transient_cm_error(&err), "errno {errno} should retry");
-        }
-    }
-
-    #[test]
-    fn transient_cm_error_rejects_non_retryable_async_cm_events() {
-        let err = rdma_io::Error::InvalidArg("expected Established, got Established".into());
-        assert!(!is_transient_cm_error(&err));
     }
 }
 

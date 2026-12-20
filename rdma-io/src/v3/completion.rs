@@ -335,6 +335,7 @@ mod tests {
             qp: (),
             registry: Registry::new(number, limits, limits),
             flushed: Default::default(),
+            atomic_responder: Default::default(),
         }
     }
 

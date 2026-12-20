@@ -1,14 +1,10 @@
 //! Tokio CQ notifier using `AsyncFd`.
 
-use std::future::Future;
 use std::io;
 use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::unix::AsyncFd;
-
-use crate::async_cq::CqNotifier;
 
 /// Tokio adapter for CQ fd readiness notification.
 ///
@@ -60,19 +56,10 @@ impl crate::v3::FdNotifier for TokioCqNotifier {
     }
 }
 
-impl CqNotifier for TokioCqNotifier {
-    fn readable(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
-        Box::pin(async {
-            let mut guard = self.async_fd.readable().await?;
-            guard.clear_ready();
-            Ok(())
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v3::FdNotifier;
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
@@ -81,11 +68,12 @@ mod tests {
     async fn notifier_keeps_descriptor_alive_after_original_is_dropped() {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
-        let notifier = TokioCqNotifier::new(reader.as_raw_fd()).unwrap();
+        let mut notifier = TokioCqNotifier::new(reader.as_raw_fd()).unwrap();
         drop(reader);
 
         writer.write_all(b"ready").unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), notifier.readable())
+        let ready = std::future::poll_fn(|cx| notifier.poll_read(cx, || Ok(())));
+        tokio::time::timeout(std::time::Duration::from_secs(1), ready)
             .await
             .unwrap()
             .unwrap();

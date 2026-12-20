@@ -15,11 +15,11 @@ Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/lin
 - **gRPC integration** — Run tonic over RDMA with optional mutual TLS.
 - **Low-level control when needed** — Access safe resource wrappers and asynchronous RDMA verbs for custom protocols.
 
-Use [rdma_io::v3](docs/design/rdma-io-v3/README.md) for new async RDMA
-code. The v1 message transports, generic byte stream and standalone SEND,
-RECV, READ and WRITE helpers have been replaced by v3 queue pairs, operation
-tickets and concrete streams. Legacy compare-and-swap and fetch-and-add remain available through
-`AsyncQp` until v3 supports atomics. The experimental v2 API is retired.
+Use [rdma_io::v3](docs/design/rdma-io-v3/README.md) for async RDMA.
+Queue pairs, typed operation tickets and concrete streams replace the v1
+async API, including [compare-and-swap and fetch-and-add](docs/design/rdma-io-v3/operations.md#remote-atomics).
+The v1 `async` feature and experimental v2 API are retired. The core works
+without default features; enable `tokio` for Tokio integration.
 
 ## Workspace Crates
 
