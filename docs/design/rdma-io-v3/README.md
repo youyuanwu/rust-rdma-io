@@ -262,6 +262,9 @@ FD arming and recording-backend tests use a local RDMA device. The live
 loopback tests use RXE to post SEND and RECV, both with direct sweeps and
 with an externally spawned task in all modes. The latter also verifies that
 shutdown flushes an unmatched receive before the task exits.
+The SEND/RECV deferred-repost test uses SIW or RXE by default. It runs
+independent drivers, forces a repost to block on each role in turn, and
+requires the peer's last control SEND to complete before resuming the reader.
 `cargo test -p rdma-io-tests --test safe_api_tests safe_v3_`
 exercises the public CM handshake, preposted receives, echo, disconnect
 isolation and abort in all modes on SIW or RXE by default. Set

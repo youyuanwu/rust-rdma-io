@@ -628,18 +628,22 @@ mod tests {
         use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
         use std::time::Duration;
 
-        let device = require_rdma_device!(rxe);
+        let device = require_rdma_device!(loopback);
         let _guard = CM_REMOVAL.lock().await;
         let (ctx, addr) = cm_fixture(&device);
         for mode in CompletionMode::TEST_MODES {
             tokio::time::timeout(Duration::from_secs(5), async {
-                let (handle, driver) = RdmaDriver::builder()
-                    .reactor(TokioReactor)
-                    .completion_mode(mode)
-                    .build(ctx.clone())
-                    .unwrap();
-                let driver = tokio::spawn(driver.run());
-                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let build = || {
+                    let (handle, driver) = RdmaDriver::builder()
+                        .reactor(TokioReactor)
+                        .completion_mode(mode)
+                        .build(ctx.clone())
+                        .unwrap();
+                    (handle, tokio::spawn(driver.run()))
+                };
+                let (client, cp) = build();
+                let (server, sp) = build();
+                let listener = server.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
                 let pool = PoolConfig {
                     buffer_size: 2,
                     buffer_count: 1,
@@ -648,51 +652,88 @@ mod tests {
                     send: pool,
                     recv: pool,
                 };
-                let role = StreamRole::Connector;
-                let depths = config.queue_depths(role).unwrap();
-                let prepared = handle
-                    .prepare_connect(listener.local_addr(), depths)
-                    .await
-                    .unwrap();
-                let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
-                let (mut client, mut server) = tokio::try_join!(
-                    SendRecvStream::establish(prepared, config, depths, role),
-                    SendRecvStream::accept(&listener, config)
-                )
-                .unwrap();
-                client.close().await.unwrap();
-                let mut byte = [0];
-                assert_eq!(server.read(&mut byte).await.unwrap(), 0);
-                assert_eq!(server.receives.len(), 2);
-                server.write_all(b"ab").await.unwrap();
-                client.read_exact(&mut byte).await.unwrap();
-                assert_eq!(byte, [b'a']);
+                for role in [StreamRole::Connector, StreamRole::Acceptor] {
+                    let depths = config.queue_depths(role).unwrap();
+                    let receiver = async {
+                        let prepared = match role {
+                            StreamRole::Connector => {
+                                client
+                                    .prepare_connect(listener.local_addr(), depths)
+                                    .await?
+                            }
+                            StreamRole::Acceptor => listener.prepare_accept(depths).await?,
+                        };
+                        let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
+                        let stream =
+                            SendRecvStream::establish(prepared, config, depths, role).await?;
+                        Ok((stream, registry))
+                    };
+                    let sender = async {
+                        match role {
+                            StreamRole::Connector => {
+                                SendRecvStream::accept(&listener, config).await
+                            }
+                            StreamRole::Acceptor => {
+                                SendRecvStream::connect(&client, listener.local_addr(), config)
+                                    .await
+                            }
+                        }
+                    };
+                    let ((mut receiver, registry), mut sender) =
+                        tokio::try_join!(receiver, sender).unwrap();
+                    receiver.close().await.unwrap();
+                    let mut byte = [0];
+                    let posted = sender.receives.len();
+                    assert_eq!(sender.read(&mut byte).await.unwrap(), 0);
+                    assert_eq!(sender.receives.len(), posted - 1);
+                    sender.write_all(b"ab").await.unwrap();
+                    receiver.read_exact(&mut byte).await.unwrap();
+                    assert_eq!(byte, [b'a']);
 
-                // Hold the one free operation slot without posting a hardware WR.
-                let buf = RegisteredBuf::register(client.control.qp.pd(), vec![0]).unwrap();
-                let hold = registry
-                    .try_register(op::Recv::new(buf))
-                    .map_err(|(e, _)| e)
-                    .unwrap();
-                client.read_exact(&mut byte).await.unwrap();
-                assert_eq!(byte, [b'b']);
-                assert!(client.repost.is_some());
-                server.write_all(b"cd").await.unwrap();
-                server.close().await.unwrap();
-                assert!(server.finish().now_or_never().is_none());
-                for _ in 0..2 {
-                    assert!(client.read(&mut byte).now_or_never().is_none());
-                    assert_eq!(client.receives.len(), 3);
+                    // Hold the one free operation slot without posting a hardware WR.
+                    let buf = RegisteredBuf::register(receiver.control.qp.pd(), vec![0]).unwrap();
+                    let hold = registry
+                        .try_register(op::Recv::new(buf))
+                        .map_err(|(e, _)| e)
+                        .unwrap();
+                    receiver.read_exact(&mut byte).await.unwrap();
+                    assert_eq!(byte, [b'b']);
+                    assert!(receiver.repost.is_some());
+                    sender.write_all(b"cd").await.unwrap();
+                    sender.close().await.unwrap();
+                    if sender.role == StreamRole::Acceptor {
+                        // Require even DRAINED to complete before retrying the repost.
+                        poll_fn(|cx| {
+                            assert!(
+                                std::pin::pin!(sender.finish())
+                                    .as_mut()
+                                    .poll(cx)
+                                    .is_pending()
+                            );
+                            if matches!(sender.phase, Phase::Closing) {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                    }
+                    for _ in 0..2 {
+                        assert!(receiver.read(&mut byte).now_or_never().is_none());
+                        assert_eq!(receiver.receives.len(), depths.recv as usize - 1);
+                    }
+                    drop(hold.unposted().unwrap());
+                    let mut tail = Vec::new();
+                    receiver.read_to_end(&mut tail).await.unwrap();
+                    assert_eq!(tail, b"cd");
+                    assert_eq!(receiver.receives.len(), depths.recv as usize - 1);
+                    assert!(receiver.repost.is_none());
+                    tokio::try_join!(receiver.finish(), sender.finish()).unwrap();
                 }
-                drop(hold.unposted().unwrap());
-                let mut tail = Vec::new();
-                client.read_to_end(&mut tail).await.unwrap();
-                assert_eq!(tail, b"cd");
-                assert_eq!(client.receives.len(), 3);
-                assert!(client.repost.is_none());
-                tokio::try_join!(client.finish(), server.finish()).unwrap();
-                handle.shutdown();
-                driver.await.unwrap().unwrap();
+                client.shutdown();
+                server.shutdown();
+                cp.await.unwrap().unwrap();
+                sp.await.unwrap().unwrap();
             })
             .await
             .unwrap_or_else(|_| panic!("{mode:?} deferred receive timed out"));

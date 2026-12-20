@@ -549,6 +549,28 @@ use. Follow the [reclamation and quarantine rules](teardown.md#safe-public-recla
 
 ## Validation
 
+### Implemented streams
+
+The [SEND/RECV repost test](../../../rdma-io/src/v3/stream/send_recv.rs)
+uses independent drivers and one data slot per endpoint. It holds the
+registry's free receive operation slot without posting a hardware WR.
+While the replacement is deferred, the peer must complete the remaining
+data SEND and FIN, plus DRAINED when it is the acceptor. Cancelling two
+read attempts must not consume the next ticket. Releasing the slot lets
+the reader drain the final bytes and both endpoints finish.
+
+This passed with both endpoints taking turns as the blocked reader in
+dedicated FD, shared FD and busy-poll modes on RXE and SIW. An isolated
+x86-64 QEMU guest used Ubuntu kernel `7.0.0-1020-azure`, SIW on a dummy
+interface, and `RDMA_V3_TEST_DEVICE=siw0` with `RDMA_REQUIRE_PROVIDER=1`.
+Five passes of 17 tests covered the repost schedule, zero-byte FIN,
+independent shutdown, invalid controls, word publication, RPCs and TLS.
+SIW reported zero live RDMA resources after every pass. These are software
+loopback checks, not hardware performance or MANA qualification. SIW does
+not support the immediate-data operations required by the rings.
+
+### Earlier feasibility probes
+
 **Feasibility probe, not a stream implementation.** A temporary public-API
 probe on `950e143` used independent RXE drivers in dedicated FD, shared FD
 and busy-poll modes. All nine protocol/mode combinations retired both QPs.

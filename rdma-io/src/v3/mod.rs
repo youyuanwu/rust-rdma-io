@@ -4,12 +4,15 @@
 #[cfg(test)]
 macro_rules! require_rdma_device {
     () => {
-        require_rdma_device!("", "a local RDMA device")
+        require_rdma_device!("", "a local RDMA device", false)
+    };
+    (loopback) => {
+        require_rdma_device!("", "an SIW or RXE device for RC loopback", true)
     };
     (rxe) => {
-        require_rdma_device!("rxe", "an RXE device for RC loopback")
+        require_rdma_device!("rxe", "an RXE device for RC loopback", true)
     };
-    ($prefix:literal, $requirement:literal) => {{
+    ($prefix:literal, $requirement:literal, $software_only:literal) => {{
         let devices = crate::device::devices().expect("enumerate RDMA devices");
         let software =
             |d: &crate::device::Device| d.name().starts_with("siw") || d.name().starts_with("rxe");
@@ -28,7 +31,7 @@ macro_rules! require_rdma_device {
         } else {
             let Some(device) = devices
                 .iter()
-                .filter(|d| d.name().starts_with($prefix))
+                .filter(|d| d.name().starts_with($prefix) && (!$software_only || software(d)))
                 .min_by_key(|d| !software(d))
             else {
                 tracing::warn!("SKIPPED: test requires {}", $requirement);
