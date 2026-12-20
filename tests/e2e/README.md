@@ -175,7 +175,7 @@ For single-host RXE iteration without Ansible, see
 [`just bench-local`](../benchv3/README.md#local-rxe-stream-comparison).
 
 Deploy the same release build to both hosts. `rh1`, `rh2` and `stream-echo`
-always use v3. Explicit `api_version=v3` is optional; `v1` is rejected.
+always use v3. The `api_version` selector has been removed.
 Archived v1/v3 collections can still be reported.
 
 The stream servers wait for connections without an idle timeout. An RDMA
@@ -189,12 +189,12 @@ just deploy-bench
 just run-bench mode=rh2 transport=send-recv threads=1 connections=1 in_flight=8
 
 for completion in fd shared-fd; do
-    just run-bench mode=stream-echo transport=send-recv api_version=v3 \
+    just run-bench mode=stream-echo transport=send-recv \
         completion_mode="$completion" threads=1 connections=16 in_flight=1 \
         payload=64 warmup=2 duration=5
 done
 
-just bench-collect profile=smoke api_versions=v3 transports=send-recv \
+just bench-collect profile=smoke per_load=true transports=send-recv \
     in_flight=8 repeats=3 duration=5 warmup=2
 ```
 
@@ -219,11 +219,10 @@ just bench-collect profile=smoke api_versions=v3 transports=send-recv \
   appends `-fd` or `-shared-fd` to result and log filenames.
   `bench-collect` uses dedicated FD.
 - The collector's RDMA `echo` scenario always uses `stream-echo`.
-  TCP remains a separate baseline. Explicit `api_versions=v3` selects the
+  TCP remains a separate baseline. `per_load=true` selects the
   per-load stream report instead of a peak summary.
   The stream report shows per-metric medians across repeats at each load. The CSV
-  includes each sample's `api_version`. Explicit `api_version` in `run-bench`
-  adds the version to flat filenames; omitting it preserves legacy names.
+  includes each RDMA sample's `api_version` as metadata.
 - Use `send-recv`, `read-ring` or `credit-ring`. For `send-recv`, match
   `--payload` on **both** `stream-echo` endpoints. The runners pass it to
   both automatically. Slots are `min(payload, 65536)` bytes for echo and

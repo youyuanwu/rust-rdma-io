@@ -22,12 +22,6 @@ use crate::{echo, grpc, h1};
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ApiVersion {
-    V3,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FdMode {
@@ -36,37 +30,32 @@ pub enum FdMode {
     SharedFd,
 }
 
-impl ApiVersion {
-    pub fn validate(
-        version: Option<Self>,
-        mode: &str,
-        transport: &str,
-        size: usize,
-        queue: usize,
-        completion: Option<FdMode>,
-    ) -> BenchResult {
-        if !matches!(mode, "rh1" | "rh2" | "stream-echo") {
-            if mode == "echo" && transport != "tcp" {
-                return Err("raw RDMA echo was retired; use --mode stream-echo".into());
-            }
-            if version.is_some() || completion.is_some() {
-                return Err(
-                    "--api-version and --completion-mode require rh1, rh2 or stream-echo".into(),
-                );
-            }
-            return Ok(());
+pub fn validate(
+    mode: &str,
+    transport: &str,
+    size: usize,
+    queue: usize,
+    completion: Option<FdMode>,
+) -> BenchResult {
+    if !matches!(mode, "rh1" | "rh2" | "stream-echo") {
+        if mode == "echo" && transport != "tcp" {
+            return Err("raw RDMA echo was retired; use --mode stream-echo".into());
         }
-        if !matches!(transport, "send-recv" | "read-ring" | "credit-ring") {
-            return Err("v3 streams require an RDMA transport".into());
+        if completion.is_some() {
+            return Err("--completion-mode requires rh1, rh2 or stream-echo".into());
         }
-        if transport != "send-recv" && !(1..=65535).contains(&size) {
-            return Err("v3 rings require --ring-max-msg in 1..=65535".into());
-        }
-        if transport == "read-ring" && queue != 0 && !(3..i32::MAX as usize).contains(&queue) {
-            return Err("v3 read-ring requires --ring-queue-depth 0 or 3..=2147483646".into());
-        }
-        Ok(())
+        return Ok(());
     }
+    if !matches!(transport, "send-recv" | "read-ring" | "credit-ring") {
+        return Err("v3 streams require an RDMA transport".into());
+    }
+    if transport != "send-recv" && !(1..=65535).contains(&size) {
+        return Err("v3 rings require --ring-max-msg in 1..=65535".into());
+    }
+    if transport == "read-ring" && queue != 0 && !(3..i32::MAX as usize).contains(&queue) {
+        return Err("v3 read-ring requires --ring-queue-depth 0 or 3..=2147483646".into());
+    }
+    Ok(())
 }
 
 fn send_recv_config(mode: &str, depth: usize, payload: usize) -> rdma_io::Result<SendRecvConfig> {
@@ -324,7 +313,7 @@ pub async fn v3_client(
             },
         )
         .await?;
-    report.api_version = Some(ApiVersion::V3);
+    report.api_version = Some("v3");
     report.completion_mode = Some(opts.completion_mode);
     report.print(&opts.report);
     Ok(())
@@ -459,9 +448,7 @@ mod tests {
 
     #[test]
     fn reject_inapplicable_or_invalid_fd_budgets() {
-        assert!(
-            ApiVersion::validate(None, "echo", "tcp", 1500, 0, Some(FdMode::SharedFd)).is_err()
-        );
+        assert!(validate("echo", "tcp", 1500, 0, Some(FdMode::SharedFd)).is_err());
         for n in [0, i32::MAX as usize / 8 + 1, usize::MAX] {
             assert!(FdMode::SharedFd.driver_mode("send-recv", n, 1, 0).is_err());
         }
@@ -502,9 +489,7 @@ mod tests {
 
     #[test]
     fn reject_invalid_v3_ring_settings_before_listening() {
-        let check = |transport, size, queue| {
-            ApiVersion::validate(None, "rh2", transport, size, queue, None)
-        };
+        let check = |transport, size, queue| validate("rh2", transport, size, queue, None);
         for depth in [1, 2] {
             assert!(check("read-ring", 1500, depth).is_err());
         }

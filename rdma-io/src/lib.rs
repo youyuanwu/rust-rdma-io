@@ -18,7 +18,4 @@ pub mod v3;
 pub mod wc;
 pub mod wr;
 
-#[cfg(feature = "tokio")]
-pub mod tokio_notifier;
-
 pub use error::{Error, Result};

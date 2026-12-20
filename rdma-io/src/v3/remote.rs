@@ -396,6 +396,7 @@ impl Lifecycle {
             VerbsQp::Managed { retired, .. } => {
                 retired.get_or_init(|| RetiredQp(self.clone()));
             }
+            #[cfg(test)]
             VerbsQp::Raw(_) => self.exports.finish(true),
         }
         Ok(())

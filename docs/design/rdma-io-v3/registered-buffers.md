@@ -152,7 +152,7 @@ while waiting for SEND completion. There is no implicit copy fallback or
 reserved forwarding capacity.
 
 For symmetric forwarding, the application or transport must ensure a
-matching receive is posted at the peer. The [tiny-pool test](../../../rdma-io-tests/tests/safe_api_tests.rs)
+matching receive is posted at the peer. The [tiny-pool test](../../../rdma-io-tests/tests/safe_api_tests/connections.rs)
 exchanges one message each way before echoing both simultaneously:
 
 - With **two slots**, each peer forwards one lease in place and leaves

@@ -542,7 +542,7 @@ struct Route<N> {
     cq_faults: Option<[Watch; 2]>,
     submitter: Arc<Submitter<VerbsQp>>,
     fd: Option<Box<FdCompletion<N>>>,
-    cm: Option<Connection<N>>,
+    cm: Connection<N>,
     receives: Option<Box<Managed>>,
     life: Arc<Lifecycle>,
     phase: RoutePhase,
@@ -639,7 +639,7 @@ impl<R: Reactor> Progress<R> {
         pd: Arc<ProtectionDomain>,
         attr: QpInitAttr,
         owner: mpsc::UnboundedSender<Control>,
-        cm: Option<Connection<R::Notifier>>,
+        cm: Connection<R::Notifier>,
     ) -> Result<Endpoint> {
         if self.shutdown.load(Ordering::Acquire) != RUNNING {
             return Err(Error::ConnectionFault("driver shutting down"));
@@ -666,14 +666,7 @@ impl<R: Reactor> Progress<R> {
             }
         };
         let (send, recv) = driver.cqs();
-        let qp = match &cm {
-            Some(cm) => {
-                let qp = cm.create_qp(&pd, &attr, send, recv)?;
-                pd.seal_qp_creation();
-                qp
-            }
-            None => VerbsQp::Raw(pd.create_qp(send, recv, &attr)?),
-        };
+        let qp = cm.create_qp(&pd, &attr, send, recv)?;
         let qp_fault = self.events.watch_qp(&qp);
         let number = qp.qp_num();
         if self.routes.contains_key(&number) {
@@ -686,7 +679,7 @@ impl<R: Reactor> Progress<R> {
         let submitter = driver.attach(qp, limits(attr.max_send_wr), limits(attr.max_recv_wr))?;
         let life = Arc::new(Lifecycle::new());
         let endpoint = Endpoint {
-            peer_addr: cm.as_ref().and_then(Connection::peer_addr),
+            peer_addr: cm.peer_addr(),
             submitter: Arc::downgrade(&submitter),
             pd,
             life: life.clone(),
@@ -715,9 +708,10 @@ impl<R: Reactor> Progress<R> {
             #[cfg(test)]
             Control::Create { pd, setup } => {
                 if !setup.reply.is_canceled() {
-                    let _ = setup
-                        .reply
-                        .send(self.create(pd, setup.attr, setup.owner, None));
+                    let _ =
+                        setup
+                            .reply
+                            .send(self.create(pd, setup.attr, setup.owner, Connection::Raw));
                 }
             }
             Control::Listen {
@@ -765,7 +759,6 @@ impl<R: Reactor> Progress<R> {
                     let _ = reply.send(Err(SHUTDOWN));
                 } else if let Some(route) = route
                     && route.life.request.load(Ordering::Acquire) == RUNNING
-                    && let Some(cm) = &mut route.cm
                 {
                     if reply.is_canceled() {
                         return;
@@ -778,7 +771,7 @@ impl<R: Reactor> Progress<R> {
                         return;
                     }
                     route.receives = receives;
-                    if cm.establish(reply).is_err() {
+                    if route.cm.establish(reply).is_err() {
                         route.terminate(CloseReason::CmFailure);
                     }
                 } else {
@@ -845,9 +838,8 @@ impl<R: Reactor> Progress<R> {
         }
         for (setup, connection) in ready {
             if !setup.reply.is_canceled() {
-                let result = connection.and_then(|cm| {
-                    self.create(self.ctx.alloc_pd()?, setup.attr, setup.owner, Some(cm))
-                });
+                let result = connection
+                    .and_then(|cm| self.create(self.ctx.alloc_pd()?, setup.attr, setup.owner, cm));
                 // Cancellation after creation drops the endpoint and forces retirement.
                 let _ = setup.reply.send(result);
             }
@@ -891,9 +883,7 @@ impl<R: Reactor> Progress<R> {
         // Process removal before touching a possibly dead CQ. All routes on
         // this driver use the same pinned verbs context.
         for route in self.routes.values_mut() {
-            if let Some(cm) = &mut route.cm
-                && let Some(reason) = cm.poll(cx, &route.submitter)
-            {
+            if let Some(reason) = route.cm.poll(cx, &route.submitter) {
                 if reason == CloseReason::DeviceFailure {
                     self.events.device_removed();
                     return Poll::Ready(Err(Error::ConnectionFault("CM device removed")));
@@ -985,7 +975,7 @@ impl<R: Reactor> Progress<R> {
             }
             if route.submitter.flushed() && matches!(route.phase, RoutePhase::Active) {
                 // Dispatch stopped admission. Wait for CM regardless of which CQ flushed first.
-                if route.cm.as_ref().is_some_and(Connection::established) {
+                if route.cm.established() {
                     route.phase = RoutePhase::AwaitingCm {
                         deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
                         on_timeout: CloseReason::QpFailure,
@@ -1042,21 +1032,19 @@ impl<R: Reactor> Progress<R> {
             if !draining {
                 // Keep managed tickets through retirement. A successful
                 // receive can still be behind another QP's batch on the CQ.
-                if let Some(cm) = &mut route.cm {
-                    match cm.disconnect(graceful) {
-                        Ok(true) => {
-                            route.phase = RoutePhase::AwaitingCm {
-                                deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
-                                on_timeout: CloseReason::CmFailure,
-                            };
-                            more = true;
-                            continue;
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::warn!(number, %error, "CM disconnect failed");
-                            route.terminate(CloseReason::CmFailure);
-                        }
+                match route.cm.disconnect(graceful) {
+                    Ok(true) => {
+                        route.phase = RoutePhase::AwaitingCm {
+                            deadline: Box::pin(self.reactor.sleep(self.disconnect_timeout)),
+                            on_timeout: CloseReason::CmFailure,
+                        };
+                        more = true;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(number, %error, "CM disconnect failed");
+                        route.terminate(CloseReason::CmFailure);
                     }
                 }
                 route.life.finish(CloseReason::LocalClose);
@@ -1246,8 +1234,12 @@ pub(super) mod tests {
                     ));
                     assert!(receiver.closed().now_or_never().is_none());
                     // Withhold the local disconnect event until the deadline.
-                    let _withheld = (expected == CloseReason::CmFailure)
-                        .then(|| state.routes.get_mut(&number).unwrap().cm.take().unwrap());
+                    let _withheld = (expected == CloseReason::CmFailure).then(|| {
+                        std::mem::replace(
+                            &mut state.routes.get_mut(&number).unwrap().cm,
+                            Connection::Raw,
+                        )
+                    });
                     match expected {
                         CloseReason::PeerDisconnected => {
                             assert!(sender.close().now_or_never().is_none())
@@ -1298,7 +1290,7 @@ pub(super) mod tests {
                     ctx.alloc_pd().unwrap(),
                     QpInitAttr::default(),
                     handle.tx.clone(),
-                    None,
+                    Connection::Raw,
                 )
                 .unwrap();
             let qp = endpoint.submitter.upgrade().unwrap();
@@ -1350,7 +1342,7 @@ pub(super) mod tests {
                     ctx.alloc_pd().unwrap(),
                     QpInitAttr::default(),
                     handle.tx.clone(),
-                    None,
+                    Connection::Raw,
                 )
                 .unwrap();
             let qp = endpoint.submitter.upgrade().unwrap();
@@ -1508,7 +1500,7 @@ pub(super) mod tests {
         let pd = ctx.alloc_pd().unwrap();
         let create = |state: &mut Progress<TestReactor>, send, recv| {
             let attr = QueueDepths { send, recv }.attributes().unwrap();
-            state.create(pd.clone(), attr, handle.tx.clone(), None)
+            state.create(pd.clone(), attr, handle.tx.clone(), Connection::Raw)
         };
         let first = create(&mut state, 3, 4).unwrap();
         assert!(matches!(create(&mut state, 3, 1), Err(Error::WouldBlock)));

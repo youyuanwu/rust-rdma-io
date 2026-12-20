@@ -69,12 +69,11 @@ def settings(overrides):
                     reboot="never", settle=0, min_available_mb=256, ring_queue_depth=0,
                     **PROFILES[profile])
     axes = ("threads", "connections", "in_flight", "payload")
-    unknown = overrides.keys() - defaults.keys() - set(axes) - {"ring_max_msg", "api_versions"}
+    unknown = overrides.keys() - defaults.keys() - set(axes) - {"ring_max_msg", "per_load"}
     if unknown:
         raise ValueError(f"unknown options: {unknown}")
     cfg = {**defaults, **overrides}
-    choices = {"scenarios": grid.SCENARIOS, "transports": PROFILES["standard"]["transports"],
-               "api_versions": ("v3",)}
+    choices = {"scenarios": grid.SCENARIOS, "transports": PROFILES["standard"]["transports"]}
     for key in (*choices, *axes):
         if key not in cfg:
             continue
@@ -93,6 +92,8 @@ def settings(overrides):
             minimum = 1 if key in ("duration", "repeats", "ring_max_msg", "patience") else 0
             cfg[key] = positive(cfg[key], key, minimum)
     cfg["adaptive"] = boolean(cfg["adaptive"], "adaptive")
+    if "per_load" in cfg:
+        cfg["per_load"] = boolean(cfg["per_load"], "per_load")
     if "credit-ring" in cfg["transports"] and cfg["ring_queue_depth"] > 7:
         raise ValueError("v3 credit-ring supports ring_queue_depth <= 7")
     if cfg["reboot"] not in ("never", "sweep", "each"):
@@ -164,7 +165,7 @@ def plan(cfg, hosts):
 
 
 def launch(launcher, point, directory):
-    variables = {f"bench_{k}": v for k, v in point.items()}
+    variables = {f"bench_{k}": v for k, v in point.items() if k != "api_version"}
     if directory is not None:
         variables["bench_out_dir"] = str(directory)
     return launcher([json.dumps(variables)])

@@ -59,7 +59,7 @@ def plan(options):
                                 "in_flight", "ring_max_msg", "ring_queue_depth"}
     if unknown:
         raise ValueError(f"unknown local options: {unknown}")
-    defaults = dict(profile="smoke", scenarios="echo", transports=transport, api_versions="v3",
+    defaults = dict(profile="smoke", scenarios="echo", transports=transport, per_load=True,
                     threads=1, connections=1, in_flight=4, repeats=3, duration=5, warmup=2)
     cfg = collect.settings({**defaults, **options})
     if "tcp" in cfg["transports"]:
@@ -83,7 +83,7 @@ def listening(server, log, ip):
 
 def attempt(binaries, env, point, directory, name):
     common = []
-    for key in ("mode", "api_version", "transport", "threads", "connections", "in_flight", "payload",
+    for key in ("mode", "transport", "threads", "connections", "in_flight", "payload",
                 "ring_max_msg", "ring_queue_depth"):
         if key in point:
             common.extend(["--" + key.replace("_", "-"), str(point[key])])

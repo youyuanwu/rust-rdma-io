@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use crate::Result;
 
+#[cfg(feature = "tokio")]
+use tokio::io::unix::AsyncFd;
+
 /// Register event sources with the application's runtime. This does not
 /// start a task or take ownership of the original descriptor.
 pub trait Reactor: Send + Sync {
@@ -45,16 +48,44 @@ pub struct TokioReactor;
 
 #[cfg(feature = "tokio")]
 impl Reactor for TokioReactor {
-    type Notifier = crate::tokio_notifier::TokioCqNotifier;
+    type Notifier = TokioFdNotifier;
 
     fn register(&self, fd: BorrowedFd<'_>) -> io::Result<Self::Notifier> {
-        use std::os::fd::AsRawFd;
-
-        Self::Notifier::new(fd.as_raw_fd())
+        let fd = fd.try_clone_to_owned()?;
+        // SAFETY: AsyncFd owns the duplicate and never replaces or closes it early.
+        Ok(TokioFdNotifier(unsafe { AsyncFd::register(fd)? }))
     }
 
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
         tokio::time::sleep(duration)
+    }
+}
+
+/// Tokio readiness registration for a nonblocking RDMA event source.
+#[cfg(feature = "tokio")]
+pub struct TokioFdNotifier(AsyncFd<std::os::fd::OwnedFd>);
+
+#[cfg(feature = "tokio")]
+impl FdNotifier for TokioFdNotifier {
+    fn poll_read<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut read: impl FnMut() -> Result<T>,
+    ) -> Poll<Result<T>> {
+        loop {
+            let mut guard = std::task::ready!(self.0.poll_read_ready(cx))?;
+            match read() {
+                Err(crate::Error::WouldBlock) => {}
+                Err(crate::Error::Verbs(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                result => return Poll::Ready(result),
+            }
+            if guard.ready().is_read_closed() {
+                return Poll::Ready(Err(crate::Error::ConnectionFault(
+                    "event descriptor closed",
+                )));
+            }
+            guard.clear_ready();
+        }
     }
 }
 
@@ -73,6 +104,20 @@ mod tests {
         let mut byte = [0];
         reader.read_exact(&mut byte)?;
         Ok(byte[0])
+    }
+
+    #[tokio::test]
+    async fn notifier_keeps_descriptor_alive_after_original_is_dropped() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut notifier = TokioReactor.register(reader.as_fd()).unwrap();
+        drop(reader);
+        writer.write_all(b"ready").unwrap();
+        let ready = poll_fn(|cx| notifier.poll_read(cx, || Ok(())));
+        timeout(Duration::from_secs(1), ready)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -122,15 +167,15 @@ mod tests {
         let mut stale = false;
         let read = poll_fn(|cx| {
             notifier.poll_read(cx, || {
-            if !stale {
-                assert_eq!(read_byte(&reader)?, b'a');
-                assert!(matches!(read_byte(&reader), Err(Error::Verbs(e)) if e.kind() == io::ErrorKind::WouldBlock));
-                stale = true;
-                writer.write_all(b"b").unwrap();
-                return Err(Error::WouldBlock);
-            }
-            Err::<(), _>(Error::ConnectionFault("event read failed"))
-        })
+                if !stale {
+                    assert_eq!(read_byte(&reader)?, b'a');
+                    assert!(matches!(read_byte(&reader), Err(Error::Verbs(e)) if e.kind() == io::ErrorKind::WouldBlock));
+                    stale = true;
+                    writer.write_all(b"b").unwrap();
+                    return Err(Error::WouldBlock);
+                }
+                Err::<(), _>(Error::ConnectionFault("event read failed"))
+            })
         });
         assert!(matches!(
             timeout(Duration::from_secs(1), read).await.unwrap(),

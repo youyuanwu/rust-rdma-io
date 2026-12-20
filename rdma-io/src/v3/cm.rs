@@ -15,7 +15,7 @@ use crate::cm::{
 use crate::cq::CompletionQueue;
 use crate::device;
 use crate::pd::ProtectionDomain;
-use crate::qp::{QpInitAttr, QueuePair};
+use crate::qp::QpInitAttr;
 use crate::{Error, Result};
 
 // Field order matters: destroy the QP before its ID, and the ID before its
@@ -26,7 +26,8 @@ pub(super) struct Id {
 }
 
 pub(super) enum VerbsQp {
-    Raw(QueuePair),
+    #[cfg(test)]
+    Raw(crate::qp::QueuePair),
     Managed {
         qp: CmQueuePair,
         retired: OnceLock<super::remote::RetiredQp>,
@@ -37,6 +38,7 @@ pub(super) enum VerbsQp {
 impl VerbsQp {
     pub(super) fn as_raw(&self) -> *mut rdma_io_sys::ibv_qp {
         match self {
+            #[cfg(test)]
             Self::Raw(qp) => qp.as_raw(),
             Self::Managed { qp, .. } => qp.as_raw(),
         }
@@ -44,6 +46,7 @@ impl VerbsQp {
 
     pub(super) fn qp_num(&self) -> u32 {
         match self {
+            #[cfg(test)]
             Self::Raw(qp) => qp.qp_num(),
             Self::Managed { qp, .. } => qp.qp_num(),
         }
@@ -51,6 +54,7 @@ impl VerbsQp {
 
     pub(super) fn pd(&self) -> &ProtectionDomain {
         match self {
+            #[cfg(test)]
             Self::Raw(qp) => &qp._pd,
             Self::Managed { qp, .. } => &qp._pd,
         }
@@ -62,6 +66,7 @@ impl VerbsQp {
 
     pub(super) fn cqs(&self) -> (&Arc<CompletionQueue>, &Arc<CompletionQueue>) {
         match self {
+            #[cfg(test)]
             Self::Raw(qp) => (&qp._send_cq, &qp._recv_cq),
             Self::Managed { qp, .. } => (
                 qp._send_cq.as_ref().expect("explicit send CQ"),
@@ -72,6 +77,7 @@ impl VerbsQp {
 
     pub(super) fn to_error(&self) -> Result<()> {
         match self {
+            #[cfg(test)]
             Self::Raw(qp) => qp.to_error(),
             Self::Managed { qp, .. } => qp.to_error(),
         }
@@ -250,7 +256,7 @@ impl<N: FdNotifier> Resolving<N> {
     }
 }
 
-enum Phase {
+pub(super) enum Phase {
     Prepared { passive: bool },
     Establishing(oneshot::Sender<Result<()>>),
     Established,
@@ -297,18 +303,26 @@ impl Phase {
     }
 }
 
-pub(super) struct Connection<N> {
-    source: Source<N>,
-    phase: Phase,
+pub(super) enum Connection<N> {
+    Managed {
+        source: Source<N>,
+        phase: Phase,
+    },
+    #[cfg(test)]
+    Raw,
 }
 
 impl<N: FdNotifier> Connection<N> {
     pub(super) fn peer_addr(&self) -> Option<SocketAddr> {
-        self.source.owner.id.peer_addr()
+        match self {
+            Self::Managed { source, .. } => source.owner.id.peer_addr(),
+            #[cfg(test)]
+            Self::Raw => None,
+        }
     }
 
     fn new(source: Source<N>, passive: bool) -> Self {
-        Self {
+        Self::Managed {
             source,
             phase: Phase::Prepared { passive },
         }
@@ -321,11 +335,16 @@ impl<N: FdNotifier> Connection<N> {
         send: &Arc<CompletionQueue>,
         recv: &Arc<CompletionQueue>,
     ) -> Result<VerbsQp> {
-        let owner = &self.source.owner;
+        let owner = match self {
+            Self::Managed { source, .. } => &source.owner,
+            #[cfg(test)]
+            Self::Raw => return pd.create_qp(send, recv, attr).map(VerbsQp::Raw),
+        };
         owner.id.require_context(pd.context())?;
         let qp = owner
             .id
             .create_qp_with_cq(pd, attr, Some(send), Some(recv))?;
+        pd.seal_qp_creation();
         Ok(VerbsQp::Managed {
             qp,
             retired: OnceLock::new(),
@@ -334,23 +353,27 @@ impl<N: FdNotifier> Connection<N> {
     }
 
     pub(super) fn establish(&mut self, reply: oneshot::Sender<Result<()>>) -> Result<()> {
-        let Phase::Prepared { passive } = self.phase else {
+        let Self::Managed {
+            source,
+            phase: phase @ Phase::Prepared { .. },
+        } = self
+        else {
             let _ = reply.send(Err(Error::ConnectionFault(
                 "CM connection no longer prepared",
             )));
             return Err(Error::ConnectionFault("CM handshake failed"));
         };
-        let id = &self.source.owner.id;
-        let result = if passive {
+        let id = &source.owner.id;
+        let result = if matches!(phase, Phase::Prepared { passive: true }) {
             id.accept(&ConnParam::default())
         } else {
             id.connect(&ConnParam::default())
         };
         match result {
-            Ok(()) => self.phase = Phase::Establishing(reply),
+            Ok(()) => *phase = Phase::Establishing(reply),
             Err(error) => {
                 let _ = reply.send(Err(error));
-                self.phase = Phase::Terminal;
+                *phase = Phase::Terminal;
                 return Err(Error::ConnectionFault("CM handshake failed"));
             }
         }
@@ -362,18 +385,24 @@ impl<N: FdNotifier> Connection<N> {
         cx: &mut Context<'_>,
         qp: &Submitter<VerbsQp>,
     ) -> Option<CloseReason> {
-        if matches!(self.phase, Phase::Terminal | Phase::PeerDisconnected) {
-            return None;
-        }
-        let Poll::Ready(event) = self.source.poll_event(cx) else {
+        let (source, phase) = match self {
+            Self::Managed {
+                phase: Phase::Terminal | Phase::PeerDisconnected,
+                ..
+            } => return None,
+            Self::Managed { source, phase } => (source, phase),
+            #[cfg(test)]
+            Self::Raw => return None,
+        };
+        let Poll::Ready(event) = source.poll_event(cx) else {
             return None;
         };
-        let reason = self.phase.on_event(event, || {
+        let reason = phase.on_event(event, || {
             qp.atomic_responder.store(
                 provider::atomic_responder(&qp.qp),
                 std::sync::atomic::Ordering::Release,
             );
-            match qp.qp.read_limit(&self.source.owner.id) {
+            match qp.qp.read_limit(&source.owner.id) {
                 Ok(limit) => qp.registry.set_read_limit(limit),
                 Err(error) => {
                     tracing::warn!(%error, "cannot determine QP depth; disabling READ and atomic initiation")
@@ -388,25 +417,36 @@ impl<N: FdNotifier> Connection<N> {
     }
 
     pub(super) fn established(&self) -> bool {
-        matches!(self.phase, Phase::Established)
+        matches!(
+            self,
+            Self::Managed {
+                phase: Phase::Established,
+                ..
+            }
+        )
     }
 
     /// Called only after posting has quiesced. Return true while waiting for
     /// a graceful disconnect event. Forced shutdown never waits for the peer.
     pub(super) fn disconnect(&mut self, graceful: bool) -> Result<bool> {
-        match std::mem::replace(&mut self.phase, Phase::Terminal) {
+        let (id, phase) = match self {
+            Self::Managed { source, phase } => (&source.owner.id, phase),
+            #[cfg(test)]
+            Self::Raw => return Ok(false),
+        };
+        match std::mem::replace(phase, Phase::Terminal) {
             Phase::Established => {
-                self.source.owner.id.disconnect()?;
-                self.phase = Phase::Disconnecting;
+                id.disconnect()?;
+                *phase = Phase::Disconnecting;
             }
-            Phase::Disconnecting => self.phase = Phase::Disconnecting,
+            Phase::Disconnecting => *phase = Phase::Disconnecting,
             Phase::PeerDisconnected => {
                 // The peer initiated disconnect. Complete our side as well.
-                self.source.owner.id.disconnect()?;
+                id.disconnect()?;
                 return Ok(false);
             }
             Phase::Prepared { passive: true } => {
-                self.source.owner.id.reject(&[])?;
+                id.reject(&[])?;
                 return Ok(false);
             }
             Phase::Establishing(reply) => {

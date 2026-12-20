@@ -17,14 +17,14 @@ HOSTS = {"vm1": dict(vcpus=16, cores=8, sku="server"),
          "vm2": dict(vcpus=8, cores=4, sku="client")}
 
 
-def emit(args, rate=100, errors=0):
+def emit(args, rate=100, errors=0, version="v3"):
     vars = json.loads(args[0])
     result = {k: vars["bench_" + k] for k in ("threads", "connections", "mode", "transport", "in_flight")}
     result.update(payload_bytes=vars["bench_payload"], duration_secs=vars["bench_duration"],
                   throughput_rps=rate, total_requests=rate * vars["bench_duration"], errors=errors,
                   latency_us={"p50": 10, "p99": 20}, cpu_seconds=1, cpu_us_per_op=2, peak_rss_kb=4096)
-    if "bench_api_version" in vars:
-        result["api_version"] = vars["bench_api_version"]
+    if result["transport"] != "tcp":
+        result["api_version"] = version
     (Path(vars["bench_out_dir"]) / "bench-test.json").write_text(json.dumps(result))
     return 0
 
@@ -76,6 +76,7 @@ class CollectionTests(unittest.TestCase):
         server.poll.return_value = None
 
         def start(command, **kwargs):
+            self.assertNotIn("--api-version", command)
             self.assertEqual(command[command.index("--payload") + 1], "8192")
             kwargs["stderr"].write("v3 server listening on 192.0.2.1:45678 (stream-echo/send-recv, Fd)\n")
             kwargs["stderr"].flush()
@@ -88,6 +89,7 @@ class CollectionTests(unittest.TestCase):
                 local.attempt(self.root, env, points[0], self.root, "00000-1")
         self.assertIn("192.0.2.1:45678", client.call_args.args[0])
         command = client.call_args.args[0]
+        self.assertNotIn("--api-version", command)
         self.assertEqual(command[command.index("--payload") + 1], "8192")
         server.terminate.assert_called_once()
         self.assertTrue((self.root / "logs/00000-1-server.log").exists())
@@ -110,16 +112,19 @@ class CollectionTests(unittest.TestCase):
                          {"stream-echo", "rh2", "rh1"})
 
     def test_only_v3_streams_and_single_tcp_reference(self):
-        cfg = collect.settings(dict(api_versions="v3", connections=2, in_flight=4,
+        cfg = collect.settings(dict(per_load=True, connections=2, in_flight=4,
                                     payload=64, transports="credit-ring,tcp"))
         points = list(collect.plan(cfg, HOSTS))
         self.assertEqual(len(points), 6)
         for i, mode in enumerate(("stream-echo", "rh2", "rh1")):
             v3, tcp = points[i*2:i*2+2]
             self.assertEqual((v3["mode"], v3["api_version"], v3["ring_queue_depth"]), (mode, "v3", 7))
+            launcher = Mock()
+            collect.launch(launcher, v3, self.root)
+            self.assertNotIn("bench_api_version", json.loads(launcher.call_args.args[0][0]))
             self.assertNotIn("api_version", tcp)
             self.assertEqual(tcp["transport"], "tcp")
-        for invalid in ({"api_versions": "v1"}, {"api_versions": "v1,v3"}, {"completion": True},
+        for invalid in ({"api_versions": "v3"}, {"api_versions": "v1,v3"}, {"completion": True},
                         {"ring_queue_depth": 8}):
             with self.assertRaises(ValueError):
                 collect.settings(invalid)
@@ -135,7 +140,8 @@ class CollectionTests(unittest.TestCase):
         rates = iter([100, 2000, 100, 120, 120, 120, 200, 200, 200, 100, 100, 100])
         for index, point in enumerate(points):
             for repeat in range(1, 4):
-                collect.launch(lambda args: emit(args, rate=next(rates)), point, directory)
+                collect.launch(lambda args: emit(args, rate=next(rates), version=point["api_version"]),
+                               point, directory)
                 (directory / "bench-test.json").replace(directory / "results" / f"{index:05d}-{repeat}.json")
         collect.report(directory)
         report = (directory / "report.md").read_text()

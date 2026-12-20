@@ -362,7 +362,7 @@ Provider-specific recovery still requires evidence that DMA stopped.
 
 ## Verification before enabling safe reclamation
 
-The [public tests](../../../rdma-io-tests/tests/safe_api_tests.rs) exercise
+The [public tests](../../../rdma-io-tests/tests/safe_api_tests/one_sided.rs) exercise
 release and failure in FD and busy-poll modes:
 
 - **Detached release.** A premature acknowledgement cannot release the

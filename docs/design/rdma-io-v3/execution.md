@@ -78,10 +78,9 @@ Only `Error::WouldBlock` or a would-block `Error::Verbs` clears the observed
 readiness. The notifier then polls again to register the current waker or
 observe a racing event. Other errors propagate to the driver.
 
-With `tokio`, `TokioReactor` reuses
-[`TokioCqNotifier`](../../../rdma-io/src/tokio_notifier.rs) for descriptor
-duplication and registration. Unlike the legacy `CqNotifier` implementation,
-the v3 adapter keeps Tokio's readiness guard through the read, so a newer
+With `tokio`, `TokioReactor` duplicates the borrowed descriptor and registers
+it in [`TokioFdNotifier`](../../../rdma-io/src/v3/reactor.rs).
+The adapter keeps Tokio's readiness guard through the read, so a newer
 edge cannot be cleared by an earlier stale notification. FD completion
 and both CM and device events use this contract.
 
