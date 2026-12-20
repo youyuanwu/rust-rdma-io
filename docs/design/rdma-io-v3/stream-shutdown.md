@@ -18,6 +18,8 @@ The [connection driver contract](managed-streams.md#what-changes-from-the-curren
 replaces `finish()` and adapter handoff for all three protocols.
 The wire barriers, capacity calculations
 and retirement requirements remain the same.
+See [SEND/RECV review fixes](#sendrecv-review-fixes) for the two
+shutdown failures reproduced on `fb398ac` and their regression tests.
 
 Disconnecting the QP after draining local writes can interrupt the peer's final reply,
 TLS `close_notify` or credit SEND. Picking a different endpoint to close
@@ -267,10 +269,13 @@ receives. Managed receives remain available to other QP users.
    preserves the slot. Once posting stops, release it without retrying and
    keep draining accepted tickets. An ambiguous post fails the stream.
    The connection driver retries even if the reader never polls again.
-3. Both sides stop reposting on peer FIN. The connector has already
-   preposted a receive for DRAINED, and no further peer data is legal.
-   Neither FIN nor DRAINED is reposted. After peer FIN, write
-   shutdown checks for premature DRAINED before posting its own FIN.
+3. Both sides stop data reposts on peer FIN. The acceptor never reuses
+   FIN's buffer. The connector normally has a receive left for DRAINED.
+   If FIN took the last FIFO entry, the connector uses that completed
+   buffer for exactly one DRAINED receive. Resolve this post, including
+   retries, before sending a still-pending local FIN. This needs neither
+   reader consumption nor another allocation. Never repost DRAINED.
+   Write shutdown checks for premature DRAINED before posting its own FIN.
    Only the connection driver waits for and consumes a valid DRAINED.
    No independent refill, lease destructor or split
    writer can post a receive. Keep posted tickets for terminal collection.
@@ -278,7 +283,7 @@ receives. Managed receives remain available to other QP users.
 ```text
 Connector                                      Acceptor
 send FIN               -------- FIN -------->  consume FIN; stop reposts
-consume FIN; stop reposts <---- FIN ---------  send FIN
+consume FIN; ensure DRAINED RQ <--- FIN -----  send FIN
                                                wait for local FIN success
 consume DRAINED        <----- DRAINED -------  post once; collect its ticket
 after local FIN success ---- disconnect ---->  keep polling through retirement
@@ -393,7 +398,12 @@ One registered byte suffices for either ring marker.
 For a shared driver, sum each local endpoint's role-specific reservation.
 Reuse freed SQ slots for markers and the final READ; preserve credit and
 head-read headroom.
-One FIFO RQ is not a reserved control lane. SEND/RECV has no negotiated
+One FIFO RQ is not a reserved control lane. With `D = 1`, for example,
+three unread messages and FIN can consume all four connector entries.
+Rearming the last buffer before local FIN lets the peer send DRAINED
+even if the application never reads again. If local FIN was already sent,
+the peer can race the refill; it still must not overrun an iWARP RQ.
+SEND/RECV has no negotiated
 data window and read-ring pipeline depth does not bound queued doorbells.
 Keep normal receive sizing, pacing and timely reposts; the extra slots do
 not guarantee progress against an arbitrary producer or a stalled reader.
@@ -444,7 +454,10 @@ Ring progress checks the receive FIFO before collecting outbound tickets.
 An outbound failure stops admission and fails writers, but progress keeps
 draining posted receives without reposting. Successful inbound data and
 FIN remain readable; the original outbound failure still fails the
-connection driver. All connection drivers register for
+connection driver. If retirement fails and outstanding operations are
+quarantined, SEND/RECV drains the ready ordered prefix, not tickets that
+can no longer complete. A missing FIN still fails the reader.
+All connection drivers register for
 stream abort independently of the QP's first close notification. An abort
 can therefore fail a pending wait after CM closure without claiming that
 the outstanding WRs have retired.
@@ -560,6 +573,59 @@ use. Follow the [reclamation and quarantine rules](teardown.md#safe-public-recla
 
 ## Validation
 
+### SEND/RECV review fixes
+
+**Status (2026-12-20):** both fixes are implemented and verified locally
+against `fb398ac`, pending integration. Neither changes the wire protocol,
+queue depths, public API or RDMA core. Physical MANA validation for
+[#99](https://github.com/youyuanwu/rust-rdma-io/issues/99) remains separate.
+
+#### FIN consumes the last connector receive
+
+With one configured data slot, let the acceptor send three messages and
+FIN before the connector seals writes or releases its stream. All four
+receives are now occupied. On `fb398ac`, takeover processed FIN and stopped
+reposting before consumption or discard could free a slot. Even reading
+all the way to EOF could not restore the missing DRAINED receive.
+
+Across dedicated FD, shared FD and busy poll, all nine exact-exhaustion
+cases on RXE stalled with DRAINED posted, and all nine on SIW disconnected
+with a connector error. All 18 controls with one receive left succeeded.
+The failure also occurred with the default eight data slots and ten
+messages followed by FIN.
+
+The [receive barrier](#sendrecv-receive-barrier) now reuses the completed
+FIN buffer for one control receive **only** if the connector has no ticket
+left. A pending local FIN waits for that post, not for the reader. The
+`connector_fin_in_last_receive_leaves_room_for_drained` regression in
+[send_recv.rs](../../../rdma-io/src/v3/stream/send_recv.rs) requires both
+drivers to retire, including with a live reader that consumes the entire
+reply **after** retirement. This is not a negotiated receive window:
+if local FIN was already sent, SIW can still fail when a sender overruns
+the RQ before the refill.
+
+#### Failed retirement strands the receive drain
+
+On `fb398ac`, a dedicated CQ failure could remove the route and signal
+failed retirement while leaving receive tickets quarantined. The driver
+waited for those tickets before polling retirement. It stalled in all six
+injected cases across RXE and SIW. Without FIN the reader also stalled,
+even after delivering the available bytes.
+
+The driver now observes retirement during the [failure drain](managed-streams.md#outbound-failure-and-receive-draining).
+Only terminal retirement failure, **not** ordinary disconnect, permits it
+to detach an unresolved receive suffix without an explicit abort. It first
+preserves the ready prefix across batch boundaries, wakes the reader and
+reports the original error. The core retains quarantined DMA storage.
+
+The regression tests `failed_retirement_drains_only_the_ready_receive_prefix`
+and `failed_send_drains_reply_even_when_receive_dispatch_is_delayed` model
+failed retirement with CQ dispatch paused, allowing the test QPs to be
+cleaned up. A separate disposable build injected `IBV_EVENT_CQ_ERR` through
+the real event handler on both providers. All ten cases returned a driver
+error without caller abort, preserved 0, 4 or 132 available bytes and
+returned EOF only with FIN. The RDMA driver still reported quarantine.
+
 ### Implemented streams
 
 The [SEND/RECV repost test](../../../rdma-io/src/v3/stream/send_recv.rs)
@@ -582,7 +648,7 @@ weak handle and checks shared CQ admission before and after retirement.
 On 2026-12-20 an isolated x86-64 QEMU guest used Ubuntu kernel
 `7.0.0-1020-azure`, two vCPUs, no external NIC, SIW on a dummy interface,
 and `RDMA_V3_TEST_DEVICE=siw0` with `RDMA_REQUIRE_PROVIDER=1`. Three passes
-of 22 tests covered these schedules, blocked writer wakeups,
+of 24 tests covered the review fixes, blocked writer wakeups,
 [concurrent takeover and release](../../../rdma-io-tests/tests/safe_api_tests/send_recv.rs),
 zero-byte FIN, invalid controls, RPCs and TLS. SIW reported zero live RDMA
 resources after every pass. These are software loopback checks, not

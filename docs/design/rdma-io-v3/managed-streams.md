@@ -245,7 +245,7 @@ poll the oldest ticket, copy the requested prefix into the caller's
 destination and repost a fully consumed buffer inline. No per-message
 driver wake or intermediate publication queue is required. The driver
 still collects sends, retries deferred reposts and monitors connection
-failure. If the reader observes peer FIN, record it, stop reposting and
+failure. If the reader observes peer FIN, record it, stop data reposts and
 wake the driver. Peer FIN alone does not seal local writes.
 
 **One-way switch.** The first shutdown poll closes write admission and
@@ -294,9 +294,12 @@ bounds consumed buffers awaiting repost, not readable buffers.
   advance to the next record until the repost succeeds or reposting stops.
   Wake a blocked reader on resolution. An ambiguous post fails the
   connection; never reuse a possibly DMA-owned slot.
-- Never repost a partial buffer or a marker. Stop reposting on peer FIN
-  or failure, including for earlier records consumed later. Continue
-  checking trailing controls through retirement.
+- Stop data reposts on peer FIN or failure, including for earlier records
+  consumed later. If FIN consumes the connector's last receive, reuse its
+  completed buffer for [one DRAINED receive](stream-shutdown.md#sendrecv-receive-barrier)
+  through the same posting claim. Resolve it before posting local FIN.
+  Never reuse a partial buffer or repost DRAINED. Continue checking
+  trailing controls through retirement.
 
 Use only the existing receive allocation. Size the readable FIFO for the
 physical receive count, not just the configured data depth: the extra
@@ -366,6 +369,13 @@ and FIN. Failing the writer and completing the driver are separate steps:
    valid peer FIN was observed, otherwise a read error. Never leave a
    reader waiting for a completed driver. A valid FIN does not clear the
    original driver error.
+
+Observe QP retirement concurrently with the drain. Failed retirement can
+leave quarantined tickets permanently pending. In that case, collect the
+ready ordered prefix across batch boundaries, then detach at the first
+unresolved ticket and report the original failure. A close notification
+alone is not enough to stop the drain. Detaching a ticket does not reclaim
+its DMA storage.
 
 Explicit stream abort, a deadline enforced by abort, or dropping an
 unfinished driver can interrupt a stalled drain. Latch failure and wake
@@ -567,7 +577,8 @@ The [matched RXE comparison](../../bench/local-rxe-streams.md#managed-connection
 uses the previous direct and handoff paths as baselines. It separates
 production throughput, CPU and latency from instrumented driver wakeups
 and slot recycling. The [shutdown tests](stream-shutdown.md#implemented-streams)
-exercise receive ordering and failure on RXE and SIW.
+exercise receive ordering and failure on RXE and SIW, including the
+[last-slot FIN and failed-retirement regressions](stream-shutdown.md#sendrecv-review-fixes).
 
 - Exercise all three protocols with independent `RdmaDriver` instances, plain
   futures I/O without Tokio and Tokio I/O without tonic. Verify half-close
@@ -592,8 +603,8 @@ exercise receive ordering and failure on RXE and SIW.
   stream. Confirm progress resumes without polling the cancelled reader.
 - On separate workers race takeover with ticket collection, a partial copy,
   inline posting and deferred retry. Check exclusive polling, no lost wake,
-  no duplicate or skipped bytes, at most one deferred slot and no repost
-  after processing peer FIN. Repeat with cancellation of the shutdown wait.
+  no duplicate or skipped bytes, at most one deferred slot and no data
+  repost after peer FIN. Repeat with cancellation of the shutdown wait.
 - Hold a partial reply across retirement in both roles. Test FIN and
   premature DRAINED across a batch boundary, with and without repost
   contention.

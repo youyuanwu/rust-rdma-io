@@ -104,6 +104,12 @@ enum Repost {
     Stopped,
 }
 
+enum Retirement {
+    Pending(BoxFuture<'static, Result<()>>),
+    Retired,
+    Failed,
+}
+
 struct State {
     phase: Phase,
     posting_send: bool,
@@ -156,7 +162,7 @@ pub struct SendRecvDriver {
     control: Arc<Control>,
     closed: BoxFuture<'static, CloseReason>,
     reason: Option<CloseReason>,
-    retirement: BoxFuture<'static, Result<()>>,
+    retirement: Retirement,
     done: bool,
 }
 
@@ -249,7 +255,7 @@ impl SendRecvStream {
             control: control.clone(),
             closed: Box::pin(async move { sender.closed().await }),
             reason: None,
-            retirement: Box::pin(async move { receiver.retired().await }),
+            retirement: Retirement::Pending(Box::pin(async move { receiver.retired().await })),
             done: false,
         };
         Ok((Self { control }, driver))
@@ -474,7 +480,16 @@ impl State {
             self.peer_drained = true;
         } else if buf.is_empty() {
             self.peer_fin = true;
-            self.repost = Repost::Stopped;
+            // Data can consume every spare FIFO entry. If FIN took the last
+            // one, reuse its buffer for DRAINED before allowing local FIN.
+            self.repost = if role == StreamRole::Connector
+                && self.receives.is_empty()
+                && matches!(self.repost, Repost::Idle)
+            {
+                Repost::Deferred(buf)
+            } else {
+                Repost::Stopped
+            };
         } else {
             self.readable.push_back(buf);
         }
@@ -513,8 +528,8 @@ impl Control {
         self.writer.wake();
     }
 
-    // Internal QP abort flushes the RQ. Only explicit abort or driver
-    // cancellation may interrupt collection of the remaining receive tickets.
+    // Internal QP abort flushes the RQ. Keep collecting unless interrupted
+    // by the caller or terminal retirement failure rules out further dispatch.
     fn fail(&self, mut state: MutexGuard<'_, State>, error: Error) {
         let first = state.failure.is_none();
         state.failure.get_or_insert(error);
@@ -558,7 +573,7 @@ impl Control {
         state.repost = match posted {
             Some(Ok(ticket)) => {
                 state.receives.push_back(ticket);
-                if state.failure.is_some() {
+                if state.peer_fin || state.failure.is_some() {
                     Repost::Stopped
                 } else {
                     Repost::Idle
@@ -648,6 +663,22 @@ impl SendRecvDriver {
             }
         }
 
+        // A CQ failure can quarantine outstanding tickets without ever
+        // completing them. Observe retirement even during an error drain.
+        if self.reason.is_some()
+            && let Retirement::Pending(wait) = &mut self.retirement
+            && let Poll::Ready(result) = wait.as_mut().poll(cx)
+        {
+            match result {
+                Ok(()) => self.retirement = Retirement::Retired,
+                Err(error) => {
+                    self.retirement = Retirement::Failed;
+                    control.fail(state, error);
+                    return Poll::Pending;
+                }
+            }
+        }
+
         match state.repost {
             Repost::Posting => return Poll::Pending,
             Repost::Deferred(_) => {
@@ -685,11 +716,16 @@ impl SendRecvDriver {
             }
         }
         let notify = (empty && !state.readable.is_empty()) || peer_fin != state.peer_fin;
-        let result = if collected == BUDGET {
+        let result = if collected == BUDGET || matches!(state.repost, Repost::Deferred(_)) {
             drop(state);
             cx.waker().wake_by_ref();
             Poll::Pending
         } else if state.failure.is_some() {
+            if matches!(self.retirement, Retirement::Failed) {
+                // Only the ordered ready prefix was deliverable. Detaching
+                // the remaining tickets does not release quarantined DMA.
+                state.receives.clear();
+            }
             let drained = state.receives.is_empty() && !state.posting_send;
             drop(state);
             if drained {
@@ -756,7 +792,9 @@ impl SendRecvDriver {
                 drop(state);
                 control.qp.request_close();
             }
-            Phase::Closing if self.reason.is_some() && state.receives.is_empty() => {
+            Phase::Closing
+                if matches!(self.retirement, Retirement::Retired) && state.receives.is_empty() =>
+            {
                 return Poll::Ready(Ok(()));
             }
             _ => {}
@@ -789,10 +827,7 @@ impl Future for SendRecvDriver {
         if self.control.life.is_released() && !self.control.life.aborted() {
             self.discard(cx);
         }
-        let result = match ready!(result) {
-            Ok(()) => ready!(self.retirement.as_mut().poll(cx)),
-            Err(error) => Err(error),
-        };
+        let result = ready!(result);
         self.done = true;
         let control = &self.control;
         if result.is_ok() && control.life.finish() {
@@ -994,6 +1029,73 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn connector_fin_in_last_receive_leaves_room_for_drained() {
+        use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
+        use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+        use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+
+        let device = require_rdma_device!(loopback);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        for mode in CompletionMode::TEST_MODES {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (handle, driver) = RdmaDriver::builder()
+                    .reactor(TokioReactor)
+                    .completion_mode(mode)
+                    .build(ctx.clone())
+                    .unwrap();
+                let driver = tokio::spawn(driver.run());
+                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                for (data_slots, release) in [(1, false), (1, true), (8, true)] {
+                    let mut config = SendRecvConfig::default();
+                    config.recv.buffer_count = data_slots;
+                    let role = StreamRole::Connector;
+                    let depths = config.queue_depths(role).unwrap();
+                    let prepared = handle
+                        .prepare_connect(listener.local_addr(), depths)
+                        .await
+                        .unwrap();
+                    let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
+                    let ((mut client, connection), (mut peer, other)) = tokio::try_join!(
+                        SendRecvStream::establish(prepared, config, depths, role),
+                        SendRecvStream::accept(&listener, config),
+                    )
+                    .unwrap();
+                    let other = tokio::spawn(other);
+                    let payload: Vec<_> = (0..depths.recv as u8 - 1).collect();
+                    for byte in &payload {
+                        peer.write_all(&[*byte]).await.unwrap();
+                    }
+                    peer.close().await.unwrap();
+                    // Every local RECV, including FIN, is ready before takeover.
+                    while registry.unresolved() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    let reader = if release {
+                        drop(client);
+                        None
+                    } else {
+                        assert!(client.close().now_or_never().is_none());
+                        Some(client)
+                    };
+                    connection.await.unwrap();
+                    other.await.unwrap().unwrap();
+                    if let Some(mut reader) = reader {
+                        let mut received = Vec::new();
+                        reader.read_to_end(&mut received).await.unwrap();
+                        assert_eq!(received, payload);
+                    }
+                }
+                handle.shutdown();
+                driver.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?} DRAINED had no receive"));
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
     async fn failed_send_drains_reply_even_when_receive_dispatch_is_delayed() {
         use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
         use crate::v3::op::private::Direction;
@@ -1026,9 +1128,10 @@ mod tests {
                     Partial,
                     MissingFin,
                     Abort,
+                    Quarantined,
                 }
                 use Dispatch::*;
-                for schedule in [Ready, Delayed, Partial, MissingFin, Abort] {
+                for schedule in [Ready, Delayed, Partial, MissingFin, Abort, Quarantined] {
                     let (local, progress) = build();
                     let mut progress = std::pin::pin!(progress.run());
                     let setup = async {
@@ -1037,14 +1140,15 @@ mod tests {
                             .await
                             .unwrap();
                         let submitter = prepared.0.submitter.upgrade().unwrap();
+                        let life = prepared.0.life.clone();
                         let ((stream, connection), peer) = tokio::try_join!(
                             SendRecvStream::establish(prepared, config, depths, role),
                             listener.accept()
                         )
                         .unwrap();
-                        (stream, connection, peer, submitter)
+                        (stream, connection, peer, submitter, life)
                     };
-                    let (mut stream, mut connection, peer, submitter) = tokio::select! {
+                    let (mut stream, mut connection, peer, submitter, life) = tokio::select! {
                         pair = setup => pair,
                         result = &mut progress => panic!("early local exit: {result:?}"),
                     };
@@ -1065,7 +1169,7 @@ mod tests {
                         buf.set_len(0).unwrap();
                         peer.send(buf).await.0.unwrap();
                     }
-                    if schedule == Ready {
+                    if matches!(schedule, Ready | Quarantined) {
                         tokio::select! {
                             () = async {
                                 while submitter.registry.unresolved() != depths.recv as usize - 2 {
@@ -1106,6 +1210,19 @@ mod tests {
                         stream.abort();
                         assert!(stream.read(&mut [0]).await.is_err());
                         connection.await
+                    } else if schedule == Quarantined {
+                        // No further dispatch. Retirement failure must wake
+                        // the drain without replacing the original SEND error.
+                        let signal = Arc::new(Signal::default());
+                        let waker = Waker::from(signal.clone());
+                        assert!(
+                            Pin::new(&mut connection)
+                                .poll(&mut Context::from_waker(&waker))
+                                .is_pending()
+                        );
+                        life.exports.fail_drain();
+                        assert!(signal.0.load(Ordering::Acquire));
+                        connection.await
                     } else {
                         tokio::select! {
                             result = connection => result,
@@ -1136,6 +1253,73 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("{mode:?} failure drain timed out"));
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn failed_retirement_drains_only_the_ready_receive_prefix() {
+        use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
+        use crate::v3::{RdmaDriver, TokioReactor};
+        use futures::{AsyncReadExt, FutureExt};
+
+        let device = require_rdma_device!(loopback);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .build(ctx)
+                .unwrap();
+            let mut progress = std::pin::pin!(driver.run());
+            let setup = async {
+                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let mut config = SendRecvConfig::default();
+                config.recv.buffer_count = BUDGET;
+                config.recv.buffer_size = 1;
+                let role = StreamRole::Connector;
+                let depths = config.queue_depths(role).unwrap();
+                let prepared = handle
+                    .prepare_connect(listener.local_addr(), depths)
+                    .await
+                    .unwrap();
+                let life = prepared.0.life.clone();
+                let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
+                let ((stream, connection), peer) = tokio::try_join!(
+                    SendRecvStream::establish(prepared, config, depths, role),
+                    listener.accept()
+                )
+                .unwrap();
+                let mut buf = RegisteredBuf::register(peer.pd(), vec![7]).unwrap();
+                for _ in 0..=BUDGET {
+                    let (result, returned) = peer.send(buf).await;
+                    result.unwrap();
+                    buf = returned;
+                }
+                while registry.unresolved() != depths.recv as usize - BUDGET - 1 {
+                    tokio::task::yield_now().await;
+                }
+                (stream, connection, peer, life)
+            };
+            let (mut stream, connection, peer, life) = tokio::select! {
+                pair = setup => pair,
+                result = &mut progress => panic!("early exit: {result:?}"),
+            };
+            // Model route loss with dispatch paused. Resume the real QPs
+            // only for cleanup, rather than leaking a quarantined device QP.
+            life.finish(CloseReason::CqFailure);
+            life.exports.fail_drain();
+            assert!(stream.control.qp.retired().await.is_err());
+            assert!(connection.await.is_err());
+            let mut bytes = Vec::new();
+            assert!(stream.read_to_end(&mut bytes).await.is_err());
+            assert_eq!(bytes, [7; BUDGET + 1]);
+            assert!(matches!(stream.read(&mut [0]).now_or_never(), Some(Err(_))));
+            peer.abort();
+            handle.shutdown();
+            progress.await.unwrap();
+        })
+        .await
+        .expect("failed retirement stranded the reader or driver");
     }
 
     #[cfg(feature = "tokio")]

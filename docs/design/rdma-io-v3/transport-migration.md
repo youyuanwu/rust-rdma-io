@@ -80,7 +80,9 @@ is ready; iWARP need not.
 - The reader collects explicit receive tickets in posting order until
   [driver takeover](managed-streams.md#sendrecv-hybrid-receive-ownership). After copying
   a message's last byte it reposts the slot, retrying a deferred repost
-  before collecting another message. It never reposts FIN or DRAINED.
+  before collecting another message. Peer FIN stops data reposts. If it
+  consumes the connector's last receive, the driver reuses that buffer
+  for DRAINED only.
   Read EOF requires peer FIN after all earlier bytes, not just disconnect.
 - Both peers must check `transport.await??` under a caller-owned deadline.
   Normal stream drop seals writes and abandons unread bytes. The driver
