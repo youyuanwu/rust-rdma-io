@@ -171,7 +171,7 @@ a generic transport engine.
 
 ### Writes and flush
 
-1. The stream registers the writer, checks admission and reserves a send
+1. The stream checks admission and reserves a send
    buffer or ring range. It gathers the accepted prefix into registered
    memory and posts directly to the QP. **No software submission queue or
    task hop through the connection driver before posting.**
@@ -182,6 +182,10 @@ a generic transport engine.
    Account for an in-progress post until its outcome is known: an empty
    ticket list alone does not authorize FIN. Never hold the shared state
    lock across verbs or an await.
+   For SEND/RECV, register a capacity waiter only on a blocked write, under
+   the lock that excludes collection. Recheck abort after registering.
+   Otherwise the completion of an accepted write can wake a task that
+   has already moved on to reading its reply.
 3. `RdmaDriver` dispatches the CQE. The connection driver collects the result,
    releases capacity and wakes blocked writers. `flush()` waits for local
    data and padding completions, not peer consumption. Report failures
@@ -559,14 +563,11 @@ evidence that a delayed driver is free under other scheduling conditions.
 
 ### Implementation checks
 
-Start with the rings: reuse their shared state and progress loops, signal
-release on drop and add discard through the receive ledger. Then prototype
-SEND/RECV against the previous direct and handoff paths as performance baselines.
-Measure CPU per operation, throughput, latency and wakeups with
-[one pinned worker per endpoint](../../bench/local-rxe-streams.md).
-Check the cost of synchronization and delayed slot recycling under load
-before migrating callers. Investigate regressions in the connection path
-rather than maintaining a second public execution model.
+The [matched RXE comparison](../../bench/local-rxe-streams.md#managed-connection-drivers)
+uses the previous direct and handoff paths as baselines. It separates
+production throughput, CPU and latency from instrumented driver wakeups
+and slot recycling. The [shutdown tests](stream-shutdown.md#implemented-streams)
+exercise receive ordering and failure on RXE and SIW.
 
 - Exercise all three protocols with independent `RdmaDriver` instances, plain
   futures I/O without Tokio and Tokio I/O without tonic. Verify half-close

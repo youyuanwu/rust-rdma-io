@@ -358,7 +358,6 @@ impl SendRecvStream {
             return Poll::Ready(Ok(0));
         }
         let control = &self.control;
-        control.writer.register(cx.waker());
         let mut state = control.state.lock().unwrap();
         if !matches!(state.phase, Phase::Open)
             || state.failure.is_some()
@@ -379,7 +378,16 @@ impl SendRecvStream {
                 state.sends.push_back(ticket);
                 Poll::Ready(Ok(n))
             }
-            Ok(None) => Poll::Pending,
+            Ok(None) => {
+                // Only a blocked writer needs a capacity wake. The mutex
+                // excludes collection, but abort can race registration.
+                control.writer.register(cx.waker());
+                if state.failure.is_some() || control.life.aborted() {
+                    Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+                } else {
+                    Poll::Pending
+                }
+            }
             Err(error) => {
                 control.fail(state, error);
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -899,15 +907,27 @@ impl tokio::io::AsyncWrite for SendRecvStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "tokio")]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(feature = "tokio")]
+    use std::task::{Wake, Waker};
+
+    #[cfg(feature = "tokio")]
+    #[derive(Default)]
+    struct Signal(AtomicBool);
+
+    #[cfg(feature = "tokio")]
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     #[cfg(feature = "tokio")]
     #[test_log::test(tokio::test(flavor = "current_thread"))]
-    async fn failed_send_drains_dispatched_reply_before_reporting_error() {
+    async fn send_collection_wakes_only_a_blocked_writer() {
         use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
-        use crate::v3::op::private::Direction;
         use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
-        use crate::wc::WorkCompletion;
-        use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
 
         let device = require_rdma_device!(loopback);
         let _guard = CM_REMOVAL.lock().await;
@@ -921,31 +941,142 @@ mod tests {
                     .unwrap();
                 let driver = tokio::spawn(driver.run());
                 let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                for config in [
+                    SendRecvConfig::default(),
+                    SendRecvConfig::for_depth(1).unwrap(),
+                ] {
+                    let ((mut client, mut connection), (peer, other)) = tokio::try_join!(
+                        SendRecvStream::connect(&handle, listener.local_addr(), config),
+                        SendRecvStream::accept(&listener, config)
+                    )
+                    .unwrap();
+                    let signal = Arc::new(Signal::default());
+                    let waker = Waker::from(signal.clone());
+                    for blocked in [false, true] {
+                        // Pause collection, fill every slot, then optionally
+                        // cancel one write while it waits for a free slot.
+                        {
+                            let mut cx = Context::from_waker(&waker);
+                            for _ in 0..config.send.buffer_count {
+                                assert!(matches!(
+                                    Pin::new(&mut client).poll_write(&mut cx, b"x"),
+                                    Poll::Ready(Ok(1))
+                                ));
+                            }
+                            if blocked {
+                                assert!(
+                                    Pin::new(&mut client).poll_write(&mut cx, b"y").is_pending()
+                                );
+                            }
+                        }
+                        std::future::poll_fn(|cx| {
+                            assert!(Pin::new(&mut connection).poll(cx).is_pending());
+                            if client.control.state.lock().unwrap().sends.is_empty() {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        assert_eq!(signal.0.swap(false, Ordering::AcqRel), blocked);
+                        assert_eq!(client.control.pool.available(), config.send.buffer_count);
+                    }
+                    drop((client, peer));
+                    tokio::try_join!(connection, other).unwrap();
+                }
+                handle.shutdown();
+                driver.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?} SEND collection timed out"));
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn failed_send_drains_reply_even_when_receive_dispatch_is_delayed() {
+        use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
+        use crate::v3::op::private::Direction;
+        use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+        use crate::wc::WorkCompletion;
+        use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+
+        let device = require_rdma_device!(loopback);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        for mode in CompletionMode::TEST_MODES {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let build = || {
+                    RdmaDriver::builder()
+                        .reactor(TokioReactor)
+                        .completion_mode(mode)
+                        .build(ctx.clone())
+                        .unwrap()
+                };
+                let (handle, driver) = build();
+                let driver = tokio::spawn(driver.run());
+                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
                 let config = SendRecvConfig::default();
                 let role = StreamRole::Connector;
                 let depths = config.queue_depths(role).unwrap();
-                for fin in [false, true] {
-                    let prepared = handle
-                        .prepare_connect(listener.local_addr(), depths)
-                        .await
+                #[derive(Clone, Copy, PartialEq)]
+                enum Dispatch {
+                    Ready,
+                    Delayed,
+                    Partial,
+                    MissingFin,
+                    Abort,
+                }
+                use Dispatch::*;
+                for schedule in [Ready, Delayed, Partial, MissingFin, Abort] {
+                    let (local, progress) = build();
+                    let mut progress = std::pin::pin!(progress.run());
+                    let setup = async {
+                        let prepared = local
+                            .prepare_connect(listener.local_addr(), depths)
+                            .await
+                            .unwrap();
+                        let submitter = prepared.0.submitter.upgrade().unwrap();
+                        let ((stream, connection), peer) = tokio::try_join!(
+                            SendRecvStream::establish(prepared, config, depths, role),
+                            listener.accept()
+                        )
                         .unwrap();
-                    let submitter = prepared.0.submitter.upgrade().unwrap();
-                    let ((mut stream, mut connection), peer) = tokio::try_join!(
-                        SendRecvStream::establish(prepared, config, depths, role),
-                        listener.accept()
-                    )
-                    .unwrap();
+                        (stream, connection, peer, submitter)
+                    };
+                    let (mut stream, mut connection, peer, submitter) = tokio::select! {
+                        pair = setup => pair,
+                        result = &mut progress => panic!("early local exit: {result:?}"),
+                    };
+                    // Pause the local CQ independently of the peer's SENDs.
                     assert!(stream.read(&mut [0]).now_or_never().is_none());
                     let buf = RegisteredBuf::register(peer.pd(), b"last".to_vec()).unwrap();
                     let (result, mut buf) = peer.send(buf).await;
                     result.unwrap();
-                    if fin {
+                    if schedule == Partial {
+                        let mut byte = [0];
+                        tokio::select! {
+                            result = stream.read_exact(&mut byte) => result.unwrap(),
+                            result = &mut progress => panic!("early local exit: {result:?}"),
+                        }
+                        assert_eq!(&byte, b"l");
+                    }
+                    if schedule != MissingFin {
                         buf.set_len(0).unwrap();
                         peer.send(buf).await.0.unwrap();
                     }
+                    if schedule == Ready {
+                        tokio::select! {
+                            () = async {
+                                while submitter.registry.unresolved() != depths.recv as usize - 2 {
+                                    tokio::task::yield_now().await;
+                                }
+                            } => {}
+                            result = &mut progress => panic!("early local exit: {result:?}"),
+                        }
+                    }
 
-                    // Dispatch a failed SEND with no hardware WR, before any
-                    // receive is collected, and leave the reader unpolled.
+                    // Inject a failed SEND without a hardware WR.
                     let slot = stream.control.pool.try_acquire().unwrap();
                     let posting = submitter
                         .registry
@@ -967,17 +1098,36 @@ mod tests {
                     drop(submitter);
                     assert!((&mut connection).now_or_never().is_none());
                     assert!(stream.flush().await.is_err());
+                    assert!((&mut connection).now_or_never().is_none());
+                    if matches!(schedule, Delayed | MissingFin | Abort) {
+                        assert!(stream.read(&mut [0]).now_or_never().is_none());
+                    }
+                    let result = if schedule == Abort {
+                        stream.abort();
+                        assert!(stream.read(&mut [0]).await.is_err());
+                        connection.await
+                    } else {
+                        tokio::select! {
+                            result = connection => result,
+                            result = &mut progress => panic!("early local exit: {result:?}"),
+                        }
+                    };
                     assert!(matches!(
-                        connection.await,
+                        result,
                         Err(Error::WorkCompletion {
                             status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
                             ..
                         })
                     ));
-                    let mut reply = Vec::new();
-                    assert_eq!(stream.read_to_end(&mut reply).await.is_ok(), fin);
-                    assert_eq!(reply, b"last");
-                    assert_eq!(stream.read(&mut [0]).await.is_ok(), fin);
+                    if schedule != Abort {
+                        let mut reply = Vec::new();
+                        let fin = schedule != MissingFin;
+                        assert_eq!(stream.read_to_end(&mut reply).await.is_ok(), fin);
+                        assert_eq!(reply, &b"last"[usize::from(schedule == Partial)..]);
+                        assert_eq!(stream.read(&mut [0]).await.is_ok(), fin);
+                    }
+                    local.shutdown();
+                    progress.await.unwrap();
                     peer.retired().await.unwrap();
                 }
                 handle.shutdown();
@@ -1079,19 +1229,80 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn release_deadline_allows_shared_cq_reuse_only_after_retirement() {
+        use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
+        use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+        use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+        use std::time::Duration;
+
+        let device = require_rdma_device!(loopback);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let config = SendRecvConfig::default();
+            let depths = config.queue_depths(StreamRole::Connector).unwrap();
+            let (client, local) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(CompletionMode::SharedFd(depths))
+                .build(ctx.clone())
+                .unwrap();
+            let (server, remote) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .build(ctx)
+                .unwrap();
+            let local = tokio::spawn(local.run());
+            let remote = tokio::spawn(remote.run());
+            let listener = server.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+            let addr = listener.local_addr();
+            let ((mut stream, mut connection), (mut peer, other)) = tokio::try_join!(
+                SendRecvStream::connect(&client, addr, config),
+                SendRecvStream::accept(&listener, config),
+            )
+            .unwrap();
+            let other = tokio::spawn(other);
+            let qp = stream.control.qp.clone();
+            let abort = stream.abort_handle();
+            let released = connection.released();
+            tokio::select! {
+                result = stream.close() => result.unwrap(),
+                result = &mut connection => panic!("early retirement: {result:?}"),
+            }
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            assert!(connection.released().now_or_never().is_none());
+            drop(stream);
+            let at = released.await;
+            assert_eq!(connection.released().await, at);
+            assert!(matches!(
+                client.prepare_connect(addr, depths).await,
+                Err(Error::WouldBlock)
+            ));
+            let deadline = tokio::time::Instant::from_std(at) + Duration::from_millis(10);
+            assert!(
+                tokio::time::timeout_at(deadline, &mut connection)
+                    .await
+                    .is_err()
+            );
+            assert!(abort.abort());
+            assert!(connection.await.is_err());
+            assert!(!abort.abort());
+            qp.retired().await.unwrap();
+            assert!(other.await.unwrap().is_err());
+            drop(client.prepare_connect(addr, depths).await.unwrap());
+            client.shutdown();
+            server.shutdown();
+            local.await.unwrap().unwrap();
+            remote.await.unwrap().unwrap();
+        })
+        .await
+        .expect("released SEND/RECV did not relinquish shared CQ capacity");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
     async fn abort_wakes_driver_after_close_without_waiting_for_retirement() {
         use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
         use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
         use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::task::{Wake, Waker};
-
-        struct Signal(AtomicBool);
-        impl Wake for Signal {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
 
         let device = require_rdma_device!(loopback);
         let _guard = CM_REMOVAL.lock().await;
@@ -1130,7 +1341,7 @@ mod tests {
                 assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
                 assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
                 assert_eq!(qp.closed().await, CloseReason::LocalClose);
-                let signal = Arc::new(Signal(AtomicBool::new(false)));
+                let signal = Arc::new(Signal::default());
                 let waker = Waker::from(signal.clone());
                 assert!(
                     Pin::new(&mut finish)

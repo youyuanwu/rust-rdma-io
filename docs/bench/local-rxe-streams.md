@@ -492,6 +492,103 @@ SEND/RECV and 0.70 to 4.63 ms for read-ring. No request errors or RXE
 retries occurred. Dedicated FD remains the default; the temporary selector
 is not part of the benchmark CLI.
 
+## Managed connection drivers
+
+**2026-12-20 UTC.** This is a v3-to-v3 comparison, not a repeat of the
+v1 experiment. Cells show **`5340f00` / `154d0b3`**: direct streams with
+tonic handoff versus [caller-driven connections](../design/rdma-io-v3/managed-streams.md).
+Both endpoints used the same revision. Release builds used the locked
+dependencies, RXE `rxe0/1` on `eth0`, and one Tokio worker per endpoint
+(server CPU 4, client CPU 6). For each row we alternated build order
+across three pairs. Each run used `--mode stream-echo --threads 1 --payload 64`,
+the indicated `--transport`, `--completion-mode`, `--connections` and
+`--in-flight`, and client `--warmup 1 --duration 2 --report json`.
+SEND/RECV used the benchmark's `for_depth` sizing and 64-byte slots.
+
+| Transport | CQ mode | Connections × depth | Median req/s | Client CPU µs/op | Median p99 µs |
+|---|---|---:|---:|---:|---:|
+| SEND/RECV | FD | 1 × 1 | 18,832.0 / 18,253.5 | 26.816 / 28.555 | 81 / 81 |
+| SEND/RECV | FD | 1 × 4 | 76,244.0 / 73,887.0 | 9.933 / 10.056 | 88 / 95 |
+| SEND/RECV | FD | 4 × 1 | 58,473.0 / 56,222.0 | 16.247 / 17.011 | 119 / 120 |
+| SEND/RECV | FD | 4 × 4 | 169,557.0 / 158,832.5 | 5.776 / 6.076 | 219 / 239 |
+| SEND/RECV | Shared FD | 1 × 1 | 19,404.5 / 17,226.5 | 25.971 / 30.476 | 75 / 84 |
+| SEND/RECV | Shared FD | 1 × 4 | 76,197.0 / 76,312.0 | 9.974 / 10.090 | 88 / 88 |
+| SEND/RECV | Shared FD | 4 × 1 | 81,422.5 / 85,025.0 | 11.238 / 11.164 | 94 / 89 |
+| SEND/RECV | Shared FD | 4 × 4 | 242,041.5 / 230,850.5 | 4.070 / 4.267 | 112 / 113 |
+| Read-ring | FD | 1 × 1 | 15,478.5 / 17,122.0 | 31.413 / 31.538 | 89 / 87 |
+| Read-ring | FD | 4 × 4 | 149,100.0 / 151,744.5 | 6.566 / 6.458 | 254 / 244 |
+| Read-ring | Shared FD | 1 × 1 | 17,092.0 / 17,117.0 | 30.424 / 30.087 | 86 / 84 |
+| Read-ring | Shared FD | 4 × 4 | 208,445.5 / 206,096.0 | 4.725 / 4.712 | 121 / 133 |
+| Credit-ring | FD | 1 × 1 | 16,793.0 / 16,111.5 | 34.643 / 33.671 | 90 / 98 |
+| Credit-ring | FD | 4 × 4 | 134,554.5 / 135,346.0 | 7.358 / 7.315 | 378 / 355 |
+| Credit-ring | Shared FD | 1 × 1 | 17,135.0 / 16,624.0 | 33.213 / 34.973 | 88 / 90 |
+| Credit-ring | Shared FD | 4 × 4 | 170,515.0 / 170,415.5 | 5.835 / 5.809 | 164 / 168 |
+
+All 96 runs exited cleanly at both endpoints. The baseline completed
+8,797,819 measured requests and the managed build 8,663,555, with zero
+reported errors or increments in the RXE RNR, completer retry or out-of-order
+counters. The echo benchmark counts complete replies, not byte comparisons.
+
+At 4 × 4 the rings stayed within 2% of baseline throughput. SEND/RECV
+lost 6.3% with FD and 4.6% with shared FD, with about 5% more client CPU
+per request. At 1 × 1 shared FD the initial SEND/RECV drop was 11.2%.
+These are short samples on software RDMA; do not extrapolate to a NIC.
+
+### SEND completion diagnostics
+
+In a separate instrumented copy of `154d0b3`, count connection-driver
+polls and waker calls, and inspect (without polling) the oldest SEND ticket
+when a write cannot post. Use one connection, both FD modes, two repeats,
+64 KiB slots and either the default one send slot or `for_depth(1)`'s two.
+The counters below include warmup. Split echo sends the same 64-byte request
+as two consecutive 32-byte writes. The continuous client writes 64-byte
+records without awaiting replies, half-closes, then checks the server's
+byte count. The server checks the payload bytes.
+
+| Client workload | Slots | SENDs | Blocked write polls | Driver polls | Driver wake calls | RXE RNRs |
+|---|---:|---:|---:|---:|---:|---:|
+| Echo | 1 | 216,587 | 0 | 433,208 | 433,212 | 0 |
+| Echo | 2 | 218,908 | 0 | 437,848 | 437,852 | 0 |
+| Split echo | 1 | 252,476 | 126,240 | 504,983 | 504,988 | 0 |
+| Split echo | 2 | 447,196 | 15 | 455,435 | 455,439 | 0 |
+| Continuous | 1 | 211,210 | 211,206 | 422,460 | 422,464 | 6 |
+| Continuous | 2 | 406,895 | 203,637 | 406,937 | 406,941 | 5 |
+
+Across both endpoints in all 24 trials, none of 541,543 blocked write
+polls found an already-ready oldest ticket. Two slots let the split request
+post without waiting in almost every case. Single-SEND echo still incurred
+about two connection-driver polls per SEND, even without a blocked writer.
+The continuous sender exhausted peer receives in both configurations.
+These counts do not justify a second SEND collector or imply that increasing
+the local send depth eliminates RNR.
+
+### Waking only blocked SEND writers
+
+`154d0b3` registered a capacity waiter even when a write succeeded. Its
+completion could then schedule the application again while it was waiting
+for an unrelated read. Registering only after a blocked post avoids this
+wake without changing the collector or send depth.
+
+We rotated three builds through each position in three repeats of the
+same 64-byte echo workload. Values are **`5340f00` / `154d0b3` / managed
+with pending-only writer registration**. All 36 runs exited cleanly on
+both sides, with 7,821,964 measured requests, no reported errors and no
+increments in the three RXE counters.
+
+| CQ mode | Connections × depth | Median req/s | Client CPU µs/op | Median p99 µs |
+|---|---:|---:|---:|---:|
+| FD | 1 × 1 | 18,178.5 / 19,131.0 / 18,444.0 | 26.934 / 28.226 / 27.511 | 82 / 79 / 79 |
+| FD | 4 × 4 | 171,214.5 / 163,543.0 / 166,077.0 | 5.724 / 5.958 / 5.884 | 218 / 226 / 218 |
+| Shared FD | 1 × 1 | 18,326.5 / 17,932.0 / 18,575.0 | 26.524 / 29.277 / 27.735 | 82 / 82 / 82 |
+| Shared FD | 4 × 4 | 238,848.0 / 228,019.5 / 231,454.5 | 4.099 / 4.320 / 4.234 | 116 / 113 / 106 |
+
+Compared with `154d0b3`, median client CPU per request fell 1.2–5.3%.
+At 4 × 4 throughput improved 1.5% in both modes but remained about 3%
+below the pre-managed baseline. The initial 11.2% shared FD drop at
+1 × 1 did not repeat at that magnitude even before the change. At this
+load FD throughput fell 3.6% and shared FD rose 3.6% versus `154d0b3`;
+the short runs do not establish a consistent latency or throughput win.
+
 ## Reproduction and archives
 
 The original four matched collections recorded these commands. The `baseline=`

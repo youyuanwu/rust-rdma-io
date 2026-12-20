@@ -571,15 +571,23 @@ read attempts must not consume the next ticket. Releasing the slot lets
 the reader drain the final bytes and both endpoints finish.
 
 The driver-based version passed in dedicated FD, shared FD and busy-poll
-modes on RXE in both roles. The earlier direct-stream version also
-passed on SIW; the new drivers still need SIW validation. An isolated
-x86-64 QEMU guest used Ubuntu kernel `7.0.0-1020-azure`, SIW on a dummy
-interface, and `RDMA_V3_TEST_DEVICE=siw0` with `RDMA_REQUIRE_PROVIDER=1`.
-Five passes of 17 tests covered the repost schedule, zero-byte FIN,
-independent shutdown, invalid controls, word publication, RPCs and TLS.
-SIW reported zero live RDMA resources after every pass. These are software
-loopback checks, not hardware performance or MANA qualification. SIW does
-not support the immediate-data operations required by the rings.
+modes on RXE and SIW in both roles. A separate test pauses local CQ
+dispatch while an independent peer sends a reply. It injects a failed
+SEND, verifies prompt flush failure and preserves the original WC error.
+The reader gets the ordered suffix even after a partial read, then EOF
+only with FIN. Explicit abort can interrupt the paused drain. Another test
+withholds FIN after release, expires a borrowed wait, aborts through the
+weak handle and checks shared CQ admission before and after retirement.
+
+On 2026-12-20 an isolated x86-64 QEMU guest used Ubuntu kernel
+`7.0.0-1020-azure`, two vCPUs, no external NIC, SIW on a dummy interface,
+and `RDMA_V3_TEST_DEVICE=siw0` with `RDMA_REQUIRE_PROVIDER=1`. Three passes
+of 22 tests covered these schedules, blocked writer wakeups,
+[concurrent takeover and release](../../../rdma-io-tests/tests/safe_api_tests/send_recv.rs),
+zero-byte FIN, invalid controls, RPCs and TLS. SIW reported zero live RDMA
+resources after every pass. These are software loopback checks, not
+hardware performance or MANA qualification. SIW does not support the
+immediate-data operations required by the rings.
 
 ### Earlier feasibility probes
 

@@ -42,10 +42,10 @@ implementation or hardware test results. Each blocker applies to the layer named
 ### Transport library
 
 - [ ] **Graceful stream shutdown ([#99](https://github.com/youyuanwu/rust-rdma-io/issues/99)).**
-  [Separate write EOF from QP teardown](stream-shutdown.md) without driver
-  changes. Validate explicit SEND/RECV repost ordering on SIW, shared
-  [ring control layout](stream-shutdown.md#ring-control-region), independent
-  head and finish updates, pending credits and bounded adapter handoff.
+  [Software loopback checks](stream-shutdown.md#implemented-streams) cover
+  explicit SEND/RECV repost ordering on SIW and managed shutdown on RXE.
+  Repeat the HTTP/TLS matrix on MANA, including both ring protocols,
+  pending credits and bounded connection-driver shutdown.
 - [ ] **[HTTP/2 and TLS pre-handoff deadlock](../../bugs/credit-ring-tls-pre-handoff-deadlock.md).**
   Reproduced on credit-ring before RDMA shutdown starts. Investigate
   bidirectional write pressure separately from #99.

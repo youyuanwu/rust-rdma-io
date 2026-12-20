@@ -245,6 +245,67 @@ async fn safe_v3_stream_bidirectional_backpressure() {
     .await;
 }
 
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn safe_v3_takeover_preserves_partial_data_while_reader_reposts() {
+    use futures_util::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let mut config = SendRecvConfig::for_depth(4).unwrap();
+        config.send.buffer_size = 9;
+        config.recv.buffer_size = 9;
+        config.recv.buffer_count = 64;
+        for connector_reads in [false, true] {
+            let (client, server) = tokio::try_join!(
+                SendRecvStream::connect(&handle, addr, config),
+                SendRecvStream::accept(&listener, config),
+            )
+            .unwrap();
+            let ((mut stream, connection), (mut peer, other)) = if connector_reads {
+                (client, server)
+            } else {
+                (server, client)
+            };
+            let connection = tokio::spawn(connection);
+            let other = tokio::spawn(other);
+            let payload: Vec<_> = (0..=255).cycle().take(576).collect();
+            peer.write_all(&payload[..9]).await.unwrap();
+            let mut first = [0; 3];
+            stream.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, payload[..3]);
+
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let send = async {
+                peer.write_all(&payload[9..]).await.unwrap();
+                peer.shutdown().await.unwrap();
+            };
+            let read = async {
+                // Cancel the wait after sealing. The driver owns collection
+                // while this task continues copying and replenishing slots.
+                assert!(writer.shutdown().now_or_never().is_none());
+                let mut tail = Vec::new();
+                let mut chunk = [0; 4];
+                loop {
+                    let n = reader.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                }
+                assert_eq!(tail, payload[3..]);
+            };
+            tokio::join!(send, read);
+            connection.await.unwrap().unwrap();
+            other.await.unwrap().unwrap();
+        }
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_stream_half_close_and_read_after_retirement_with_independent_drivers() {
     use futures_util::FutureExt;
