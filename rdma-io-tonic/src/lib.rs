@@ -1,51 +1,41 @@
-//! Tonic gRPC transport over RDMA.
+//! Tonic gRPC over caller-driven `rdma_io::v3` byte streams.
 //!
-//! Provides adapter types to run [tonic](https://docs.rs/tonic) gRPC services
-//! over RDMA instead of TCP, using `rdma-io`'s async stream primitives.
-//!
-//! # Server
-//!
-//! Use [`RdmaIncoming`] with `Server::serve_with_incoming`:
+//! Run the driver throughout the lifetime of the server or channel. Each
+//! factory opens one connection, including on reconnect. For either ring,
+//! drive the returned protocol future independently and check its result.
+//! The adapters never spawn tasks.
 //!
 //! ```no_run
-//! use rdma_io::send_recv_transport::SendRecvConfig;
-//! use rdma_io_tonic::{RdmaIncoming, RdmaConnectInfo};
-//! use tonic::transport::Server;
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let incoming = RdmaIncoming::bind(
-//!     &"0.0.0.0:50051".parse().unwrap(),
-//!     SendRecvConfig::stream(),
-//! )?;
-//! // Server::builder().add_service(svc).serve_with_incoming(incoming).await?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! # Client
-//!
-//! Use [`RdmaConnector`] with `Endpoint::connect_with_connector`:
-//!
-//! ```no_run
-//! use rdma_io::send_recv_transport::SendRecvConfig;
-//! use rdma_io_tonic::RdmaConnector;
+//! use std::sync::Arc;
+//! use rdma_io::v3::{DriverHandle, stream::{SendRecvConfig, SendRecvStream}};
+//! use rdma_io_tonic::{RdmaConnector, RdmaIncoming};
 //! use tonic::transport::Endpoint;
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let connector = RdmaConnector::new(SendRecvConfig::stream());
+//! # async fn example(handle: DriverHandle) -> Result<(), Box<dyn std::error::Error>> {
+//! let config = SendRecvConfig::default();
+//! let listener = Arc::new(handle.listen("10.0.0.1:50051".parse()?).await?);
+//! let incoming = RdmaIncoming::new(move || {
+//!     let listener = listener.clone();
+//!     async move { SendRecvStream::accept(&listener, config).await }
+//! });
+//! // Server::builder().add_service(svc).serve_with_incoming(incoming).await?;
+//!
+//! let connector = RdmaConnector::new(move |addr| {
+//!     let driver = handle.clone();
+//!     async move { SendRecvStream::connect(&driver, addr, config).await }
+//! });
 //! let channel = Endpoint::from_static("http://10.0.0.1:50051")
-//!     .connect_with_connector(connector)
-//!     .await?;
+//!     .connect_with_connector(connector).await?;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! With the `tls` feature, pass the same connector and incoming stream to
+//! `tonic_tls::openssl::TlsConnector` and `tonic_tls::openssl::TlsIncoming`.
 
 mod connector;
 mod incoming;
 mod stream;
-
-#[cfg(feature = "tls")]
-pub mod tls;
 
 pub use connector::RdmaConnector;
 pub use incoming::RdmaIncoming;

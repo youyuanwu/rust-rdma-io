@@ -1,6 +1,9 @@
 # RDMA Read Ring — Arm-Park and Busy-Poll Completion Modes
 
-**Status:** Implemented (experimental) — Phase 0 seam + Phase 1 busy-poll (read-ring) landed and MANA-validated; current behavior lives in code, remaining hardening is in §13 (review must-fix items 6/8/13 addressed 2026-07-15).  
+**Status: retired.** This document describes the historical v1 pinned pools
+at [9ef75ae](https://github.com/youyuanwu/rust-rdma-io/tree/9ef75ae971fb912b1fb0bf634df85c1bc03b1806).
+For current busy polling see [v3 completion modes](rdma-io-v3/completion-modes.md).
+
 **Date:** 2026-07-10 (design)  
 **Builds on:** [rdma-read-ring-transport.md](rdma-read-ring-transport.md) — `ReadRingTransport` (wire/data path reused wholesale)  
 **Background:** [../background/RdmaMechanisms.md](../background/RdmaMechanisms.md) — *§Kernel bypass: which to poll, and busy-poll vs arm-and-park*  
@@ -347,7 +350,7 @@ plain queue the driver owns.) At **runtime shutdown** the driver reclaims *every
 shared CQs and per-core context are torn down.
 
 **Forced flush — the barrier must terminate.** `disconnect()` today is *only* an RDMA-CM
-disconnect ([read_ring_transport.rs](../../rdma-io/src/read_ring_transport.rs)); it does **not**
+disconnect ([read_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs)); it does **not**
 move the local QP to error, so outstanding WRs are not guaranteed to flush and the barrier could
 hang. The protocol per bundle is therefore:
 
@@ -387,7 +390,7 @@ Because the driver and transport run on the **same thread**, `Rc<RefCell<ConnSlo
 `Cell<Option<Waker>>` would be perfectly memory-safe (borrows never overlap, and `LocalSet` /
 `spawn_local` accept `!Send` tasks) and would need **no atomics at all**. It is not impossible —
 it is *rejected on purpose*, because `Rc`/`RefCell` are `!Send`, which makes the transport type
-`!Send` and **violates the `Transport: Send + Sync` bound** ([transport.rs](../../rdma-io/src/transport.rs)).
+`!Send` and **violates the `Transport: Send + Sync` bound** ([transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/transport.rs)).
 That bound is load-bearing: the arm-park path runs on a **multi-thread runtime**, and
 **tonic/hyper require `Send` streams** (`AsyncRdmaStream<T>` is `Send` only if `T: Send`). Using
 `Rc<RefCell>` would force either dropping `Send + Sync` from the trait (breaking every existing
@@ -445,7 +448,7 @@ Per-connection CQ depths do not translate to a shared CQ. Busy-poll needs:
 ### 7.4 Per-connection PD (isolation)
 
 Busy-poll keeps the **per-connection PD** the transports use today
-([read_ring_transport.rs](../../rdma-io/src/read_ring_transport.rs) allocates a PD per `cm_id`) and
+([read_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs) allocates a PD per `cm_id`) and
 explicitly does **not** move to a per-core PD. The reason is MANA: MWs are unavailable there, so
 the data path falls back to exposing **raw MR rkeys** to the peer. A PD is the trust boundary that
 scopes which rkeys a QP may use; sharing one PD across unrelated connections on a core means a
@@ -509,11 +512,11 @@ build has been removed in favor of the code, which is now the source of truth:
 
 | Piece | Code |
 |---|---|
-| Completion-source seam (`ArmPark` + `Driver`) | [`completion_source.rs`](../../rdma-io/src/completion_source.rs) |
+| Completion-source seam (`ArmPark` + `Driver`) | [`completion_source.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/completion_source.rs) |
 | Poster QP (`new_poster`, `to_error()`, no raw CQ accessors) | [`async_qp.rs`](../../rdma-io/src/async_qp.rs) |
-| Per-core shared-CQ reaper, `qp_num` demux, reclaim barrier | [`core_driver.rs`](../../rdma-io/src/core_driver.rs) |
-| `ConnSlot` (inboxes, wakers, WR counters, lifecycle state) | [`conn_slot.rs`](../../rdma-io/src/conn_slot.rs) |
-| Busy connect/accept, `ReadRingInner` split, reclaim handoff | [`read_ring_transport.rs`](../../rdma-io/src/read_ring_transport.rs) |
+| Per-core shared-CQ reaper, `qp_num` demux, reclaim barrier | `core_driver.rs` |
+| `ConnSlot` (inboxes, wakers, WR counters, lifecycle state) | `conn_slot.rs` |
+| Busy connect/accept, `ReadRingInner` split, reclaim handoff | [`read_ring_transport.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs) |
 | `BusyPool` / `ArmParkPool` (pinned pool, sharding, admission, CQ sizing) | `rdma-io-busy/src/lib.rs` |
 | Bench modes (`echo-busy`, `rh1-busy`, `rh1-park`) | `tests/rdma-io-bench/src/` |
 
@@ -571,8 +574,8 @@ bundle after a bounded budget and logs it — trading a small logged risk for a 
 hang (the same choice the kernel makes with `TIME_WAIT`/`FIN_WAIT` timeouts). The current
 turn-counter budget and its interaction with the retirement `debug_assert` are called out in the
 §13 TODO. The concrete `process_reclaim` loop and the `ReadRingInner` split live in
-[`core_driver.rs`](../../rdma-io/src/core_driver.rs) and
-[`read_ring_transport.rs`](../../rdma-io/src/read_ring_transport.rs).
+`core_driver.rs` and
+[`read_ring_transport.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs).
 
 ### Multi-connection: sharding, server accept, and CQ budgeting
 
@@ -782,7 +785,7 @@ implementation review, in fix order.
 
 ## Appendix A — the `CompletionSource` seam (design decisions)
 
-The seam is implemented in [`completion_source.rs`](../../rdma-io/src/completion_source.rs) (an enum
+The seam is implemented in [`completion_source.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/completion_source.rs) (an enum
 with `ArmPark` and `Driver` variants) and the poster QP in
 [`async_qp.rs`](../../rdma-io/src/async_qp.rs); the code is the reference for exact signatures. The
 design decisions it encodes, for future readers:

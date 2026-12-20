@@ -25,7 +25,7 @@ Every grid coordinate maps to this fixed set of tool inputs, whatever launcher a
 
 | Grid axis | Client/server flag | Playbook var |
 |---|---|---|
-| scenario/path | `--mode` (`echo`/`rh2`/`rh1`/`tcp`/`tcp1`, or `echo-busy`/`echo-park`/`rh1-busy`/`rh1-park`) | `bench_mode` |
+| scenario/path | `--mode` (`echo`/`rh2`/`rh1`/`tcp`/`tcp1`) | `bench_mode` |
 | transport | `--transport` (`send-recv`/`read-ring`/`credit-ring`; `tcp` for echo baseline) | `bench_transport` |
 | connections = mult × vCPU | `--connections` | `bench_connections` |
 | threads = vCPU | `--threads` | `bench_threads` |
@@ -80,7 +80,7 @@ convenience script:
 
 ```
 tests/e2e/run_bench.sh \
-  --mode echo --transport read-ring \
+  --mode stream-echo --transport read-ring \
   --connections 64 --threads 64 \
   --duration 10 --payload 64
 ```
@@ -88,14 +88,13 @@ tests/e2e/run_bench.sh \
 The built-in matrix form iterates its own lists (defaults run at in-flight 1); override with the
 `--matrix-*` flags — note single-run `--mode/--transport/...` flags are ignored in matrix mode.
 **`--matrix` cross-products modes × transports**, so keep each mode with only transports it
-accepts: `echo` (which alone accepts `--transport tcp` for its baseline) is safe to sweep across
-all four paths, but `rh2`/`rh1` accept only the RDMA transports — their kernel baselines are
-**separate modes** (`tcp` / `tcp1`), not `--transport tcp`. So sweep echo across all paths:
+accepts: `stream-echo`, `rh2` and `rh1` accept only RDMA transports. Run the
+kernel echo baseline separately with `--mode echo --transport tcp`:
 
 ```
 tests/e2e/run_bench.sh --matrix \
-  --matrix-modes 'echo' \
-  --matrix-transports 'send-recv read-ring credit-ring tcp' \
+  --matrix-modes 'stream-echo' \
+  --matrix-transports 'send-recv read-ring credit-ring' \
   --matrix-connections '64 128 256' \
   --matrix-threads '64'
 ```
@@ -110,7 +109,7 @@ does accept the in-flight / warmup / ring-message variables:
 
 ```
 ansible-playbook -i tests/e2e/inventory_local.py tests/e2e/playbooks/bench_run.yml \
-  -e bench_mode=echo -e bench_transport=read-ring \
+  -e bench_mode=stream-echo -e bench_transport=read-ring \
   -e bench_connections=64 -e bench_threads=64 \
   -e bench_in_flight=512 \
   -e bench_duration=10 -e bench_warmup=3 \
@@ -135,7 +134,7 @@ in each results-table caption.
 ### 8 KiB payload → ring message sizing (required, scenario-dependent)
 
 On the ring transports (`read-ring` / `credit-ring`) the on-wire message is `payload + framing`,
-and a payload larger than `--ring-max-msg` (default **1500 B**) is **truncated** (`echo`) or
+and a payload larger than `--ring-max-msg` (default **1500 B**) is
 **fragmented** (byte-stream). For the **8 KiB** rows the ring message size must be raised on
 **both** peers via the direct playbook (`run_bench.sh` cannot supply it). The size depends on the
 scenario's framing:
@@ -148,12 +147,14 @@ scenario's framing:
 
 `9216` clears the ~8215 B framed message while still leaving 7 ring slots (`65536 / 9216`); do not
 push it toward the ring capacity or backpressure breaks (read-ring hangs, credit-ring collapses).
-`send-recv` sizes its buffers from `--payload`; the TCP baseline is unaffected by this ring knob.
+`send-recv` uses payload-sized echo buffers capped at 64 KiB and 64 KiB
+buffers for HTTP/1.1 and gRPC. Pass the same `--payload` to both endpoints
+for stream echo. The TCP baseline is unaffected by this ring knob.
 The matrix runner sets the right value automatically (`bench_ring_max_msg`).
 
 ```
 ansible-playbook -i tests/e2e/inventory_local.py tests/e2e/playbooks/bench_run.yml \
-  -e bench_mode=echo -e bench_transport=read-ring \
+  -e bench_mode=stream-echo -e bench_transport=read-ring \
   -e bench_connections=64 -e bench_threads=64 \
   -e bench_in_flight=64 -e bench_ring_max_msg=8192 \
   -e bench_duration=10 -e bench_warmup=3 \
@@ -161,40 +162,18 @@ ansible-playbook -i tests/e2e/inventory_local.py tests/e2e/playbooks/bench_run.y
 # gRPC / HTTP-1.1 ring rows at 8 KiB: use -e bench_ring_max_msg=9216 instead.
 ```
 
-### Read-ring completion topologies (busy-poll / park)
+### Read-ring completion topologies
 
-`read-ring` has two pinned-core completion topologies that bench v3 records as **separate
-transport paths** (echo & HTTP/1.1 only — there is no gRPC busy/park variant). They are selected
-by **mode**, always with `--transport read-ring`, and `--threads` is the number of **pinned
-cores** (set to the vCPU count, same on both peers):
-
-| Path | echo mode | HTTP/1.1 mode |
-|---|---|---|
-| `read-ring` (arm-park, default) | `echo` | `rh1` |
-| `read-ring` (busy-poll) | `echo-busy` | `rh1-busy` |
-| `read-ring` (thread-per-core park) | `echo-park` | `rh1-park` |
-
-Example — echo busy-poll at 1× connections, in-flight 64 (via the direct playbook so warmup /
-in-flight are explicit):
-
-```
-ansible-playbook -i tests/e2e/inventory_local.py tests/e2e/playbooks/bench_run.yml \
-  -e bench_mode=echo-busy -e bench_transport=read-ring \
-  -e bench_connections=64 -e bench_threads=64 \
-  -e bench_in_flight=64 \
-  -e bench_duration=10 -e bench_warmup=3 \
-  -e bench_payload=64
-```
-
-Swap `bench_mode` to `echo-park` (echo) or `rh1-busy` / `rh1-park` (HTTP/1.1) for the other
-topology/scenario. gRPC (`rh2`) has no busy/park mode, so a gRPC board carries only the single
-arm-park `read-ring` path.
+The pinned v1 executors were retired. Use `stream-echo` or `rh1` for the regular
+read-ring path. For v3 stream comparisons see the [dedicated and shared FD
+commands](../../tests/e2e/README.md#v3-stream-benchmarks).
 
 ### Deep in-flight (512) — ring queue sizing
 
-The ring transports auto-size their in-flight budget from `--in-flight` when
+V3 read-ring auto-sizes its in-flight budget from `--in-flight` when
 `--ring-queue-depth` is `0` (the default), so a 512-deep run is sized automatically — no manual
 tuning. Override `--ring-queue-depth` only to deliberately reproduce an over-subscription case.
+The v3 credit-ring window is capped at seven independently of application depth.
 
 ### High connections (4× vCPU)
 
@@ -249,8 +228,8 @@ coordinate at a time.
 | `tests/e2e/run_bench.sh` | in this repo | Single run (mode/transport/connections/threads/duration/payload) or `--matrix` (in-flight 1); no `--in-flight`/`--warmup`/`--ring-max-msg`. |
 | raw `ansible-playbook … bench_run.yml -e bench_*` | in this repo | Full control of every `bench_*` var (the examples above). |
 
-The `tests/benchv3/` runner already handles the whole grid — including the HTTP/1.1 (`rh1`) and
-read-ring busy-poll/park paths and the 8 KiB ring-sizing rule — so you do not need to hand-assemble
+The `tests/benchv3/` runner already handles the whole grid — including HTTP/1.1 (`rh1`)
+and the 8 KiB ring-sizing rule — so you do not need to hand-assemble
 per-path runs. The lower-level launchers remain useful for one-off single coordinates; when using
 them, keep every cell on the fixed coordinates and hold duration/warmup constant.
 

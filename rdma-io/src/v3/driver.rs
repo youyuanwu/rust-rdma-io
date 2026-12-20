@@ -119,7 +119,7 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
     /// context's asynchronous device events and sets its async fd nonblocking.
     /// Drivers sharing a context coordinate automatically. Do not concurrently
     /// retrieve events from that context outside v3. For CM connections use
-    /// [`crate::cm::RdmaCmDeviceList::context_by_name`], not a separately
+    /// [`super::resolve_context`] or [`crate::cm::RdmaCmDeviceList::context_by_name`], not a separately
     /// opened verbs context, even for the same device.
     pub fn build(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, RdmaDriver)> {
         let (handle, mut state) = self.build_progress(ctx)?;
@@ -286,14 +286,18 @@ impl Listener {
     }
 
     /// Wait for a request and create its QP for explicit preposting before
-    /// [`PreparedQueuePair::establish`].
+    /// [`PreparedQueuePair::establish`]. [`Error::ListenerClosed`] means
+    /// the listener or its driver has stopped accepting connections.
     pub async fn prepare_accept(&self, depths: QueueDepths) -> Result<PreparedQueuePair> {
-        let (setup, rx) = self.driver.setup(depths.attributes()?)?;
+        let (setup, rx) = self
+            .driver
+            .setup(depths.attributes()?)
+            .map_err(|_| Error::ListenerClosed("driver shutting down"))?;
         self.accepts
             .unbounded_send(setup)
-            .map_err(|_| Error::ConnectionFault("listener closed"))?;
+            .map_err(|_| Error::ListenerClosed("accept queue closed"))?;
         rx.await
-            .map_err(|_| self.driver.setup_error())?
+            .map_err(|_| Error::ListenerClosed("accept queue closed"))?
             .map(PreparedQueuePair)
     }
 
@@ -428,6 +432,7 @@ impl DriverHandle {
 
 /// The application-side owner, distinct from the driver's route and tickets.
 pub(super) struct Endpoint {
+    pub(super) peer_addr: Option<SocketAddr>,
     pub(super) submitter: Weak<Submitter<VerbsQp>>,
     pub(super) pd: Arc<ProtectionDomain>,
     pub(super) life: Arc<Lifecycle>,
@@ -681,6 +686,7 @@ impl<R: Reactor> Progress<R> {
         let submitter = driver.attach(qp, limits(attr.max_send_wr), limits(attr.max_recv_wr))?;
         let life = Arc::new(Lifecycle::new());
         let endpoint = Endpoint {
+            peer_addr: cm.as_ref().and_then(Connection::peer_addr),
             submitter: Arc::downgrade(&submitter),
             pd,
             life: life.clone(),
@@ -823,7 +829,7 @@ impl<R: Reactor> Progress<R> {
                     Ok(None) => {
                         let _ = setup
                             .reply
-                            .send(Err(Error::ConnectionFault("listener device removed")));
+                            .send(Err(Error::ListenerClosed("device removed")));
                         return false;
                     }
                     Ok(Some(cm)) => ready.push((setup, Ok(cm))),
@@ -1590,9 +1596,12 @@ pub(super) mod tests {
                 assert!(waiting.as_mut().now_or_never().is_none());
                 tokio::task::yield_now().await;
                 handle.shutdown();
-                assert!(waiting.await.is_err());
+                assert!(matches!(waiting.await, Err(Error::ListenerClosed(_))));
                 progress.await.unwrap().unwrap();
-                assert!(listener.accept().await.is_err());
+                assert!(matches!(
+                    listener.accept().await,
+                    Err(Error::ListenerClosed(_))
+                ));
             })
             .await
             .unwrap();

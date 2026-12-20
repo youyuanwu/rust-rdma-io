@@ -1,109 +1,126 @@
-//! Incoming RDMA connection stream for tonic server integration.
+//! Incoming RDMA connections for tonic servers.
 
-use std::future::Future;
-use std::net::SocketAddr;
+use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use futures_util::Stream;
-use rdma_io::async_cm::AsyncCmListener;
-use rdma_io::async_stream::AsyncRdmaStream;
-use rdma_io::transport::TransportBuilder;
+use futures_util::stream::{self, BoxStream, Stream, StreamExt};
 
-use crate::stream::TokioRdmaStream;
+use crate::TokioRdmaStream;
 
-/// A [`Stream`] of incoming RDMA connections for use with
-/// [`tonic::transport::Server::serve_with_incoming`].
-///
-/// Generic over the transport builder — use [`SendRecvConfig`] for Send/Recv
-/// or [`CreditRingConfig`] for ring buffer transport.
-///
-/// [`SendRecvConfig`]: rdma_io::send_recv_transport::SendRecvConfig
-/// [`CreditRingConfig`]: rdma_io::credit_ring_transport::CreditRingConfig
-///
-/// # Example
-///
-/// ```no_run
-/// use rdma_io::send_recv_transport::SendRecvConfig;
-/// use rdma_io_tonic::RdmaIncoming;
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let incoming = RdmaIncoming::bind(
-///     &"0.0.0.0:50051".parse().unwrap(),
-///     SendRecvConfig::stream(),
-/// )?;
-/// // Server::builder().add_service(svc).serve_with_incoming(incoming).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub struct RdmaIncoming<B: TransportBuilder> {
-    listener: Arc<AsyncCmListener>,
-    builder: B,
-    accept_fut: Option<AcceptFut<B::Transport>>,
-}
+/// A sequence of v3 streams for [`tonic::transport::Server::serve_with_incoming`].
+pub struct RdmaIncoming<S>(BoxStream<'static, io::Result<TokioRdmaStream<S>>>);
 
-type AcceptFut<T> = Pin<Box<dyn Future<Output = rdma_io::Result<AsyncRdmaStream<T>>> + Send>>;
-
-impl<B: TransportBuilder> RdmaIncoming<B> {
-    /// Wrap an existing [`AsyncCmListener`] with a transport builder.
-    pub fn new(listener: AsyncCmListener, builder: B) -> Self {
-        Self {
-            listener: Arc::new(listener),
-            builder,
-            accept_fut: None,
-        }
-    }
-
-    /// Bind to a local address and create an incoming RDMA connection stream.
-    pub fn bind(addr: &SocketAddr, builder: B) -> rdma_io::Result<Self> {
-        let listener = AsyncCmListener::bind(addr)?;
-        Ok(Self {
-            listener: Arc::new(listener),
-            builder,
-            accept_fut: None,
-        })
-    }
-
-    /// Get the local socket address the listener is bound to.
-    pub fn local_addr(&self) -> Option<SocketAddr> {
-        self.listener.local_addr()
-    }
-}
-
-impl<B: TransportBuilder> Stream for RdmaIncoming<B> {
-    type Item = Result<TokioRdmaStream<B::Transport>, rdma_io::Error>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-
-        loop {
-            if let Some(fut) = this.accept_fut.as_mut() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok(stream)) => {
-                        this.accept_fut = None;
-                        return Poll::Ready(Some(Ok(TokioRdmaStream::new(stream))));
+impl<S: Send + 'static> RdmaIncoming<S>
+where
+    TokioRdmaStream<S>: From<S>,
+{
+    /// Accept one connection at a time. A failed connection yields a
+    /// `ConnectionAborted` I/O error with the original error as its source.
+    /// Only [`rdma_io::Error::ListenerClosed`] ends the stream after the error.
+    pub fn new<F, Fut>(accept: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = rdma_io::Result<S>> + Send + 'static,
+    {
+        Self(
+            stream::unfold(Some(accept), |accept| async move {
+                let mut accept = accept?;
+                match accept().await {
+                    Ok(stream) => Some((Ok(stream.into()), Some(accept))),
+                    Err(e @ rdma_io::Error::ListenerClosed(_)) => {
+                        Some((Err(io::Error::other(e)), None))
                     }
-                    Poll::Ready(Err(e)) => {
-                        this.accept_fut = None;
-                        return Poll::Ready(Some(Err(e)));
+                    Err(e) => {
+                        // tonic-tls treats non-I/O errors as fatal. Yield so a
+                        // synchronously failing factory cannot starve shutdown.
+                        tokio::task::yield_now().await;
+                        Some((
+                            Err(io::Error::new(io::ErrorKind::ConnectionAborted, e)),
+                            Some(accept),
+                        ))
                     }
                 }
-            }
+            })
+            .boxed(),
+        )
+    }
 
-            let listener = Arc::clone(&this.listener);
-            let builder = this.builder.clone();
-            this.accept_fut = Some(Box::pin(accept_one(listener, builder)));
-        }
+    /// End the stream after the first error instead of accepting another peer.
+    pub fn fail_fast<F, Fut>(accept: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = rdma_io::Result<S>> + Send + 'static,
+    {
+        Self(
+            stream::try_unfold(accept, |mut accept| async move {
+                let stream = accept().await.map_err(io::Error::other)?;
+                Ok(Some((stream.into(), accept)))
+            })
+            .boxed(),
+        )
     }
 }
 
-/// Accept one connection from the listener using the given builder.
-async fn accept_one<B: TransportBuilder>(
-    listener: Arc<AsyncCmListener>,
-    builder: B,
-) -> rdma_io::Result<AsyncRdmaStream<B::Transport>> {
-    let transport = builder.accept(&listener).await?;
-    Ok(AsyncRdmaStream::new(transport))
+impl<S> Stream for RdmaIncoming<S> {
+    type Item = io::Result<TokioRdmaStream<S>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_next_unpin(cx)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S> tonic_tls::Incoming for RdmaIncoming<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    type Io = TokioRdmaStream<S>;
+    type Error = io::Error;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdma_io::Error;
+    use rdma_io::v3::stream::SendRecvStream;
+
+    fn failed_peer_then_shutdown() -> RdmaIncoming<SendRecvStream> {
+        let mut failures = [
+            Error::ConnectionFault("peer disconnected during setup"),
+            Error::ListenerClosed("driver stopped"),
+        ]
+        .into_iter();
+        RdmaIncoming::new(move || std::future::ready(Err(failures.next().unwrap())))
+    }
+
+    #[tokio::test]
+    async fn peer_failure_does_not_end_incoming() {
+        let mut incoming = failed_peer_then_shutdown();
+        let peer = incoming.next().await.unwrap().unwrap_err();
+        assert_eq!(peer.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(matches!(
+            peer.get_ref().unwrap().downcast_ref::<Error>(),
+            Some(Error::ConnectionFault(_))
+        ));
+        let closed = incoming.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            closed.get_ref().unwrap().downcast_ref::<Error>(),
+            Some(Error::ListenerClosed(_))
+        ));
+        assert!(incoming.next().await.is_none());
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_retries_peer_failure_but_not_listener_shutdown() {
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        let acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())
+            .unwrap()
+            .build();
+        let mut tls = tonic_tls::openssl::TlsIncoming::new(failed_peer_then_shutdown(), acceptor);
+        let closed = tls.next().await.unwrap().unwrap_err();
+        assert!(closed.to_string().contains("driver stopped"));
+        assert!(tls.next().await.is_none());
+    }
 }

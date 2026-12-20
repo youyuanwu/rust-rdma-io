@@ -9,7 +9,9 @@ use futures::channel::oneshot;
 
 use super::post::Submitter;
 use super::{CloseReason, FdNotifier, Reactor, provider};
-use crate::cm::{CmEventType as Event, CmId, CmQueuePair, ConnParam, EventChannel, PortSpace};
+use crate::cm::{
+    CmEventType as Event, CmId, CmQueuePair, ConnParam, EventChannel, PortSpace, RdmaCmDeviceList,
+};
 use crate::cq::CompletionQueue;
 use crate::device;
 use crate::pd::ProtectionDomain;
@@ -203,6 +205,26 @@ pub(super) struct Resolving<N> {
     expected: Event,
 }
 
+/// Resolve a peer or concrete local address to the exact librdmacm context
+/// for [`super::DriverBuilder::build`]. No connection or running driver is needed.
+/// The returned context keeps its device list alive after the probe ID is dropped.
+pub async fn resolve_context(
+    reactor: &impl Reactor,
+    addr: SocketAddr,
+) -> Result<Arc<device::Context>> {
+    let mut probe = Resolving::new(reactor, addr)?;
+    std::future::poll_fn(|cx| probe.source.poll_event(cx))
+        .await?
+        .check(Event::AddrResolved)?;
+    let id = &probe.source.owner.id;
+    let name = id
+        .device_name()
+        .ok_or(Error::ConnectionFault("resolved CM address has no device"))?;
+    let ctx = RdmaCmDeviceList::new()?.context_by_name(name)?;
+    id.require_context(&ctx)?;
+    Ok(ctx)
+}
+
 impl<N: FdNotifier> Resolving<N> {
     pub(super) fn new(reactor: &impl Reactor<Notifier = N>, addr: SocketAddr) -> Result<Self> {
         let source = Source::open(reactor, None)?;
@@ -281,6 +303,10 @@ pub(super) struct Connection<N> {
 }
 
 impl<N: FdNotifier> Connection<N> {
+    pub(super) fn peer_addr(&self) -> Option<SocketAddr> {
+        self.source.owner.id.peer_addr()
+    }
+
     fn new(source: Source<N>, passive: bool) -> Self {
         Self {
             source,

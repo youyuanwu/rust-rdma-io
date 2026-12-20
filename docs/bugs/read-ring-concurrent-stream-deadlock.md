@@ -66,7 +66,7 @@ Six transport/stream changes landed on top of the original fix A:
    completed never woke. That is the lost-wakeup behind the sustained-load
    stall. `send_copy` is now monotonic: it only ever *posts* work, never reaps.
    Guarded by
-   [`read_ring_send_copy_must_not_reap_send_cq`](../../rdma-io-tests/tests/read_ring_transport_tests.rs),
+   [`read_ring_send_copy_must_not_reap_send_cq`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/read_ring_transport_tests.rs),
    a deterministic invariant test (asserts `send_copy` never decreases
    `sends_in_flight()`) that failed on the old code and passes after the fix.
 5. **Write-blocked recv drain registers the recv waker (closes a lost-wakeup
@@ -78,7 +78,7 @@ Six transport/stream changes landed on top of the original fix A:
    response completion woke nobody. Now the drain **loops until `poll_recv`
    returns `Pending`** (or the stash fills), so the recv waker is registered
    before parking. Transport-agnostic; see
-   [`poll_write_slice`](../../rdma-io/src/async_stream.rs). This removes the lost
+   [`poll_write_slice`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs). This removes the lost
    wakeup and makes read-ring gRPC reliable at modest load, but it does **not**
    eliminate the underlying *bidirectional* flow-control deadlock once the recv
    stash is full on both peers — see "Bidirectional gRPC stall" below. (Change 6
@@ -98,7 +98,7 @@ Six transport/stream changes landed on top of the original fix A:
    it). The earlier belief that this was "liveness only, not a cure" was
    disproved by the reboot-clean A/B (5/5 pass vs 3/3 wedge). Guarded by the
    deterministic mechanism test
-   [`read_ring_doorbell_blocked_posts_read_heartbeat`](../../rdma-io-tests/tests/read_ring_transport_tests.rs)
+   [`read_ring_doorbell_blocked_posts_read_heartbeat`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/read_ring_transport_tests.rs)
    (a doorbell-blocked `send_copy` must leave a Read in flight).
 
 The fixes landed incrementally: changes 4–5 removed *lost-wakeup* stalls (a
@@ -239,7 +239,7 @@ released only by `repost_recv`, which `AsyncRdmaStream` called *only* from
 slots and starved its peer's doorbells.
 
 Fix A makes the **write-blocked path itself** release the recv side, in
-[`async_stream.rs`](../../rdma-io/src/async_stream.rs):
+[`async_stream.rs`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs):
 
 - `recv_stash` changed from a *reference* to the transport recv slot
   (`(buf_idx, byte_len)`) to **owned** pooled buffers — `VecDeque<Vec<u8>>` plus a
@@ -267,13 +267,13 @@ stream depth caps throughput without guaranteeing deadlock-freedom.
 
 **Tests.**
 - `read_ring_write_completion_coupled_to_peer_read`
-  ([read_ring_transport_tests.rs](../../rdma-io-tests/tests/read_ring_transport_tests.rs))
+  ([read_ring_transport_tests.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/read_ring_transport_tests.rs))
   — transport-level characterization of the coupling fix A works around. It still
   reproduces the exact freeze signature (44 sends pinned until the peer reads) and
   documents *why* the stream-layer release is needed; the transport itself is
   unchanged.
 - `concurrent_write_no_deadlock_read_ring`
-  ([async_stream_tests.rs](../../rdma-io-tests/tests/async_stream_tests.rs)) —
+  ([async_stream_tests.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/async_stream_tests.rs)) —
   stream-level regression: both peers write 50 small messages before either reads
   (the h2 write-priority pattern). Pre-fix this deadlocks; with fix A both writers
   complete and the buffered streams verify in order. Validated deterministically
@@ -449,7 +449,7 @@ arm always catches them before the park, which is why the in-process tonic repro
 was a CM connect wedge, not this stall (see the dead-ends note).
 
 **Root cause (confirmed) and fix.** Fix A's write-blocked drain in
-[`poll_write_slice`](../../rdma-io/src/async_stream.rs) polled the recv CQ a
+[`poll_write_slice`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) polled the recv CQ a
 **single batch**. `poll_recv` registers this task's recv waker only on its
 `Pending` return; when the batch came back `Ready` (data found) it left the recv
 CQ drained-but-unwatched, and the path then parked on the **send** CQ
@@ -501,7 +501,7 @@ MANA hardware** — it was *not* purely a gRPC/bidirectional phenomenon. Running
 suite on a MANA VM (via
 [`run_unit_tests.yml`](../../tests/e2e/playbooks/run_unit_tests.yml) /
 `just test-remote`), `pipelined_transfer_read_ring`
-([async_stream_tests.rs](../../rdma-io-tests/tests/async_stream_tests.rs)) failed
+([async_stream_tests.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/async_stream_tests.rs)) failed
 intermittently — ~1/3 of runs. `pipelined_transfer_default` (send-recv) showed a
 rarer analogous stall. **rxe/CI did not reproduce it**; it was timing-dependent
 and only surfaced on the MANA preview's latencies.
@@ -545,7 +545,7 @@ A test could not paper over the transport lost-wakeup, so the blast was left
 unchanged and the fix went into the transport: `send_copy` no longer polls the
 send CQ (see Status change 4), making `poll_send_completion` the sole owner. The
 deterministic guard
-[`read_ring_send_copy_must_not_reap_send_cq`](../../rdma-io-tests/tests/read_ring_transport_tests.rs)
+[`read_ring_send_copy_must_not_reap_send_cq`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-tests/tests/read_ring_transport_tests.rs)
 locks in the invariant (`send_copy` must never decrease `sends_in_flight()`), and
 `pipelined_transfer_read_ring` is now green (20/20 on MANA). This fixed the
 unidirectional stall; the *bidirectional* gRPC deadlock at `in_flight > 1` was a

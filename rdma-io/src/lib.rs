@@ -2,6 +2,9 @@
 //!
 //! Provides RAII wrappers for RDMA resources with `Arc`-based ownership
 //! to enforce correct destruction order.
+//!
+//! Prefer [`v3`] for async operations and streams. The legacy async API is
+//! being retired; standalone atomic verbs remain available.
 
 pub mod cm;
 pub mod comp_channel;
@@ -22,25 +25,7 @@ pub mod async_cm;
 pub mod async_cq;
 #[cfg(feature = "async")]
 pub mod async_qp;
-#[cfg(feature = "async")]
-pub mod async_stream;
-#[cfg(feature = "async")]
-pub mod completion_source;
-#[cfg(feature = "async")]
-pub mod conn_slot;
-#[cfg(feature = "async")]
-pub mod core_driver;
-#[cfg(feature = "async")]
-pub mod credit_ring_transport;
-#[cfg(feature = "async")]
-pub mod read_ring_transport;
-#[cfg(feature = "async")]
-pub mod send_recv_transport;
 #[cfg(feature = "tokio")]
 pub mod tokio_notifier;
-#[cfg(feature = "async")]
-pub mod transport;
-#[cfg(feature = "async")]
-pub mod transport_common;
 
 pub use error::{Error, Result};

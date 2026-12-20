@@ -1,6 +1,7 @@
 # RDMA Transport Layer — Architecture
 
-**Status:** Implemented  
+**Status:** Historical v1 design. The message transports have been removed.
+For byte streams see [v3](rdma-io-v3/transport-migration.md).
 **Date:** 2026-03-14  
 **Source code:** `rdma-io/src/transport.rs`, `rdma-io/src/send_recv_transport.rs`, `rdma-io/src/async_stream.rs`
 
@@ -168,10 +169,10 @@ design and trade-off analysis.
 - [rdma-credit-ring-transport.md](rdma-credit-ring-transport.md) — CreditRingTransport design (implemented)
 - [rdma-read-ring-transport.md](rdma-read-ring-transport.md) — ReadRingTransport design (implemented)
 - [rdma-transport-comparison.md](rdma-transport-comparison.md) — Three-way comparison
-- [rdma-io/src/transport.rs](../../rdma-io/src/transport.rs) — Transport trait
-- [rdma-io/src/send_recv_transport.rs](../../rdma-io/src/send_recv_transport.rs) — SendRecvTransport
-- [rdma-io/src/credit_ring_transport.rs](../../rdma-io/src/credit_ring_transport.rs) — CreditRingTransport
-- [rdma-io/src/read_ring_transport.rs](../../rdma-io/src/read_ring_transport.rs) — ReadRingTransport
-- [rdma-io/src/transport_common.rs](../../rdma-io/src/transport_common.rs) — Shared transport infrastructure
-- [rdma-io/src/async_stream.rs](../../rdma-io/src/async_stream.rs) — AsyncRdmaStream\<T\>
-- [rdma-io-quinn/src/lib.rs](../../rdma-io-quinn/src/lib.rs) — RdmaUdpSocket (Quinn integration)
+- [rdma-io/src/transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/transport.rs) — Transport trait
+- [rdma-io/src/send_recv_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/send_recv_transport.rs) — SendRecvTransport
+- [rdma-io/src/credit_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/credit_ring_transport.rs) — CreditRingTransport
+- [rdma-io/src/read_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs) — ReadRingTransport
+- [rdma-io/src/transport_common.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/transport_common.rs) — Shared transport infrastructure
+- [rdma-io/src/async_stream.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) — AsyncRdmaStream\<T\>
+- [rdma-io-quinn/src/lib.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io-quinn/src/lib.rs) — RdmaUdpSocket (Quinn integration)

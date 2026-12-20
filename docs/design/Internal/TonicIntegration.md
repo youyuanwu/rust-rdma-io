@@ -3,7 +3,8 @@
 > Running [tonic](https://docs.rs/tonic) gRPC services over RDMA instead of TCP.
 > Users define `.proto` services normally, then swap the transport layer.
 >
-> **Status: Implemented** in the `rdma-io-tonic` crate.
+> **Historical v1 design.** For the current v3 stream factories see
+> [rdma-io-tonic](../../../rdma-io-tonic/README.md).
 
 ---
 

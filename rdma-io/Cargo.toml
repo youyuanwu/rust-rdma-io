@@ -10,7 +10,7 @@ readme = "../README.md"
 
 [features]
 default = ["tokio"]
-async = ["dep:futures-util"]
+async = []
 tokio = ["async", "dep:tokio", "tokio/rt", "tokio/sync", "tokio/time", "tokio/macros"]
 
 [dependencies]
@@ -21,7 +21,6 @@ tracing.workspace = true
 libc.workspace = true
 futures.workspace = true
 futures-io.workspace = true
-futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

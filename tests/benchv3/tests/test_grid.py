@@ -15,19 +15,10 @@ VCPU = 64
 
 
 class TestPathTable(unittest.TestCase):
-    def test_path_counts_per_scenario(self):
-        self.assertEqual(len(grid.paths_for("echo")), 6)
-        self.assertEqual(len(grid.paths_for("grpc")), 4)
-        self.assertEqual(len(grid.paths_for("http1")), 6)
-
-    def test_no_grpc_busy_or_park(self):
-        # gRPC has arm-park (the default read-ring) but NO busy-poll or
-        # thread-per-core park variant (those are echo/HTTP-1.1 only).
-        for p in grid.paths_for("grpc"):
-            self.assertNotIn("busy", p.mode)
-            self.assertNotIn("park", p.mode)  # e.g. echo-park/rh1-park modes
-            self.assertNotIn("busy-poll", p.label)
-            self.assertNotIn("thread-per-core", p.label)
+    def test_one_live_path_per_transport(self):
+        for scenario in grid.SCENARIOS:
+            self.assertCountEqual([p.transport for p in grid.paths_for(scenario)],
+                                  ["send-recv", "read-ring", "credit-ring", "tcp"])
 
     def test_path_label_roundtrip(self):
         # Every path's (mode, transport) reconstructs its own label + scenario.
@@ -61,18 +52,18 @@ class TestPathTable(unittest.TestCase):
 
 class TestExpand(unittest.TestCase):
     def test_full_cardinality(self):
-        # echo: 6 paths x 3 conn x 3 in-flight x 2 payload = 108
+        # echo: 4 paths x 3 conn x 3 in-flight x 2 payload = 72
         echo = grid.expand(VCPU, scenarios=["echo"])
-        self.assertEqual(len(echo), 108)
-        self.assertEqual(len({c.path_label for c in echo}), 6)
+        self.assertEqual(len(echo), 72)
+        self.assertEqual(len({c.path_label for c in echo}), 4)
         self.assertEqual(
             len({(c.connection_mult, c.in_flight, c.payload) for c in echo}), 18
         )
         # gRPC: 4 paths x 18 = 72
         self.assertEqual(len(grid.expand(VCPU, scenarios=["grpc"])), 72)
-        # HTTP/1.1: in-flight pinned to 1 -> 6 paths x 3 conn x 1 x 2 payload = 36
+        # HTTP/1.1: in-flight pinned to 1 -> 4 paths x 3 conn x 1 x 2 payload = 24
         http1 = grid.expand(VCPU, scenarios=["http1"])
-        self.assertEqual(len(http1), 36)
+        self.assertEqual(len(http1), 24)
         self.assertEqual({c.in_flight for c in http1}, {1})
 
     def test_http1_never_runs_deep_inflight(self):
@@ -80,11 +71,17 @@ class TestExpand(unittest.TestCase):
         http1 = grid.expand(VCPU, scenarios=["http1"], in_flights=[1, 64, 512])
         self.assertEqual({c.in_flight for c in http1}, {1})
 
-    def test_no_grpc_busy_park_coordinates(self):
-        grpc = grid.expand(VCPU, scenarios=["grpc"])
-        for c in grpc:
+    def test_no_retired_pool_coordinates(self):
+        for c in grid.expand(VCPU):
             self.assertNotIn("busy", c.mode)
             self.assertNotIn("park", c.mode)
+
+    def test_stream_coordinates_explicitly_request_v3(self):
+        for c in grid.expand(VCPU):
+            version = c.bench_vars(10, 3).get("bench_api_version")
+            self.assertEqual(version, "v3" if c.transport != "tcp" else None)
+            if c.scenario == "echo":
+                self.assertEqual(c.mode, "echo" if c.transport == "tcp" else "stream-echo")
 
     def test_connections_and_threads(self):
         for c in grid.expand(VCPU, scenarios=["echo"]):
@@ -137,7 +134,7 @@ class TestExpand(unittest.TestCase):
         ][0]
         v = big.bench_vars(duration=10, warmup=3)
         self.assertEqual(v["bench_ring_max_msg"], 8192)
-        self.assertEqual(v["bench_mode"], "echo")
+        self.assertEqual(v["bench_mode"], "stream-echo")
         self.assertEqual(v["bench_duration"], 10)
         self.assertEqual(v["bench_warmup"], 3)
         small = [c for c in grid.expand(VCPU, scenarios=["echo"]) if c.payload == 64][0]

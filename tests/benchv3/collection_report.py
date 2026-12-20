@@ -107,11 +107,14 @@ def api_comparison(rows):
         key = (r["scenario"], r["payload_bytes"], r["threads"], r["connections"],
                r["in_flight"], r["transport"])
         matched[key][r["api_version"]].append(r)
+    paired = any("v1" in versions and "v3" in versions for versions in matched.values())
+    comparison = "Change = v3 vs v1 throughput at the same load. " if paired else ""
     lines = ["## Matched stream results", "",
-             "Median of each metric across clean repeats. Change = v3 vs v1 throughput at the same load. "
+             f"Median of each metric across clean repeats. {comparison}"
              "TCP is a single unversioned reference. CPU and RSS are client-side.", "",
-             "| scenario | bytes | threads | conns | depth | transport | API | runs | req/s | change | CPU/op us | p50 us | p99 us | RSS MiB |",
-             "|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+             "| scenario | bytes | threads | conns | depth | transport | API | runs | req/s |"
+             + (" change |" if paired else "") + " CPU/op us | p50 us | p99 us | RSS MiB |",
+             "|---|---:|---:|---:|---:|---|---|" + "---:|" * (7 if paired else 6)]
     local = "rcvd_rnr_err" in rows[0]
     if local:
         lines[-2] += " worst us | RNR | retries | out of seq |"
@@ -136,8 +139,9 @@ def api_comparison(rows):
                 baseline = rate
             change = f"{rate / baseline - 1:+.1%}" if version == "v3" and baseline else "-"
             rss = median("peak_rss_kb")
-            lines.append(f"| {' | '.join(map(str, key))} | {version} | {len(samples)} | {rate:,.1f} "
-                         f"| {change} | {metric(median('cpu_us_per_op'), 3)} | {metric(median('p50_us'))} "
+            delta = f" {change} |" if paired else ""
+            lines.append(f"| {' | '.join(map(str, key))} | {version} | {len(samples)} | {rate:,.1f} |{delta} "
+                         f"{metric(median('cpu_us_per_op'), 3)} | {metric(median('p50_us'))} "
                          f"| {metric(median('p99_us'))} | {metric(rss / 1024 if rss is not None else None)} |")
             if local:
                 lines[-1] += f" {max(r['max_us'] for r in samples)} |"
@@ -160,6 +164,7 @@ def report(directory: Path):
     if "error" in status:
         raise ValueError(f"incomplete collection: {status['error']}")
     skipped = set(status["skipped"])
+    versioned = any("api_version" in p for p in config["points"])
     groups = defaultdict(list)
     rows = []
     for index, point in enumerate(config["points"]):
@@ -168,7 +173,7 @@ def report(directory: Path):
         for repeat in range(1, config["settings"]["repeats"] + 1):
             sample = f"{index:05d}-{repeat}"
             r = read_sample(directory / "results" / f"{sample}.json", point)
-            scenario = "echo" if r["mode"] == "stream-echo" else grid.scenario_of(r["mode"], r["transport"])
+            scenario = grid.scenario_of(r["mode"], r["transport"])
             cpu = r.get("cpu_seconds")
             row = dict(sample=sample, scenario=scenario, mode=r["mode"], transport=r["transport"],
                        connections=r["connections"], threads=r["threads"], in_flight=r["in_flight"],
@@ -177,7 +182,7 @@ def report(directory: Path):
                        cores=cpu / r["duration_secs"] if cpu is not None else None,
                        p50_us=r["latency_us"]["p50"], p99_us=r["latency_us"]["p99"],
                        peak_rss_kb=r.get("peak_rss_kb"), gbps=r["throughput_rps"] * r["payload_bytes"] * 8e-9)
-            if "api_versions" in config["settings"]:
+            if versioned or "api_versions" in config["settings"]:
                 row["api_version"] = r.get("api_version", "-")
             if "rxe" in r:
                 row.update(max_us=r["latency_us"]["max"], **r["rxe"])
@@ -194,7 +199,9 @@ def report(directory: Path):
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    title = "RDMA stream API comparison" if "api_versions" in config["settings"] else "RDMA vs TCP"
+    title = "RDMA vs TCP"
+    if "api_versions" in config["settings"]:
+        title = "RDMA stream API comparison" if "v1" in config["settings"]["api_versions"] else "RDMA v3 streams"
     lines = [f"# {title}", "", f"- **Date:** {config['date']}",
              f"- **Environment:** [{directory.parent.name}](environment.json)",
              f"- **Commit:** `{config['commit']}`", f"- **Command:** `{config['command']}`",
@@ -227,9 +234,8 @@ def report(directory: Path):
                 if group:
                     boards.extend(board("grpc CPU and memory (fixed configuration)", group, True))
             elif payload == 64:
-                for path in grid.paths_for(scenario):
-                    if path.mode.endswith(("-busy", "-park")):
-                        state = "collected" if any(r["mode"] == path.mode for r in group) else "pending"
-                        lines.append(f"| {path.mode} | N/A | {state} | N/A | {cells[-1]} |")
+                for path in grid.report_paths(scenario, (r["mode"] for r in group)):
+                    if path not in grid.PATHS:
+                        lines.append(f"| {path.mode} | N/A | collected | N/A | {cells[-1]} |")
     (directory / "report.md").write_text("\n".join(lines + [""] + boards))
     print(f"Report: {directory / 'report.md'}")

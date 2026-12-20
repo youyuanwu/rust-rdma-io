@@ -35,7 +35,7 @@ transport ceiling.
 ## Root causes (transport mechanics)
 
 ### 1. One signaled send in flight, awaited synchronously
-[`poll_write_slice`](../../rdma-io/src/async_stream.rs) posts a single
+[`poll_write_slice`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) posts a single
 **signaled** send (`send_copy` → `post_send_signaled`) and blocks the write until
 its CQ completion arrives. `write_pending` permits only **one outstanding send**.
 So every gRPC write pays a full *post → doorbell → CQE → reactor-wakeup* round
@@ -123,14 +123,14 @@ the first is a single uniform change.
 **Multiple sends in flight — works for all three transports (a stream-level change).**
 The transports already accept back-to-back sends before prior ones complete:
 
-- **send-recv** — [`send_copy`](../../rdma-io/src/send_recv_transport.rs) round-robins
+- **send-recv** — [`send_copy`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/send_recv_transport.rs) round-robins
   over `num_send_bufs` buffers with per-buffer `send_in_flight[idx]` tracking and
   sizes the send CQ as `num_send_bufs + 1`. It is already multi-buffer capable;
   `num_send_bufs = 1` (default) is the only reason it is one-at-a-time.
 - **credit-ring / read-ring** — `send_in_flight` is a *counter*; back-pressure is
   gated by `remote_credits` / `remote_free_space`, not a 1-in-flight cap.
 
-The real limiter is [`AsyncRdmaStream`](../../rdma-io/src/async_stream.rs)'s
+The real limiter is [`AsyncRdmaStream`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs)'s
 `write_pending: Option<usize>` (single slot). Widening it to N slots lifts the cap
 for **all three** uniformly, since it only relies on `send_copy` returning `Ok(n)`
 and accepting another call.
@@ -166,7 +166,7 @@ exercise it — are now implemented and measured. Two changes.
 
 ### 1. Stream layer: post-and-return, N-deep pipeline
 
-[`AsyncRdmaStream::poll_write_slice`](../../rdma-io/src/async_stream.rs) no longer
+[`AsyncRdmaStream::poll_write_slice`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) no longer
 posts one signaled send and blocks on its completion. It now **posts and returns
 immediately**, letting consecutive writes keep up to the transport's send-buffer
 count outstanding at once. The single-slot `write_pending: Option<usize>` gate is
@@ -323,7 +323,7 @@ The rings require **`max_message_size ≪ ring_capacity`** but neither validate 
 handle the violation:
 
 - **credit-ring** derives `max_outstanding = ring_capacity / max_message_size`
-  ([credit_ring_transport.rs](../../rdma-io/src/credit_ring_transport.rs)), and
+  ([credit_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/credit_ring_transport.rs)), and
   that single number sizes **both** the sender's credits **and** the count of
   posted doorbell recv WRs (`doorbell_bufs`). At 16 KiB it collapses to **4** —
   too few for the TLS + HTTP/2 handshake burst, so Write+Imm messages arrive with
@@ -363,10 +363,10 @@ a config tweak.
 
 ## References
 
-- [async_stream.rs](../../rdma-io/src/async_stream.rs) — send state machine (`poll_write_slice`, N-deep post-and-return pipeline; drains `sends_in_flight()` on close)
-- [send_recv_transport.rs](../../rdma-io/src/send_recv_transport.rs) — `send_copy` (signaled send, MR copy)
-- [credit_ring_transport.rs](../../rdma-io/src/credit_ring_transport.rs) — push-credit flow control, `max_outstanding = ring_capacity / max_message_size`
-- [read_ring_transport.rs](../../rdma-io/src/read_ring_transport.rs) — pull flow control (RDMA-Read offset refresh)
+- [async_stream.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) — send state machine (`poll_write_slice`, N-deep post-and-return pipeline; drains `sends_in_flight()` on close)
+- [send_recv_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/send_recv_transport.rs) — `send_copy` (signaled send, MR copy)
+- [credit_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/credit_ring_transport.rs) — push-credit flow control, `max_outstanding = ring_capacity / max_message_size`
+- [read_ring_transport.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs) — pull flow control (RDMA-Read offset refresh)
 - [StreamImprovements.md](../future/StreamImprovements.md) — proposed transport-level fixes
 - [TonicIntegration.md](Internal/TonicIntegration.md) — tonic data path (native tokio traits, vectored writes)
 

@@ -144,6 +144,15 @@ def load_records(results_dir: str, run_id: Optional[str] = None) -> List[Record]
         if run_id is not None and rec.run_id != run_id:
             continue
         records.append(rec)
+    modes = {r.mode for r in records if r.scenario == "echo" and r.transport != "tcp"}
+    if "stream-echo" in modes and len(modes) > 1:
+        raise ValueError("cannot mix raw and stream RDMA echo results; select a single --run-id")
+    # The tables have no API or completion-mode axis. Do not let input
+    # order choose which variant occupies a cell. TCP is unversioned.
+    streams = [r for r in records if r.mode in grid.STREAM_MODES]
+    for field in ("api_version", "completion_mode"):
+        if len({r.data.get(field) for r in streams}) > 1:
+            raise ValueError(f"cannot mix RDMA {field} values; select a single --run-id")
     return records
 
 
@@ -278,7 +287,7 @@ def render_table_a(
     header = TABLE_A_HEADER_8K if with_gbps else TABLE_A_HEADER_64
     sep = TABLE_A_SEP_8K if with_gbps else TABLE_A_SEP_64
     lines = [caption, "", header, sep]
-    for path in grid.paths_for(scenario):
+    for path in grid.report_paths(scenario, (r.mode for r in matching)):
         rec = idx.get((scenario, path.label, connection_mult, in_flight, payload, None))
         cells = _metric_cells(rec, with_gbps)
         lines.append("| " + " | ".join([_display_label(path.label)] + cells) + " |")
@@ -334,7 +343,7 @@ def render_all(records: Sequence[Record], scenario: str, payload: int) -> str:
             blocks.append(render_table_a(records, scenario, payload, mult, in_flight))
             blocks.append("")
     blocks.append("\n### Table B — concurrency grid per transport\n")
-    for path in grid.paths_for(scenario):
+    for path in grid.report_paths(scenario, (r.mode for r in records if r.payload == payload)):
         blocks.append(f"#### {path.label}\n")
         blocks.append(render_table_b(records, scenario, payload, path.label))
         blocks.append("")
@@ -410,7 +419,7 @@ def render_loaded_latency(
         OPEN_LOOP_HEADER,
         OPEN_LOOP_SEP,
     ]
-    for path in grid.paths_for(scenario):
+    for path in grid.report_paths(scenario, (r.mode for r in matching)):
         for rate in rates:
             rec = by_key.get((path.label, rate))
             cells = _open_loop_cells(rec, rate)
@@ -439,7 +448,7 @@ def render_matched_throughput(
         OPEN_LOOP_HEADER,
         OPEN_LOOP_SEP,
     ]
-    for path in grid.paths_for(scenario):
+    for path in grid.report_paths(scenario, (r.mode for r in matching)):
         rec = by_label.get(path.label)
         cells = _open_loop_cells(rec, rate)
         lines.append("| " + " | ".join([_display_label(path.label)] + cells) + " |")
@@ -485,7 +494,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    records = load_records(args.results_dir, run_id=args.run_id)
+    try:
+        records = load_records(args.results_dir, run_id=args.run_id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     if args.loaded_latency or args.matched_throughput:
         if not args.scenario or args.payload is None or not args.rate:
@@ -541,7 +554,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not args.scenario or args.payload is None or not args.path_label:
             print("--table b requires --scenario --payload --transport", file=sys.stderr)
             return 2
-        valid = [p.label for p in grid.paths_for(args.scenario)]
+        valid = [p.label for p in grid.report_paths(args.scenario, (r.mode for r in records))]
         if args.path_label not in valid:
             print(f"--transport {args.path_label!r} is not a {args.scenario} path; "
                   f"expected one of: {valid}", file=sys.stderr)

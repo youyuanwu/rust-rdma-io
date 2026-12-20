@@ -1,8 +1,7 @@
 //! Shared plumbing for the protocol benchmark modes (`grpc`, `h1`).
 //!
 //! Holds the option bundles the client/server binaries build from their CLI
-//! args and hand to the per-protocol modules, plus the connection-retry helper
-//! and the RDMA setup-error hint used across those modules.
+//! args and hand to the per-protocol modules, plus the connection-retry helper.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,12 +15,11 @@ use std::time::Duration;
 /// binary-local `Args` struct.
 #[derive(Clone, Debug)]
 pub struct ClientOpts {
-    pub api_version: crate::streams::ApiVersion,
     pub completion_mode: crate::streams::FdMode,
     pub connect: SocketAddr,
     pub connections: usize,
     pub threads: usize,
-    /// Concurrent in-flight RPCs per connection (h2/h3). HTTP/1.1 has no
+    /// Concurrent in-flight RPCs per connection (h2). HTTP/1.1 has no
     /// multiplexing and treats this as 1.
     pub in_flight: usize,
     pub warmup: u64,
@@ -42,43 +40,10 @@ pub struct ClientOpts {
 pub struct ServerOpts {
     pub bind: SocketAddr,
     pub connections: usize,
+    pub payload: usize,
     pub completion_mode: crate::streams::FdMode,
     pub cert: PathBuf,
     pub key: PathBuf,
-}
-
-/// Wrap an RDMA setup error with a hint when a ring transport hits EINVAL,
-/// which on Azure NICs means Memory Windows are unsupported (`max_mw=0`).
-pub fn transport_setup_error(transport: &str, err: rdma_io::Error) -> Box<dyn std::error::Error> {
-    if transport != "send-recv" {
-        format!(
-            "transport '{transport}' failed during RDMA setup: {err}\n\
-             hint: read-ring and credit-ring auto-detect Memory Window support and \
-             fall back to the MR rkey on NICs that report max_mw=0 (e.g. Azure MANA). \
-             If you passed --require-mw on such a NIC, drop it to allow the fallback."
-        )
-        .into()
-    } else {
-        format!("transport '{transport}' failed during RDMA setup: {err}").into()
-    }
-}
-
-/// Guard for the thread-per-core busy-poll / arm-park benchmark modes
-/// (`echo-busy`, `echo-park`, `rh1-busy`, `rh1-park`), which are a **read-ring**
-/// completion mode only. Reject an incompatible `--transport` instead of
-/// silently coercing it to read-ring: the old coercion mislabeled the result
-/// JSON (and its filename) with the requested transport and hid that the
-/// argument was ignored.
-pub fn require_read_ring(mode: &str, transport: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if transport == "read-ring" {
-        Ok(())
-    } else {
-        Err(format!(
-            "--mode {mode} requires --transport read-ring (thread-per-core busy-poll/arm-park is \
-             a read-ring completion mode); got --transport {transport}"
-        )
-        .into())
-    }
 }
 
 /// Establish one connection with bounded retries and backoff.

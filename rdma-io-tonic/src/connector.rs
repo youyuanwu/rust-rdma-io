@@ -7,50 +7,33 @@ use std::task::{Context, Poll};
 
 use http::Uri;
 use hyper_util::rt::TokioIo;
-use rdma_io::async_stream::AsyncRdmaStream;
-use rdma_io::transport::TransportBuilder;
 use tower_service::Service;
 
 use crate::stream::TokioRdmaStream;
 
-/// A [`tower::Service<Uri>`] connector that establishes RDMA connections
-/// for use with [`tonic::transport::Endpoint::connect_with_connector`].
-///
-/// Generic over the transport builder — use [`SendRecvConfig`] for Send/Recv
-/// or [`CreditRingConfig`] for ring buffer transport.
-///
-/// [`SendRecvConfig`]: rdma_io::send_recv_transport::SendRecvConfig
-/// [`CreditRingConfig`]: rdma_io::credit_ring_transport::CreditRingConfig
-///
-/// # Example
-///
-/// ```no_run
-/// use rdma_io::send_recv_transport::SendRecvConfig;
-/// use rdma_io_tonic::RdmaConnector;
-/// use tonic::transport::Endpoint;
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let connector = RdmaConnector::new(SendRecvConfig::stream());
-/// let channel = Endpoint::from_static("http://10.0.0.1:50051")
-///     .connect_with_connector(connector)
-///     .await?;
-/// # Ok(())
-/// # }
-/// ```
-#[derive(Clone, Debug)]
-pub struct RdmaConnector<B: TransportBuilder> {
-    builder: B,
-}
+/// A v3 stream factory for [`tonic::transport::Endpoint::connect_with_connector`].
+#[derive(Clone)]
+pub struct RdmaConnector<F>(F);
 
-impl<B: TransportBuilder> RdmaConnector<B> {
-    /// Create a connector with the given transport builder.
-    pub fn new(builder: B) -> Self {
-        Self { builder }
+impl<F, Fut, S> RdmaConnector<F>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = rdma_io::Result<S>>,
+    TokioRdmaStream<S>: From<S>,
+{
+    /// The factory receives the endpoint URI's numeric IP and port.
+    pub fn new(connect: F) -> Self {
+        Self(connect)
     }
 }
 
-impl<B: TransportBuilder> Service<Uri> for RdmaConnector<B> {
-    type Response = TokioIo<TokioRdmaStream<B::Transport>>;
+impl<F, Fut, S> Service<Uri> for RdmaConnector<F>
+where
+    F: Fn(SocketAddr) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = rdma_io::Result<S>> + Send,
+    TokioRdmaStream<S>: From<S>,
+{
+    type Response = TokioIo<TokioRdmaStream<S>>;
     type Error = rdma_io::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -59,19 +42,32 @@ impl<B: TransportBuilder> Service<Uri> for RdmaConnector<B> {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let builder = self.builder.clone();
+        let connect = self.0.clone();
         Box::pin(async move {
             let addr = uri_to_socket_addr(&uri)?;
-            let transport = builder.connect(&addr).await?;
-            let stream = AsyncRdmaStream::new(transport);
-            let tokio_stream = TokioRdmaStream::new(stream);
-            Ok(TokioIo::new(tokio_stream))
+            Ok(TokioIo::new(connect(addr).await?.into()))
         })
     }
 }
 
+#[cfg(feature = "tls")]
+impl<F, Fut, S> tonic_tls::Transport for RdmaConnector<F>
+where
+    F: Fn(SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = rdma_io::Result<S>> + Send,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    TokioRdmaStream<S>: From<S>,
+{
+    type Io = TokioRdmaStream<S>;
+    type Error = rdma_io::Error;
+
+    async fn connect(&self, uri: &Uri) -> rdma_io::Result<Self::Io> {
+        (self.0)(uri_to_socket_addr(uri)?).await.map(Into::into)
+    }
+}
+
 /// Extract a `SocketAddr` from a URI's authority (host:port).
-pub(crate) fn uri_to_socket_addr(uri: &Uri) -> Result<SocketAddr, rdma_io::Error> {
+fn uri_to_socket_addr(uri: &Uri) -> Result<SocketAddr, rdma_io::Error> {
     let host = uri
         .host()
         .ok_or_else(|| rdma_io::Error::InvalidArg("URI has no host".into()))?;

@@ -13,8 +13,8 @@ use rdma_io::v3::{
 };
 use rdma_io::wc::WorkCompletion;
 use rdma_io::wr::QpType;
-use rdma_io_tests::require_software_rdma;
 use rdma_io_tests::test_helpers::retry_addr_in_use;
+use rdma_io_tests::{require_software_rdma, require_v3_device};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,36 +120,6 @@ fn safe_mr_owned() {
     assert_eq!(mr.as_slice()[0], 42);
 }
 
-macro_rules! require_v3_device {
-    () => {{
-        let requested = match std::env::var("RDMA_V3_TEST_DEVICE") {
-            Ok(name) => Some(name),
-            Err(std::env::VarError::NotPresent) => {
-                require_software_rdma!();
-                None
-            }
-            Err(error) => panic!("invalid RDMA_V3_TEST_DEVICE: {error}"),
-        };
-        let devices = rdma_io::cm::RdmaCmDeviceList::new().unwrap();
-        let name = requested.unwrap_or_else(|| {
-            devices
-                .device_names()
-                .into_iter()
-                .find(|name| name.starts_with("siw") || name.starts_with("rxe"))
-                .expect("software CM context")
-        });
-        devices.context_by_name(&name).expect("v3 CM device")
-    }};
-    (ib) => {{
-        let ctx = require_v3_device!();
-        if ctx.transport_type() != Some(rdma_io_sys::IBV_TRANSPORT_IB) {
-            tracing::warn!("SKIPPED: test requires InfiniBand or RoCE on the selected device");
-            return;
-        }
-        ctx
-    }};
-}
-
 #[test_log::test]
 fn safe_v3_registered_buffers() {
     let pd = require_v3_device!().alloc_pd().unwrap();
@@ -238,6 +208,21 @@ const SHARED_FD: CompletionMode = CompletionMode::SharedFd(QueueDepths {
     recv: 256,
 });
 const V3_MODES: [CompletionMode; 3] = [CompletionMode::Fd, SHARED_FD, CompletionMode::BusyPoll];
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_resolved_context_survives_probe_and_device_list_drop() {
+    use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
+
+    let selected = require_v3_device!();
+    let addr = connect_addr_for(Some(bind_addr()));
+    let ctx = rdma_io::v3::resolve_context(&TokioReactor, addr)
+        .await
+        .unwrap();
+    assert!(selected.ptr_eq(&ctx));
+    drop(selected);
+    let pd = ctx.alloc_pd().unwrap();
+    let _buf = RegisteredBuf::register(&pd, vec![0; 8]).unwrap();
+}
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_cm_send_recv_echo() {
@@ -609,6 +594,8 @@ async fn safe_v3_stream_bidirectional_backpressure() {
             SendRecvStream::accept(&listener, config),
         )
         .unwrap();
+        assert_eq!(client.peer_addr(), Some(addr));
+        assert_eq!(server.peer_addr().unwrap().ip(), addr.ip());
         let (mut cr, mut cw) = client.split();
         let (mut sr, mut sw) = server.split();
         let a: Vec<_> = (0..=255_u8).cycle().take(1025).collect();
@@ -648,13 +635,8 @@ async fn safe_v3_stream_receiver_not_ready() {
     run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
-        let config = SendRecvConfig {
-            send: PoolConfig {
-                buffer_size: 1,
-                buffer_count: 24,
-            },
-            ..Default::default()
-        };
+        let mut config = SendRecvConfig::for_depth(23).unwrap();
+        config.send.buffer_size = 1;
         let (mut stream, peer) = tokio::try_join!(
             retry_addr_in_use("v3 stream connect", || SendRecvStream::connect(
                 &handle, addr, config

@@ -79,6 +79,11 @@ pub struct CreditRingProgress {
 }
 
 impl CreditRingStream {
+    /// Remote address supplied by RDMA CM.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.shared.qp.peer_addr()
+    }
+
     /// Connect and exchange ring tokens. Apply the caller's runtime timeout
     /// to this future to bound setup, including a peer that withholds its token.
     pub async fn connect(

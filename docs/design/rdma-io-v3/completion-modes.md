@@ -96,8 +96,7 @@ already reaped. Neither polling a completion nor forcing a recheck consumes
 a request. This avoids rearming an idle queue when only its peer fired,
 which can [lose notifications on MANA](../../bench/azure-mana-rocev2-small/stream-apis.md#lost-cq-notifications-on-mana).
 
-**Busy-poll: shared CQ per driver.** Borrow the single-consumer pattern from
-[`CoreDriver`](../../../rdma-io/src/core_driver.rs). One driver polls both
+**Busy-poll: shared CQ per driver.** One driver polls both
 CQs without arming notifications, routes batches by `qp_num` to each QP's
 dispatcher and yields between bounded sweeps. Register the QP route before
 its first post and retain it through the final flush. Application threads

@@ -41,10 +41,13 @@ pub enum Error {
     #[error("operation budget exhausted; collect or drop completed tickets before retrying")]
     UncollectedResults,
 
-    /// A busy-poll connection hit a terminal, per-connection fault (inbox
-    /// overflow, shared-CQ poll failure, …) and must be torn down.
+    /// A terminal fault requires the affected connection or driver to stop.
     #[error("connection fault: {0}")]
     ConnectionFault(&'static str),
+
+    /// The listener can no longer accept connections, even on a fresh attempt.
+    #[error("listener closed: {0}")]
+    ListenerClosed(&'static str),
 
     /// A setup, handshake or forced drain exceeded its deadline.
     #[error("timed out: {0}")]

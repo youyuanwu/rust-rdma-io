@@ -96,7 +96,7 @@ just bench-collect profile=standard scenarios=echo,grpc
 
 # Identical grid across sizes: set both axes explicitly and disable pruning.
 just bench-collect threads=1 connections=1,4,8 in_flight=1,4 payload=64,8192 \
-    transports=read-ring,tcp completion=false adaptive=false repeats=3
+    transports=read-ring,tcp adaptive=false repeats=3
 just bench-collect resume=true
 just bench-report build/bench/<environment>/<timestamp>
 ```
@@ -108,13 +108,12 @@ just bench-report build/bench/<environment>/<timestamp>
 | `full` | As standard, up to 8x workers (64x for HTTP/1.1), deeper scenario-specific pipelines |
 
 Standard and full sweeps can take hours. Start with a dry run. Workers default
-to the smaller logical CPU count across the pair. At 64 B, `completion=true`
-adds read-ring busy and park variants for echo and HTTP/1.1, using the smaller
-physical core count and a TCP comparison at that budget. Explicit `threads`
-also sets pinned workers. HTTP/1.1 always uses depth 1. Ring sizes default to
+to the smaller logical CPU count across the pair. Override with `threads`.
+HTTP/1.1 always uses depth 1. Ring sizes default to
 at least 1500 bytes, with 1024 bytes of framing allowance for gRPC and HTTP;
 8 KiB echo uses 8192, framed workloads use 9216. Avoid large fractions of the
-64 KiB ring: the collector rejects ring sizes over 16384 and truncated raw echo.
+64 KiB ring: the collector rejects ring sizes over 16384. Smaller sizes
+fragment large byte-stream writes rather than truncating them.
 
 Pass `key=value` overrides or `config=path/to/sweep.yaml` (requires `python3-yaml`
 on the controller). CLI values override YAML, which overrides profile defaults.
@@ -165,18 +164,19 @@ reboot: never
 
 `just run-bench` remains independent. `just bench-matrix`, `just echo-matrix`
 and `run_bench.sh --matrix` use the collector's compatibility path: original
-positional arguments, flat filenames and playbook defaults, no hardware probes
-or adaptive tuning. `just bench-report` without a directory still summarizes
+flat filenames and playbook defaults, no hardware probes or adaptive tuning.
+The matrix recipes no longer take `require_mw` or `mw_fallback`; `settle`
+now follows `payload`. `just bench-report` without a directory still summarizes
 flat JSON into Markdown and HTML.
 
-### Compare the v1 and v3 stream APIs
+### V3 stream benchmarks
 
 For single-host RXE iteration without Ansible, see
 [`just bench-local`](../benchv3/README.md#local-rxe-stream-comparison).
 
-This is independent of the **bench v3** fixed-grid methodology. Deploy the same
-release build to both hosts. Each run selects **one** API on both endpoints;
-there is no mixed-version connection or wire compatibility test.
+Deploy the same release build to both hosts. `rh1`, `rh2` and `stream-echo`
+always use v3. Explicit `api_version=v3` is optional; `v1` is rejected.
+Archived v1/v3 collections can still be reported.
 
 The stream servers wait for connections without an idle timeout. An RDMA
 accept error ends the run instead of retrying. The [runner](playbooks/bench_run.yml)
@@ -186,8 +186,7 @@ the server log on failure or when `save_logs=true`.
 
 ```bash
 just deploy-bench
-just run-bench mode=rh2 transport=send-recv api_version=v1 threads=1 connections=1 in_flight=8
-just run-bench mode=rh2 transport=send-recv api_version=v3 threads=1 connections=1 in_flight=8
+just run-bench mode=rh2 transport=send-recv threads=1 connections=1 in_flight=8
 
 for completion in fd shared-fd; do
     just run-bench mode=stream-echo transport=send-recv api_version=v3 \
@@ -195,21 +194,20 @@ for completion in fd shared-fd; do
         payload=64 warmup=2 duration=5
 done
 
-just bench-collect profile=smoke api_versions=v1,v3 transports=send-recv \
+just bench-collect profile=smoke api_versions=v3 transports=send-recv \
     in_flight=8 repeats=3 duration=5 warmup=2
 ```
 
-- `--api-version v1` (the binary default) uses the original async RDMA stream.
-  `v3` uses a routed CM context, one FD completion driver per process and
+- V3 uses a routed CM context, one FD completion driver per process and
   separate protocol progress tasks for rings. A protocol error or task panic
   cancels the benchmark. The v3 client checks for late failures during
   shutdown before printing its report.
   Bind the server to its RDMA IP.
-  Client CPU measurements include all these tasks. Both versions use the same
-  `rh2` tonic/TLS and `rh1` hyper/TLS workloads. The benchmark adapter gives
-  OpenSSL v1-style flush semantics for writes already posted to the NIC; it
+  Client CPU measurements include all these tasks. The `rh2` tonic/TLS and
+  `rh1` hyper/TLS workloads use the `rdma-io-tonic` adapter, which gives
+  OpenSSL socket-style flush semantics for writes already posted to the NIC; it
   still delegates shutdown to the underlying v3 stream. `stream-echo` compares ordered
-  bytes without TLS. It is distinct from the existing message-based `echo`.
+  bytes without TLS. The `echo` mode now requires `transport=tcp`.
 - For v3, `run-bench` passes `completion_mode=fd|shared-fd` to **both** endpoints.
   `fd` (default) uses one CQ pair per connection; `shared-fd` uses one pair
   per driver. Both park on notifications. Use multiple connections to measure
@@ -218,23 +216,23 @@ just bench-collect profile=smoke api_versions=v1,v3 transports=send-recv \
   CQ must fit the sum of its per-connection queue depths, including the extra
   READ and token receive for read-ring. See [queue sizing](../../docs/design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues).
   V3 JSON records the effective `completion_mode`; an explicit selection also
-  appends `-fd` or `-shared-fd` to result and log filenames. Omit the option
-  for v1. `bench-collect` still uses dedicated FD for v3.
-- Explicit `api_versions` selects `stream-echo` for the collector's `echo`
-  scenario. TCP, if requested, is measured once per coordinate, not per API.
-  Paired sweeps disable adaptive pruning. The report compares per-metric medians
-  across repeats at identical loads, not independently tuned peaks. The CSV
+  appends `-fd` or `-shared-fd` to result and log filenames.
+  `bench-collect` uses dedicated FD.
+- The collector's RDMA `echo` scenario always uses `stream-echo`.
+  TCP remains a separate baseline. Explicit `api_versions=v3` selects the
+  per-load stream report instead of a peak summary.
+  The stream report shows per-metric medians across repeats at each load. The CSV
   includes each sample's `api_version`. Explicit `api_version` in `run-bench`
   adds the version to flat filenames; omitting it preserves legacy names.
-- Use `send-recv`, `read-ring` or `credit-ring`. Send/recv uses the same 64 KiB
-  slots on both APIs: `in_flight + 1` send slots and `max(8, 2 * in_flight)`
+- Use `send-recv`, `read-ring` or `credit-ring`. For `send-recv`, match
+  `--payload` on **both** `stream-echo` endpoints. The runners pass it to
+  both automatically. Slots are `min(payload, 65536)` bytes for echo and
+  64 KiB for `rh1` and `rh2`. There are `in_flight + 1` send slots and `max(8, 2 * in_flight)`
   receive slots per endpoint. This leaves room for another burst before the
   driver reposts consumed receives. V3 sizes both queues to the local pools.
-  Read-ring uses the same automatic pipeline budget. V3 credit-ring needs room
-  for both notification windows and a token, so the paired collector sets both
-  windows to 7 unless overridden. For manual credit-ring comparisons, explicitly
-  pass `ring_queue_depth=7` on both runs. No v3 support for `--require-mw`,
-  HTTP/3, pinned busy/park or raw transport echo.
+  Read-ring uses `max(16, 2 * in_flight)` by default. V3 credit-ring needs room
+  for both notification windows and a token, so the default and maximum
+  window is 7. The v1 `--require-mw`, HTTP/3 and raw RDMA echo paths were removed.
 - On MANA try `transports=read-ring,credit-ring` with the same command. V3
   uses [CM READ limits](../../docs/design/rdma-io-v3/resources.md) and
   [acknowledged RESET](../../docs/design/rdma-io-v3/teardown.md#safe-public-reclamation)

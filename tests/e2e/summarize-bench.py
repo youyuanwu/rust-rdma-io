@@ -254,7 +254,7 @@ def build_report(results: list) -> str:
     lines.append("**Modes**")
     lines.append("")
     lines.append("- `rh2` — gRPC over HTTP/2 + TLS, carried over RDMA")
-    lines.append("- `rh3` — gRPC over HTTP/3 (QUIC), carried over RDMA")
+    lines.append("- `stream-echo` — fixed-size requests over v3 RDMA byte streams")
     lines.append("- `tcp` — same TLS/gRPC stack over kernel TCP (non-RDMA baseline)")
     lines.append("")
     lines.append("**Transports** (RDMA data path)")

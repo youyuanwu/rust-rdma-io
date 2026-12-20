@@ -1,5 +1,8 @@
 # Encryption over RDMA
 
+> The examples below describe the retired v1 byte stream. See the
+> [v3 TLS adapters](../../../rdma-io-tonic/README.md#tls-mtls-with-openssl).
+
 ## Problem
 
 RDMA bypasses the kernel networking stack, so kernel TLS (kTLS) does not apply.

@@ -36,7 +36,7 @@ class CollectionTests(unittest.TestCase):
         self.root = Path(temp.name)
         (self.root / "results").mkdir()
 
-    def test_local_pairs_and_previous_run_comparison(self):
+    def test_local_v3_repeats_and_previous_run_comparison(self):
         env = dict(link="rxe0/1", ip="192.0.2.1", server_cpu=2, client_cpu=4)
         order = []
 
@@ -44,7 +44,7 @@ class CollectionTests(unittest.TestCase):
             order.append(point["api_version"])
             emit([json.dumps({"bench_out_dir": str(directory),
                               **{"bench_" + k: v for k, v in point.items()}})],
-                 rate=100 if len(order) <= 4 else 120)
+                 rate=100 if len(order) <= 2 else 120)
             sample = json.loads((directory / "bench-test.json").read_text())
             sample["latency_us"]["max"] = 700000
             sample["rxe"] = dict(rcvd_rnr_err=2, completer_retry_err=2, out_of_seq_request=1)
@@ -56,12 +56,13 @@ class CollectionTests(unittest.TestCase):
                 patch.object(local, "query", return_value={"target_directory": self.root}), \
                 patch.object(subprocess, "check_output", return_value="test"):
             local.run(args)
-            self.assertEqual(order, ["v1", "v3", "v3", "v1"])
+            self.assertEqual(order, ["v3", "v3"])
             first = next((self.root / "local-rxe").iterdir())
             args.options.append(f"baseline={first}")
             local.run(args)
             second = next(p for p in first.parent.iterdir() if p != first)
             text = (second / "report.md").read_text()
+            self.assertNotIn("v1", text)
             self.assertIn("700000 | 4 | 4 | 2 | +20.0% | +0.0%", text)
             args.options.append("in_flight=8")
             with self.assertRaisesRegex(ValueError, "same environment and points"):
@@ -70,12 +71,13 @@ class CollectionTests(unittest.TestCase):
     def test_local_failed_shutdown_preserves_logs_not_results(self):
         (self.root / "logs").mkdir()
         env = dict(link="rxe0/1", ip="192.0.2.1", server_cpu=2, client_cpu=4)
-        _, points = local.plan({})
+        _, points = local.plan(dict(transport="send-recv", payload=8192))
         server = Mock(returncode=1)
         server.poll.return_value = None
 
         def start(command, **kwargs):
-            kwargs["stderr"].write("v1 server listening on Some(192.0.2.1:45678) (stream-echo/read-ring)\n")
+            self.assertEqual(command[command.index("--payload") + 1], "8192")
+            kwargs["stderr"].write("v3 server listening on 192.0.2.1:45678 (stream-echo/send-recv, Fd)\n")
             kwargs["stderr"].flush()
             return server
 
@@ -85,6 +87,8 @@ class CollectionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "server exited 1"):
                 local.attempt(self.root, env, points[0], self.root, "00000-1")
         self.assertIn("192.0.2.1:45678", client.call_args.args[0])
+        command = client.call_args.args[0]
+        self.assertEqual(command[command.index("--payload") + 1], "8192")
         server.terminate.assert_called_once()
         self.assertTrue((self.root / "logs/00000-1-server.log").exists())
         self.assertFalse(list((self.root / "results").iterdir()))
@@ -92,46 +96,48 @@ class CollectionTests(unittest.TestCase):
     def test_asymmetric_smt_pair_and_framing(self):
         points = list(collect.plan(collect.settings({"connections": "2,16"}), HOSTS))
         for p in points:
+            if p["transport"] != "tcp":
+                self.assertEqual(p["api_version"], "v3")
+            else:
+                self.assertNotIn("api_version", p)
             self.assertIn(p["connections"], (2, 16))
-            if p["mode"].endswith(("-busy", "-park")):
-                self.assertEqual((p["threads"], p["transport"], p["payload"]), (4, "read-ring", 64))
-            elif p["transport"] != "tcp":
-                self.assertEqual(p["threads"], 8)
+            self.assertEqual(p["threads"], 8)
             if p["mode"].startswith(("rh1", "tcp1")):
                 self.assertEqual(p["in_flight"], 1)
             if p["payload"] == 8192 and "ring" in p["transport"]:
-                self.assertEqual(p["ring_max_msg"], 8192 if p["mode"] == "echo" else 9216)
-        self.assertEqual({p["threads"] for p in points if p["mode"] == "tcp1"}, {4, 8})
+                self.assertEqual(p["ring_max_msg"], 8192 if p["mode"] == "stream-echo" else 9216)
         self.assertEqual({p["mode"] for p in points if p["transport"] == "read-ring"},
-                         {"echo", "echo-park", "echo-busy", "rh2", "rh1", "rh1-busy", "rh1-park"})
+                         {"stream-echo", "rh2", "rh1"})
 
-    def test_stream_api_pairs_keep_same_load_and_single_tcp_reference(self):
-        cfg = collect.settings(dict(api_versions="v1,v3", connections=2, in_flight=4,
+    def test_only_v3_streams_and_single_tcp_reference(self):
+        cfg = collect.settings(dict(api_versions="v3", connections=2, in_flight=4,
                                     payload=64, transports="credit-ring,tcp"))
-        self.assertFalse(cfg["adaptive"])
         points = list(collect.plan(cfg, HOSTS))
-        self.assertEqual(len(points), 9)
+        self.assertEqual(len(points), 6)
         for i, mode in enumerate(("stream-echo", "rh2", "rh1")):
-            v1, v3, tcp = points[i*3:i*3+3]
-            self.assertEqual((v1["mode"], v1["api_version"], v1["ring_queue_depth"]), (mode, "v1", 7))
-            self.assertEqual(v3, dict(v1, api_version="v3"))
+            v3, tcp = points[i*2:i*2+2]
+            self.assertEqual((v3["mode"], v3["api_version"], v3["ring_queue_depth"]), (mode, "v3", 7))
             self.assertNotIn("api_version", tcp)
             self.assertEqual(tcp["transport"], "tcp")
-        for invalid in ({"api_versions": "v2"}, {"completion": True}, {"adaptive": True},
+        for invalid in ({"api_versions": "v1"}, {"api_versions": "v1,v3"}, {"completion": True},
                         {"ring_queue_depth": 8}):
             with self.assertRaises(ValueError):
-                collect.settings({"api_versions": "v1,v3", **invalid})
+                collect.settings(invalid)
 
-    def test_versioned_results_are_checked_and_compared_per_load(self):
-        args = Mock(output=self.root, inventory="test", options=[
-            "profile=smoke", "scenarios=echo", "connections=1,2", "api_versions=v1,v3",
-            "transports=send-recv", "repeats=3", "commit=test"])
+    def test_archived_versioned_results_are_checked_and_compared_per_load(self):
+        directory = self.root
+        _, current = local.plan(dict(transport="send-recv", connections="1,2"))
+        points = [dict(p, api_version=v) for p in current for v in ("v1", "v3")]
+        settings = dict(api_versions=["v1", "v3"], repeats=3)
+        collect.save(directory / "config.json", dict(settings=settings, points=points,
+                     commit="test", command="archived", date="2026-12-19"))
+        collect.save(directory / "status.json", {"skipped": []})
         rates = iter([100, 2000, 100, 120, 120, 120, 200, 200, 200, 100, 100, 100])
-        with patch.object(collect, "discover", return_value=HOSTS), \
-                patch.object(collect.run_matrix, "ansible_launcher",
-                             return_value=lambda args: emit(args, rate=next(rates))):
-            collect.collect(args)
-        directory = next(self.root.glob("*/*/config.json")).parent
+        for index, point in enumerate(points):
+            for repeat in range(1, 4):
+                collect.launch(lambda args: emit(args, rate=next(rates)), point, directory)
+                (directory / "bench-test.json").replace(directory / "results" / f"{index:05d}-{repeat}.json")
+        collect.report(directory)
         report = (directory / "report.md").read_text()
         self.assertIn("+20.0%", report)
         self.assertIn("-50.0%", report)
@@ -151,7 +157,7 @@ class CollectionTests(unittest.TestCase):
                          {(1, 1), (1, 4), (3, 1), (3, 4)})
         self.assertFalse(cfg["adaptive"])
         for bad in ({"repeats": 0}, {"typo": "x"}, {"transports": "invalid"},
-                    {"reboot": "yes"}, {"payload": 8192, "ring_max_msg": 1500}):
+                    {"reboot": "yes"}, {"payload": 8192, "ring_max_msg": 16385}):
             with self.assertRaises(ValueError):
                 list(collect.plan(collect.settings(bad), HOSTS))
 
@@ -169,8 +175,8 @@ class CollectionTests(unittest.TestCase):
 
     def test_legacy_matrices_preserve_order_controls_and_failure_status(self):
         args = Mock(legacy="bench", inventory="hosts", output=self.root,
-                    options=["rh2 rh3 tcp", "read-ring send-recv", "2", "3", "64",
-                             "false", "15", "false", "4"])
+                    options=["rh2 stream-echo tcp", "read-ring send-recv", "2", "3", "64",
+                             "15", "false", "4"])
         launcher = Mock(side_effect=[1, 0, 0, 0, 0])
         with patch.object(collect.run_matrix, "ansible_launcher", return_value=launcher), \
                 patch.object(collect.time, "sleep") as sleep:
@@ -179,18 +185,19 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(sleep.call_count, 4)
         cases = [json.loads(call.args[0][0]) for call in launcher.call_args_list]
         self.assertEqual([(p["bench_mode"], p["bench_transport"]) for p in cases],
-                         [("rh2", "read-ring"), ("rh2", "send-recv"), ("rh3", "read-ring"),
-                          ("rh3", "send-recv"), ("tcp", "tcp")])
+                         [("rh2", "read-ring"), ("rh2", "send-recv"), ("stream-echo", "read-ring"),
+                          ("stream-echo", "send-recv"), ("tcp", "tcp")])
         self.assertEqual(cases[-1], dict(bench_out_dir=str(self.root), bench_mode="tcp",
                          bench_transport="tcp", bench_threads="2", bench_connections="2",
-                         bench_duration="3", bench_payload="64", bench_require_mw="false",
+                         bench_duration="3", bench_payload="64",
                          bench_in_flight="4"))
         echo = list(collect.legacy_points("echo", ["tcp read-ring", "1 4", "1", "3",
-                                                   "64", "true", "0", "false", "128"]))
+                                                   "64", "0", "false", "128"]))
         self.assertEqual(len(echo), 4)
-        self.assertEqual(echo[-1], dict(mode="echo", transport="read-ring", in_flight="4",
+        self.assertEqual(echo[0]["mode"], "echo")
+        self.assertEqual(echo[-1], dict(mode="stream-echo", transport="read-ring", in_flight="4",
                          connections="1", threads="1", duration="3", payload="64",
-                         mw_fallback="true", ring_queue_depth="128"))
+                         ring_queue_depth="128"))
         shell = list(collect.legacy_points("shell", ["rh2", "read-ring", "1 4", "1 2", "5", "64"]))
         self.assertEqual([(p["connections"], p["threads"]) for p in shell],
                          [("1", "1"), ("1", "2"), ("4", "1"), ("4", "2")])

@@ -108,9 +108,9 @@ class TestRunSweep(unittest.TestCase):
             launcher=fail_on_credit_ring, run_id="r", now_fn=lambda: "t",
             commit="abc",
         )
-        # 6 echo paths at this coordinate; credit-ring fails, other 5 succeed.
-        self.assertEqual(summary["total"], 6)
-        self.assertEqual(summary["succeeded"], 5)
+        # Credit-ring fails, other three paths succeed.
+        self.assertEqual(summary["total"], 4)
+        self.assertEqual(summary["succeeded"], 3)
         self.assertEqual(summary["failed"], 1)
         self.assertIn("credit-ring", summary["failed_coordinates"][0]["coordinate"])
         # Summary persisted to disk.
@@ -139,7 +139,7 @@ class TestRunSweep(unittest.TestCase):
 
     def test_identity_filename_carries_mode_and_transport(self):
         coords = self._coords(conn_mults=[1], in_flights=[1], payloads=[64],
-                              path_labels=["read-ring (busy-poll)"])
+                              path_labels=["read-ring (arm-park)"])
         run_matrix.run_sweep(
             coords, results_dir=self.tmp, duration=10, warmup=3, vcpu=64,
             launcher=fake_launcher_ok, run_id="r", now_fn=lambda: "t", commit="c",
@@ -148,8 +148,7 @@ class TestRunSweep(unittest.TestCase):
                    if f.endswith(".json") and not f.endswith(".meta.json")
                    and not f.startswith("run-summary")]
         self.assertEqual(len(results), 1)
-        # echo-busy mode + read-ring transport both present in the identity name.
-        self.assertIn("echo-busy", results[0])
+        self.assertIn("echo", results[0])
         self.assertIn("read-ring", results[0])
 
     def test_duplicate_filters_deduped(self):

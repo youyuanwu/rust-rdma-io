@@ -6,6 +6,9 @@ matrix, and regime detail page follows it, so each `<env>/` tree links here rath
 than restating it. Read this before adding results, adding an environment, or
 reading the [scoreboard](azure-mana-rocev2/scoreboard.md).
 
+The pinned v1 busy-poll and park modes below are historical results only.
+Do not schedule them for new collections or count them as missing coverage.
+
 Shared context lives one level up: [strategy](strategy.md) (what/why compared) ·
 [methodology](methodology.md) (how runs execute) · [metrics](metrics.md) (metric
 definitions) · [scenarios](scenarios/) (echo / grpc / h1).

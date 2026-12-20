@@ -1,4 +1,4 @@
-"""Run matched v1/v3 stream echo on one Linux host using RXE."""
+"""Run v3 stream echo on one Linux host using RXE."""
 
 import argparse
 import json
@@ -59,7 +59,7 @@ def plan(options):
                                 "in_flight", "ring_max_msg", "ring_queue_depth"}
     if unknown:
         raise ValueError(f"unknown local options: {unknown}")
-    defaults = dict(profile="smoke", scenarios="echo", transports=transport, api_versions="v1,v3",
+    defaults = dict(profile="smoke", scenarios="echo", transports=transport, api_versions="v3",
                     threads=1, connections=1, in_flight=4, repeats=3, duration=5, warmup=2)
     cfg = collect.settings({**defaults, **options})
     if "tcp" in cfg["transports"]:
@@ -68,10 +68,10 @@ def plan(options):
 
 
 def listening(server, log, ip):
-    # Let RDMA CM allocate the port. v1 prints Some(addr), v3 prints addr.
+    # Let RDMA CM allocate the port.
     deadline = time.monotonic() + 10
     while server.poll() is None:
-        match = re.search(r"server listening on (?:Some\()?(" + re.escape(ip) + r":\d+)\)? ",
+        match = re.search(r"v3 server listening on (" + re.escape(ip) + r":\d+) ",
                           log.read_text())
         if match:
             return match[1]
@@ -83,7 +83,7 @@ def listening(server, log, ip):
 
 def attempt(binaries, env, point, directory, name):
     common = []
-    for key in ("mode", "api_version", "transport", "threads", "connections", "in_flight",
+    for key in ("mode", "api_version", "transport", "threads", "connections", "in_flight", "payload",
                 "ring_max_msg", "ring_queue_depth"):
         if key in point:
             common.extend(["--" + key.replace("_", "-"), str(point[key])])
@@ -100,7 +100,7 @@ def attempt(binaries, env, point, directory, name):
             with raw.open("w") as output, client_log.open("w") as errors:
                 subprocess.run(["taskset", "-c", str(env["client_cpu"]),
                                 binaries / "rdma-bench-client", "--connect", addr, *common,
-                                "--payload", str(point["payload"]), "--report", "json",
+                                "--report", "json",
                                 "--warmup", str(point["warmup"]), "--duration", str(point["duration"])],
                                stdout=output, stderr=errors, check=True,
                                timeout=point["warmup"] + point["duration"] + 30 + point["connections"])
@@ -169,13 +169,11 @@ def run(args):
     print(f"Collection: {directory}\n{env}", flush=True)
     name = "startup"
     try:
-        for first in range(0, len(points), 2):
+        for index, point in enumerate(points):
             for repeat in range(1, cfg["repeats"] + 1):
-                pair = (first, first + 1)
-                for index in pair if repeat % 2 else reversed(pair):
-                    name = f"{index:05d}-{repeat}"
-                    print(f"{name}: {points[index]}", flush=True)
-                    attempt(binaries, env, points[index], directory, name)
+                name = f"{index:05d}-{repeat}"
+                print(f"{name}: {point}", flush=True)
+                attempt(binaries, env, point, directory, name)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         collect.save(directory / "status.json", {"error": f"{name}: {str(exc) or 'interrupted'}"})
         raise

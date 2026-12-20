@@ -248,6 +248,34 @@ class TestReport(unittest.TestCase):
         sr = [ln for ln in out.splitlines() if ln.startswith("| `send-recv`")][0]
         self.assertTrue(sr.rstrip().endswith("`n/a` |"))  # errors cell is n/a, not 0
 
+    def test_archived_raw_echo_cannot_overwrite_stream_echo(self):
+        for mode in ("stream-echo", "echo"):
+            meta = _meta("echo", "send-recv", mode, "send-recv", 1, 64, 64, 64, 64)
+            meta["run_id"] = mode
+            self._write(mode, _result(mode, "send-recv", 64, 64, 64, 64), meta)
+        with self.assertRaisesRegex(ValueError, "cannot mix"):
+            report.load_records(self.tmp)
+        records = report.load_records(self.tmp, run_id="stream-echo")
+        self.assertEqual([r.mode for r in records], ["stream-echo"])
+
+    def test_stream_variants_cannot_overwrite_each_other(self):
+        for mode, scenario in (("rh1", "http1"), ("rh2", "grpc"), ("stream-echo", "echo")):
+            with self.subTest(mode=mode):
+                data = _result(mode, "send-recv", 64, 64, 1, 64)
+                meta = _meta(scenario, "send-recv", mode, "send-recv", 1, 64, 64, 1, 64)
+                self._write("current", dict(data, api_version="v3", completion_mode="fd"), meta)
+                self._write("baseline", _result("tcp", "tcp", 64, 64, 1, 64), meta)
+                for field, other in (
+                    ("api_version", dict(data, api_version="v1")),
+                    ("api_version", data),
+                    ("completion_mode", dict(data, api_version="v3", completion_mode="shared-fd")),
+                ):
+                    self._write("other", other, dict(meta, run_id="other"))
+                    with self.assertRaisesRegex(ValueError, field):
+                        report.load_records(self.tmp)
+                    selected = report.load_records(self.tmp, run_id="r1")
+                    self.assertEqual({r.mode for r in selected}, {mode, "tcp"})
+
     def test_run_id_scoping(self):
         # Two runs at the same coordinate; --run-id keeps them apart.
         self._write("a", _result("echo", "send-recv", 64, 64, 64, 64, rps=100.0),

@@ -181,8 +181,8 @@ returns `void`, discards that status and clears the QP pointer.
 | MANA | [Userspace CQ polling](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/providers/mana/cq.c#L715-L760) can generate [software flush completions](https://github.com/linux-rdma/rdma-core/blob/035047aa52f787fb981da5a1f040f6e6d7dbb688/providers/mana/cq.c#L502-L545). [Kernel RC destroy](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/hw/mana/qp.c#L859-L875) ignores the device destroy command's return code. |
 
 Do not carry forward the assumption in [`CmQueuePair`](../../../rdma-io/src/cm.rs#L569)
-that returning from CM destruction alone is sufficient, or the
-[busy driver's poll-budget fallback](../../../rdma-io/src/core_driver.rs#L301).
+that returning from CM destruction alone is sufficient. Exhausting a poll
+budget is not evidence that DMA has stopped either.
 Quarantining a QP number protects completion routing, not buffer memory.
 
 ## Remote access
