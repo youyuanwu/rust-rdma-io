@@ -2,6 +2,40 @@ use super::*;
 use rdma_io::v3::stream::{SendRecvConfig, SendRecvStream};
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_abort_handle_survives_handoff_without_retaining_the_stream() {
+    use rdma_io_tonic::Handoff;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        for released in [false, true] {
+            let (client, mut server) = tokio::try_join!(
+                SendRecvStream::connect(&handle, addr, SendRecvConfig::default()),
+                SendRecvStream::accept(&listener, SendRecvConfig::default()),
+            )
+            .unwrap();
+            let (mut adapter, drain) = Handoff::<SendRecvStream>::new(client);
+            let abort = adapter.abort_handle();
+            if released {
+                drop(adapter);
+                assert!(abort.abort());
+            } else {
+                assert!(abort.abort());
+                assert!(adapter.write_all(b"late").await.is_err());
+                assert!(server.read(&mut [0]).await.is_err());
+                drop(adapter);
+            }
+            assert!(drain.await.is_err());
+            assert!(!abort.abort());
+        }
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_stream_plain_send_wire_and_cancellation() {
     use futures_util::FutureExt;
     use rdma_io::v3::{RecvEvent, op};

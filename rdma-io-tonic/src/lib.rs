@@ -1,9 +1,10 @@
 //! Tonic gRPC over caller-driven `rdma_io::v3` byte streams.
 //!
 //! Run the driver throughout the lifetime of the server or channel. Each
-//! factory opens one connection, including on reconnect. For either ring,
-//! drive the returned protocol future independently and check its result.
-//! The adapters never spawn tasks.
+//! factory opens one connection, including on reconnect. For graceful
+//! transport shutdown, use [`Handoff`] and drive its future independently.
+//! Check its result before stopping the driver. The adapters never spawn
+//! tasks. Without handoff, dropping an unfinished stream is abortive.
 //!
 //! ```no_run
 //! use std::sync::Arc;

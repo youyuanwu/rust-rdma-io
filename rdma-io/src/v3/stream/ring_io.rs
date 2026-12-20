@@ -108,6 +108,12 @@ pub(super) struct Shared<T> {
     pub progress: AtomicWaker,
 }
 
+impl<T: Send> super::AbortTarget for Shared<T> {
+    fn abort(&self) {
+        self.abort();
+    }
+}
+
 impl<T> Shared<T> {
     pub fn new(
         qp: QueuePair,

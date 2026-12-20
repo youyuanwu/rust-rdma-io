@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 
 use rdma_io::v3::stream::{
     CreditRingProgress, CreditRingStream, ReadRingProgress, ReadRingStream, SendRecvStream,
+    StreamAbort,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::oneshot;
@@ -40,6 +41,15 @@ macro_rules! posted_stream {
                 }
             }
         }
+
+        impl From<Handoff<$stream>> for TokioRdmaStream<Handoff<$stream>> {
+            fn from(mut inner: Handoff<$stream>) -> Self {
+                Self {
+                    peer_addr: inner.inner().peer_addr(),
+                    inner,
+                }
+            }
+        }
     };
 }
 
@@ -52,17 +62,24 @@ posted_stream!(CreditRingStream);
 /// spent waiting for the adapter. No task is spawned on drop.
 pub struct Handoff<S> {
     owned: Option<(S, oneshot::Sender<S>)>,
+    abort: StreamAbort,
 }
 
 impl<S> Handoff<S> {
-    fn reserve(stream: S) -> (Self, oneshot::Receiver<S>) {
+    fn reserve(stream: S, abort: StreamAbort) -> (Self, oneshot::Receiver<S>) {
         let (tx, rx) = oneshot::channel();
         (
             Self {
                 owned: Some((stream, tx)),
+                abort,
             },
             rx,
         )
+    }
+
+    /// Abort before or after adapter release, without keeping the QP alive.
+    pub fn abort_handle(&self) -> StreamAbort {
+        self.abort.clone()
     }
 
     fn inner(&mut self) -> &mut S {
@@ -72,9 +89,10 @@ impl<S> Handoff<S> {
 
 impl<S> Drop for Handoff<S> {
     fn drop(&mut self) {
-        if let Some((stream, tx)) = self.owned.take() {
-            // A cancelled receiver returns the stream for ordinary abortive drop.
-            drop(tx.send(stream));
+        if let Some((stream, tx)) = self.owned.take()
+            && let Err(_stream) = tx.send(stream)
+        {
+            self.abort.abort();
         }
     }
 }
@@ -89,6 +107,19 @@ async fn drain<S: AsyncRead + AsyncWrite + Unpin>(rx: oneshot::Receiver<S>) -> r
     Ok(reader.unsplit(writer))
 }
 
+impl Handoff<SendRecvStream> {
+    /// Return the factory result and a caller-driven shutdown future. No
+    /// protocol work is required until the adapter releases the stream.
+    pub fn new(stream: SendRecvStream) -> (Self, impl Future<Output = rdma_io::Result<()>>) {
+        let abort = stream.abort_handle();
+        let (adapter, rx) = Self::reserve(stream, abort);
+        (adapter, async move {
+            drain(rx).await?.finish().await?;
+            Ok(())
+        })
+    }
+}
+
 macro_rules! supervised_ring {
     ($stream:ty, $progress:ty) => {
         impl Handoff<$stream> {
@@ -97,7 +128,8 @@ macro_rules! supervised_ring {
             pub fn new(
                 (stream, progress): ($stream, $progress),
             ) -> (Self, impl Future<Output = rdma_io::Result<()>>) {
-                let (adapter, rx) = Self::reserve(stream);
+                let abort = stream.abort_handle();
+                let (adapter, rx) = Self::reserve(stream, abort);
                 let task = async move {
                     let finish = async move {
                         drain(rx).await?.finish().await?;
@@ -107,15 +139,6 @@ macro_rules! supervised_ring {
                     Ok(())
                 };
                 (adapter, task)
-            }
-        }
-
-        impl From<Handoff<$stream>> for TokioRdmaStream<Handoff<$stream>> {
-            fn from(mut inner: Handoff<$stream>) -> Self {
-                Self {
-                    peer_addr: inner.inner().peer_addr(),
-                    inner,
-                }
             }
         }
     };

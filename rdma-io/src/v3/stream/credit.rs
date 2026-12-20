@@ -11,7 +11,7 @@ use futures_io::{AsyncRead, AsyncWrite};
 
 use super::ring::{CreditWindow, ReceiveRing, decode_credit_token, encode_credit_token};
 use super::ring_io::{Notifications, Shared, exchange, prepost};
-use super::{StreamRole, post_error};
+use super::{StreamAbort, StreamRole, post_error};
 use crate::v3::{
     DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths, RdmaBuf,
     RecvEvent, RegisteredBufPool, RegisteredWords, RemoteRegion, SharedRegisteredMemory, Submitted,
@@ -110,6 +110,11 @@ impl CreditRingStream {
     /// Request forced teardown without waiting for DMA retirement.
     pub fn abort(&self) {
         self.shared.abort();
+    }
+
+    /// Allow a supervisor to abort even while another task owns the stream.
+    pub fn abort_handle(&self) -> StreamAbort {
+        StreamAbort::new(&self.shared)
     }
 
     /// Remote address supplied by RDMA CM.

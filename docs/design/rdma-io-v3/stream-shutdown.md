@@ -4,9 +4,9 @@
 
 **Design for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99).**
 All three direct streams implement directional shutdown. The tonic
-[ring handoff](../../../rdma-io-tonic/README.md#ring-buffer-transports)
-drains released streams. Full owner supervision, deadline escalation
-and provider validation remain rollout work.
+[handoff](../../../rdma-io-tonic/README.md#supervised-shutdown) drains
+released streams. The benchmarks supervise owners, transport shutdown and
+driver lifetime. Provider and fault-injection validation remain rollout work.
 Upgrade both endpoints together. Keep `rdma_io::v3` and the three concrete
 streams. Implement shutdown in the streams using public QP operations.
 Use [read-only word publication](#ring-control-region) to cover two
@@ -443,14 +443,21 @@ stream without a handoff is abortive, not an implicit asynchronous close.
 Dropping the sole ring progress future early is also fatal. Keep the QP
 driver and both peers' protocol progress alive during the entire exchange.
 
-For HTTP/TLS the caller drives a supervisor concurrently. Before exposing
+For HTTP/TLS the caller drives a supervisor concurrently. The
+[benchmark supervisor](../../../tests/rdma-io-bench/src/streams.rs) uses
+one Tokio `JoinSet` entry per admitted transport, bounded by `--connections`.
+The task ID identifies the handoff; completed tasks are checked before
+admitting reconnects. The caller-owned task drives ring progress, if any,
+and watches for cancellation even before the adapter is dropped.
+Before exposing
 each adapter, including on reconnect, reserve a bounded entry with:
 
 - a unique connection ID and one preallocated handoff slot;
 - a cloneable **abort-only** handle targeting that connection, usable
   before, during and after handoff. It cannot submit, read or hold the
   QP alive. Use a weak reference to **stream-owned** state holding a public
-  `QueuePair`. On upgrade, latch failure, wake I/O and call `qp.abort()`.
+  `QueuePair`. `stream.abort_handle()` and `handoff.abort_handle()` return
+  this capability. On upgrade, latch failure, wake I/O and call `qp.abort()`.
   No private driver reference is needed. Failure to upgrade is not evidence
   of successful retirement;
 - separate upper-layer and transport outcomes, plus cancellation and
@@ -498,14 +505,23 @@ and concurrently collect their results, handoffs and protocol results.
 Never wait for all owners to exit before servicing handoffs. Release a
 reservation only when its required results have been accounted for.
 Then request driver shutdown and check its join and return value. The
-[benchmark](../../../tests/rdma-io-bench/src/streams.rs) joins ring handoffs
-and progress before successful driver shutdown.
+[benchmark](../../../tests/rdma-io-bench/src/streams.rs) joins handoffs
+and any ring progress before successful driver shutdown.
 Each endpoint reports its own workload, transport and driver outcomes.
 The [benchmark runner](../../../tests/e2e/playbooks/bench_run.yml), not
 either stream, requires success from both endpoints before publishing
 the result. A missing endpoint result fails the run.
 
 ## Deadlines and escalation
+
+The benchmark bounds client setup across all attempts to 15 seconds plus
+one second per configured connection. Only RDMA setup is retried. Once
+connected, the client sets one deadline for warmup, measurement and four
+seconds of shutdown. The server starts its four-second budget at the stop
+signal, not on return from HTTP shutdown. Owner joins, handoffs, retirement
+and graceful driver exit share the remaining time. On failure the benchmark
+signals the per-stream aborts, allows one second for cleanup and escalates
+to driver-wide abort, still awaiting the driver result.
 
 1. Bound setup and graceful shutdown with caller-owned absolute deadlines.
    Include active owners that have not handed off, marker waits, protocol
@@ -617,8 +633,9 @@ Follow-up probes on the same baseline found:
    drop and withhold a terminal CQE. Verify owner cancellation, driver-wide
    escalation, quarantine and no successful report. Exercise all three
    completion modes on supported providers.
-7. Replace the [coordinated tonic fixture](../../../rdma-io-tests/tests/tonic_common/mod.rs)
-   with independently closing peers. Repeat the [MANA matrix](https://github.com/youyuanwu/rust-rdma-io/issues/99)
+7. Keep the [tonic fixture](../../../rdma-io-tests/tests/tonic_common/mod.rs)
+   on independent drivers and join handoffs before either driver stops.
+   Repeat the [MANA matrix](https://github.com/youyuanwu/rust-rdma-io/issues/99)
    without the retired API selector: HTTP/1.1 and gRPC, dedicated and shared
    FD, both rings and SEND/RECV. Require clean exits at **both** endpoints,
    zero request and protocol errors, successful retirement and no leaked

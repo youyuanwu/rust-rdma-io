@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use futures::future::BoxFuture;
 use futures_io::{AsyncRead, AsyncWrite};
 
-use super::{StreamRole, flushed, post_error};
+use super::{AbortTarget, StreamAbort, StreamRole, flushed, post_error};
 use crate::v3::{
     CloseReason, DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths,
     QueuePair, RdmaBuf, RdmaBufMut, RecvEvent, RegisteredBuf, RegisteredBufPool, Submitted, op,
@@ -95,6 +95,24 @@ enum Phase {
     Finished,
 }
 
+enum Outcome {
+    Aborted,
+    Finished,
+}
+
+struct Control {
+    qp: QueuePair,
+    outcome: OnceLock<Outcome>,
+}
+
+impl AbortTarget for Control {
+    fn abort(&self) {
+        if self.outcome.set(Outcome::Aborted).is_ok() {
+            self.qp.abort();
+        }
+    }
+}
+
 /// An ordered byte stream over plain RC SEND/RECV, with no wire framing.
 ///
 /// Keep the caller's v3 driver running. Writes post one SEND and may accept
@@ -104,7 +122,7 @@ enum Phase {
 /// Dropping an unfinished stream aborts it. Keep reading while writing on
 /// both peers: unread data eventually exhausts the bounded receive queues.
 pub struct SendRecvStream {
-    qp: QueuePair,
+    control: Arc<Control>,
     role: StreamRole,
     pool: RegisteredBufPool,
     sends: VecDeque<SendTicket>,
@@ -115,13 +133,12 @@ pub struct SendRecvStream {
     phase: Phase,
     closed: BoxFuture<'static, CloseReason>,
     retirement: Option<BoxFuture<'static, Result<()>>>,
-    failed: Cell<bool>,
 }
 
 impl SendRecvStream {
     /// Remote address supplied by RDMA CM.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
-        self.qp.peer_addr()
+        self.control.qp.peer_addr()
     }
 
     /// Connect with stream-owned receives posted before the handshake.
@@ -180,7 +197,10 @@ impl SendRecvStream {
             }
         };
         Ok(Self {
-            qp,
+            control: Arc::new(Control {
+                qp,
+                outcome: OnceLock::new(),
+            }),
             role,
             pool,
             sends: VecDeque::new(),
@@ -191,15 +211,21 @@ impl SendRecvStream {
             phase: Phase::Open,
             closed: Box::pin(async move { sender.closed().await }),
             retirement: Some(Box::pin(retirement)),
-            failed: Cell::new(false),
         })
     }
 
     /// Request forced teardown. This does not establish DMA retirement.
     pub fn abort(&self) {
-        if !matches!(self.phase, Phase::Finished) && !self.failed.replace(true) {
-            self.qp.abort();
-        }
+        self.control.abort();
+    }
+
+    /// Allow a supervisor to abort even while another task owns the stream.
+    pub fn abort_handle(&self) -> StreamAbort {
+        StreamAbort::new(&self.control)
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.control.outcome.get(), Some(Outcome::Aborted))
     }
 
     fn fail(&self, error: Error) -> io::Error {
@@ -217,16 +243,17 @@ impl SendRecvStream {
     }
 
     fn repost(&mut self, slot: RegisteredBuf) -> Result<()> {
-        if self.qp.close_reason().is_some() {
+        if self.control.qp.close_reason().is_some() {
             return Ok(());
         }
-        match self.qp.try_submit(op::Recv::new(slot)) {
+        match self.control.qp.try_submit(op::Recv::new(slot)) {
             Ok(ticket) => self.receives.push_back(ticket),
             Err(PostError::Rejected(Error::WouldBlock, op)) => {
                 self.repost = Some(op.into_inner());
             }
             // Still deliver successful messages queued before disconnect.
-            Err(PostError::Rejected(Error::ConnectionFault(_), _)) if self.qp.is_closing() => {}
+            Err(PostError::Rejected(Error::ConnectionFault(_), _))
+                if self.control.qp.is_closing() => {}
             Err(error) => return Err(post_error(error)),
         }
         Ok(())
@@ -279,7 +306,7 @@ impl SendRecvStream {
         if capacity == 0 || self.eof {
             return Poll::Ready(Ok(0));
         }
-        if self.failed.get() {
+        if self.failed() {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
         if self.partial.is_none() {
@@ -314,7 +341,7 @@ impl SendRecvStream {
     }
 
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.failed.get() {
+        if self.failed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         while let Some(ticket) = self.sends.front_mut() {
@@ -343,7 +370,7 @@ impl SendRecvStream {
         if bufs.iter().all(|buf| buf.is_empty()) {
             return Poll::Ready(Ok(0));
         }
-        if !matches!(self.phase, Phase::Open) || self.qp.close_reason().is_some() {
+        if !matches!(self.phase, Phase::Open) || self.control.qp.close_reason().is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let drained = self.poll_drain(cx)?.is_ready();
@@ -373,7 +400,7 @@ impl SendRecvStream {
         };
         let capacity = slot.capacity();
         let n = super::gather(&mut slot, bufs, capacity).map_err(|error| self.fail(error))?;
-        match self.qp.try_submit(op::Send::new(slot)) {
+        match self.control.qp.try_submit(op::Send::new(slot)) {
             Ok(ticket) => Poll::Ready(Ok((n, ticket))),
             Err(PostError::Rejected(Error::WouldBlock | Error::UncollectedResults, _)) => blocked(),
             Err(PostError::Rejected(error, _) | PostError::Fault(error)) => {
@@ -390,7 +417,7 @@ impl SendRecvStream {
     }
 
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.failed.get() {
+        if self.failed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if matches!(self.phase, Phase::Open) {
@@ -434,12 +461,12 @@ impl SendRecvStream {
             match self.role {
                 StreamRole::Connector => {
                     let buf = poll_fn(|cx| self.poll_required(cx)).await?;
-                    if buf.as_slice() != [DRAINED] || self.qp.is_closing() {
+                    if buf.as_slice() != [DRAINED] || self.control.qp.is_closing() {
                         return Err(
                             self.fail(Error::ConnectionFault("expected DRAINED before disconnect"))
                         );
                     }
-                    self.qp.request_close();
+                    self.control.qp.request_close();
                     self.phase = Phase::Closing;
                 }
                 StreamRole::Acceptor => {
@@ -473,10 +500,13 @@ impl SendRecvStream {
             StreamRole::Connector => CloseReason::LocalClose,
             StreamRole::Acceptor => CloseReason::PeerDisconnected,
         };
-        if self.qp.close_reason() != Some(expected) {
+        if self.control.qp.close_reason() != Some(expected) {
             return Poll::Ready(Err(
                 self.fail(Error::ConnectionFault("unexpected disconnect"))
             ));
+        }
+        if self.control.outcome.set(Outcome::Finished).is_err() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
         self.phase = Phase::Finished;
         Poll::Ready(Ok(()))
@@ -639,7 +669,7 @@ mod tests {
                 assert_eq!(byte, [b'a']);
 
                 // Hold the one free operation slot without posting a hardware WR.
-                let buf = RegisteredBuf::register(client.qp.pd(), vec![0]).unwrap();
+                let buf = RegisteredBuf::register(client.control.qp.pd(), vec![0]).unwrap();
                 let hold = registry
                     .try_register(op::Recv::new(buf))
                     .map_err(|(e, _)| e)

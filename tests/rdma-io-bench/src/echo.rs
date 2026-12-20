@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::common::{ClientOpts, connect_with_retry};
+use crate::common::ClientOpts;
 use crate::load::RateSchedule;
 use crate::metrics::spawn_resource_sampler;
 use crate::report::BenchResult;
@@ -359,26 +359,21 @@ async fn stream_client_conn(
 }
 
 /// Reads can split or coalesce writes; count only complete replies.
-pub async fn run_stream_client(
+pub(crate) async fn run_stream_client(
     connector: impl tonic_tls::Transport<Error = rdma_io::Error>,
     opts: &ClientOpts,
     transport: &str,
+    protocols: &crate::streams::Protocols,
 ) -> Result<BenchResult, Box<dyn std::error::Error>> {
     if opts.payload == 0 || opts.in_flight == 0 || opts.connections == 0 {
         return Err("stream-echo requires nonzero payload, in-flight and connections".into());
     }
     let uri = format!("http://{}", opts.connect).parse()?;
     let mut streams = Vec::with_capacity(opts.connections);
-    for i in 0..opts.connections {
-        streams.push(
-            connect_with_retry(
-                &format!("stream-echo conn {i}"),
-                Duration::from_secs(15),
-                || async { Ok(connector.connect(&uri).await?) },
-            )
-            .await?,
-        );
+    for _ in 0..opts.connections {
+        streams.push(connector.connect(&uri).await?);
     }
+    protocols.measuring(opts)?;
     let payload: Arc<[u8]> = vec![b'x'; opts.payload].into();
     let warmup = Instant::now() + Duration::from_secs(opts.warmup);
     let end = warmup + Duration::from_secs(opts.duration);
@@ -420,18 +415,16 @@ pub async fn run_stream_client(
 }
 
 /// Echo loop for one accepted byte stream: read bytes, write them back.
-pub(crate) async fn stream_echo_conn(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
+pub(crate) async fn stream_echo_conn(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+) -> std::io::Result<()> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        match stream.read(&mut buf).await {
-            Ok(0) => break, // peer closed
-            Ok(n) => {
-                if stream.write_all(&buf[..n]).await.is_err() {
-                    break;
-                }
-            }
-            Err(_) => break,
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
         }
+        stream.write_all(&buf[..n]).await?;
     }
 }
 
@@ -451,7 +444,7 @@ async fn stream_echo_pipelines_across_partial_reads_and_writes() {
     .await
     .unwrap();
     assert!(hist.len() > 4);
-    echo.await.unwrap();
+    echo.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -470,7 +463,7 @@ async fn open_loop_paces_requests_not_fragments() {
     .await
     .unwrap();
     assert_eq!(hist.len(), 1);
-    echo.await.unwrap();
+    echo.await.unwrap().unwrap();
 }
 
 /// Run the raw-TCP echo server: accept until `shutdown` resolves, spawning a
@@ -493,7 +486,11 @@ where
                 match res {
                     Ok((stream, _)) => {
                         let _ = stream.set_nodelay(true);
-                        tokio::spawn(stream_echo_conn(stream));
+                        tokio::spawn(async move {
+                            if let Err(error) = stream_echo_conn(stream).await {
+                                tracing::warn!(%error, "tcp echo connection failed");
+                            }
+                        });
                     }
                     Err(e) => tracing::warn!(error = %e, "tcp echo accept failed"),
                 }

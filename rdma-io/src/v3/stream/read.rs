@@ -11,7 +11,7 @@ use futures_io::{AsyncRead, AsyncWrite};
 
 use super::ring::{ReadWindow, ReceiveRing, decode_read_token, encode_read_token};
 use super::ring_io::{Notifications, Shared, exchange, prepost};
-use super::{StreamRole, post_error};
+use super::{StreamAbort, StreamRole, post_error};
 use crate::v3::{
     DriverHandle, Listener, PostError, PreparedQueuePair, QueueDepths, QueuePair, RdmaBuf,
     RegisteredBuf, RegisteredBufRanges, RegisteredWords, RemoteRegion, SharedRegisteredMemory,
@@ -137,6 +137,11 @@ impl ReadRingStream {
     /// Request forced teardown without waiting for DMA retirement.
     pub fn abort(&self) {
         self.shared.abort();
+    }
+
+    /// Allow a supervisor to abort even while another task owns the stream.
+    pub fn abort_handle(&self) -> StreamAbort {
+        StreamAbort::new(&self.shared)
     }
 
     /// Remote address supplied by RDMA CM.
