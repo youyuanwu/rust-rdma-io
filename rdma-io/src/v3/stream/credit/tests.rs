@@ -3,9 +3,64 @@ use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
 use crate::v3::op::private::Direction;
 use crate::v3::{CloseReason, CompletionMode, RdmaDriver, RegisteredBuf, TokioReactor};
 use crate::wc::WorkCompletion;
-use futures::{AsyncReadExt, FutureExt};
+use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
 use std::task::Waker;
 use std::time::Duration;
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn deferred_credit_cannot_hide_premature_drained() {
+    let device = require_rdma_device!(rxe);
+    let _guard = CM_REMOVAL.lock().await;
+    let (ctx, addr) = cm_fixture(&device);
+    for mode in CompletionMode::TEST_MODES {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, driver) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .completion_mode(mode)
+                .build(ctx.clone())
+                .unwrap();
+            let driver = tokio::spawn(driver.run());
+            let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+            let config = CreditRingConfig::default();
+            let ((mut stream, mut progress), (peer, peer_progress)) = tokio::try_join!(
+                CreditRingStream::connect(&handle, listener.local_addr(), config),
+                CreditRingStream::accept(&listener, config),
+            )
+            .unwrap();
+            stream.write_all(b"x").await.unwrap();
+            let qp = &peer.shared.qp;
+            let marker = |byte| RegisteredBuf::register(qp.pd(), vec![byte]).unwrap();
+            qp.send(marker(1)).await.0.unwrap();
+            let mut byte = [0];
+            tokio::select! {
+                n = stream.read(&mut byte) => assert_eq!(n.unwrap(), 0),
+                result = &mut progress => panic!("early exit: {result:?}"),
+            }
+            qp.send_with_imm((), 1).await.0.unwrap();
+            qp.send(marker(2)).await.0.unwrap();
+            assert!(stream.close().now_or_never().is_none());
+            // Resume the turn just after a confirmed WouldBlock on the credit
+            // repost, with DRAINED waiting behind it in the ordered RQ.
+            progress.notifications.defer_next_repost().await;
+            assert!(
+                progress
+                    .poll_sends(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(matches!(
+                progress.await,
+                Err(Error::ConnectionFault(
+                    "invalid or out-of-order ring marker"
+                ))
+            ));
+            assert!(peer_progress.await.is_err());
+            handle.shutdown();
+            driver.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?} deferred credit timed out"));
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Race {
@@ -30,7 +85,7 @@ async fn final_drain(race: Race) {
             let prepared = handle.prepare_connect(listener.local_addr(), QueueDepths::default()).await.unwrap();
             let submitter = prepared.0.submitter.upgrade().unwrap();
             let ((mut stream, mut progress), (peer, peer_progress)) = tokio::try_join!(
-                CreditRingStream::establish(prepared, config, config.validate().unwrap()),
+                CreditRingStream::establish(prepared, config, config.validate().unwrap(), StreamRole::Connector),
                 CreditRingStream::accept(&listener, config),
             ).unwrap();
             let qp = &peer.shared.qp;
@@ -68,14 +123,16 @@ async fn final_drain(race: Race) {
                     progress.credit = Some(posting.posted().unwrap());
                     submitter.dispatch(Direction::Send, wc).unwrap();
                     drop(submitter);
-                    assert!((&mut progress).now_or_never().is_none(), "credit flush ended progress");
-                    qp.close().await.unwrap();
                 }
             }
-            progress.await.unwrap();
-            peer_progress.await.unwrap();
+            let result = progress.await;
+            match race {
+                Race::RejectedWrite => assert!(result.is_err()),
+                Race::FlushedCredit => assert!(matches!(result, Err(Error::WorkCompletion { .. }))),
+            }
+            assert!(peer_progress.await.is_err());
             let mut tail = Vec::new();
-            stream.read_to_end(&mut tail).await.unwrap();
+            assert!(stream.read_to_end(&mut tail).await.is_err());
             assert_eq!(tail, match race {
                 Race::RejectedWrite => b"st".as_slice(),
                 Race::FlushedCredit => b"ast",
@@ -92,6 +149,6 @@ async fn rejected_write_preserves_final_receive() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
-async fn flushed_credit_waits_for_disconnect() {
+async fn flushed_credit_fails_progress_without_waiting_for_disconnect() {
     final_drain(Race::FlushedCredit).await;
 }

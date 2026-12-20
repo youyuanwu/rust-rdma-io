@@ -199,9 +199,15 @@ just bench-collect profile=smoke per_load=true transports=send-recv \
 ```
 
 - V3 uses a routed CM context, one FD completion driver per process and
-  separate protocol progress tasks for rings. A protocol error or task panic
-  cancels the benchmark. The v3 client checks for late failures during
-  shutdown before printing its report.
+  a supervised handoff per connection, including protocol progress for
+  rings. A failed owner, handoff, transport or driver fails the run. The
+  client checks for late failures before printing its report. Setup retries
+  are limited to the transport; an observed TLS error fails the run.
+  `tls_shutdown: "unobserved"` in `rh1` and `rh2` JSON means the framework
+  does not independently certify TLS shutdown. Tonic can also hide individual
+  server handshake failures. Require clean exits at **both** endpoints.
+  The [shutdown budget](../../docs/design/rdma-io-v3/stream-shutdown.md#deadlines-and-escalation)
+  includes adapters still held by HTTP or TLS.
   Bind the server to its RDMA IP.
   Client CPU measurements include all these tasks. The `rh2` tonic/TLS and
   `rh1` hyper/TLS workloads use the `rdma-io-tonic` adapter, which gives
@@ -214,7 +220,7 @@ just bench-collect profile=smoke per_load=true transports=send-recv \
   batching. When invoking the binaries directly, match `--completion-mode`,
   `--connections`, `--in-flight` and ring settings on both ends. Each shared
   CQ must fit the sum of its per-connection queue depths, including the extra
-  READ and token receive for read-ring. See [queue sizing](../../docs/design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues).
+  READ, token and FIN receive slots for read-ring. See [queue sizing](../../docs/design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues).
   V3 JSON records the effective `completion_mode`; an explicit selection also
   appends `-fd` or `-shared-fd` to result and log filenames.
   `bench-collect` uses dedicated FD.
@@ -227,11 +233,12 @@ just bench-collect profile=smoke per_load=true transports=send-recv \
   `--payload` on **both** `stream-echo` endpoints. The runners pass it to
   both automatically. Slots are `min(payload, 65536)` bytes for echo and
   64 KiB for `rh1` and `rh2`. There are `in_flight + 1` send slots and `max(8, 2 * in_flight)`
-  receive slots per endpoint. This leaves room for another burst before the
-  driver reposts consumed receives. V3 sizes both queues to the local pools.
+  receive data slots per endpoint, plus three receives on the connector
+  and two on the acceptor for shutdown and a deferred repost.
   Read-ring uses `max(16, 2 * in_flight)` by default. V3 credit-ring needs room
-  for both notification windows and a token, so the default and maximum
-  window is 7. The v1 `--require-mw`, HTTP/3 and raw RDMA echo paths were removed.
+  for both notification windows plus the token, FIN and DRAINED. The benchmark
+  default and maximum window of 7 uses 17 receives. The v1 `--require-mw`,
+  HTTP/3 and raw RDMA echo paths were removed.
 - On MANA try `transports=read-ring,credit-ring` with the same command. V3
   uses [CM READ limits](../../docs/design/rdma-io-v3/resources.md) and
   [acknowledged RESET](../../docs/design/rdma-io-v3/teardown.md#safe-public-reclamation)

@@ -20,20 +20,27 @@ fn doorbell(imm: u32) -> RecvEvent {
 fn setup_tokens_match_independent_wire_fixtures() {
     let ring =
         RemoteRegion::new(0x0807060504030201, 0xddccbbaa, 65536, RemoteAccess::Write).unwrap();
-    let head = RemoteRegion::new(0x1817161514131210, 0x44332211, 4, RemoteAccess::Read).unwrap();
+    let control = RemoteRegion::new(0x1817161514131210, 0x44332211, 8, RemoteAccess::Read).unwrap();
     let credit = [
-        1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 1, 0,
-    ];
-    let read = [
-        2, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0x10, 0x12, 0x13,
+        3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0x10, 0x12, 0x13,
         0x14, 0x15, 0x16, 0x17, 0x18, 0x11, 0x22, 0x33, 0x44,
     ];
-    assert_eq!(encode_credit_token(ring).unwrap(), credit);
-    assert_eq!(decode_credit_token(&credit).unwrap(), ring);
-    assert_eq!(encode_read_token(ring, head).unwrap(), read);
-    assert_eq!(decode_read_token(&read).unwrap(), (ring, head));
-    assert!(decode_credit_token(&read[..20]).is_err());
+    let mut read = credit;
+    read[0] = 4;
+    assert_eq!(encode_credit_token(ring, control).unwrap(), credit);
+    assert_eq!(decode_credit_token(&credit).unwrap(), (ring, control));
+    assert_eq!(encode_read_token(ring, control).unwrap(), read);
+    assert_eq!(decode_read_token(&read).unwrap(), (ring, control));
+    assert!(decode_credit_token(&read).is_err());
+    assert!(decode_read_token(&credit).is_err());
+    assert!(decode_credit_token(&credit[..20]).is_err());
     assert!(decode_read_token(&read[..31]).is_err());
+    for tag in [1, 2] {
+        let mut old = credit;
+        old[0] = tag;
+        assert!(decode_credit_token(&old).is_err());
+        assert!(decode_read_token(&old).is_err());
+    }
     for index in [1, 12, 20] {
         let mut malformed = read;
         malformed[index] += 1;
@@ -42,9 +49,34 @@ fn setup_tokens_match_independent_wire_fixtures() {
     let mut overflow = credit;
     overflow[4..12].fill(0xff);
     assert!(decode_credit_token(&overflow).is_err());
+    let mut overflow = read;
+    overflow[20..28].copy_from_slice(&(u64::MAX - 7).to_le_bytes());
+    assert!(decode_read_token(&overflow).is_err());
+    let mut same_key = credit;
+    same_key[28..32].copy_from_slice(&ring.rkey().to_le_bytes());
+    assert!(decode_credit_token(&same_key).is_err());
     let mut overlap = read;
-    overlap[20..28].copy_from_slice(&(ring.addr() + 3).to_le_bytes());
+    overlap[20..28].copy_from_slice(&(ring.addr() - 5).to_le_bytes());
     assert!(decode_read_token(&overlap).is_err());
+}
+
+#[test]
+fn ring_tokens_require_two_read_only_words_and_preserve_the_read_ring_gap() {
+    let ring = RemoteRegion::new(0x1000, 1, 1, RemoteAccess::Write).unwrap();
+    let control = |len, access| RemoteRegion::new(0x2000, 2, len, access).unwrap();
+    let valid = control(8, RemoteAccess::Read);
+    let mut token = encode_credit_token(ring, valid).unwrap();
+    assert_eq!(decode_credit_token(&token).unwrap(), (ring, valid));
+    assert!(encode_read_token(ring, valid).is_err());
+    token[0] = 4;
+    assert!(decode_read_token(&token).is_err());
+    for invalid in [
+        control(4, RemoteAccess::Read),
+        control(12, RemoteAccess::Read),
+        control(8, RemoteAccess::ReadWrite),
+    ] {
+        assert!(encode_credit_token(ring, invalid).is_err());
+    }
 }
 
 #[test]

@@ -554,6 +554,68 @@ async fn safe_v3_abort_during_export_drain() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_registered_words_independent_reads_and_retirement() {
+    use futures_util::FutureExt;
+    use rdma_io::Error;
+    use rdma_io::v3::{RegisteredWords, RemoteAccess};
+
+    run_v3_modes(require_v3_device!(), async |handle, progress| {
+        let (reader, owner) = explicit_pair(&handle).await;
+        assert!(matches!(
+            RegisteredWords::register(owner.pd(), &[]),
+            Err(Error::InvalidArg(_))
+        ));
+        let foreign = RegisteredWords::register(reader.pd(), &[0]).unwrap();
+        assert!(matches!(
+            owner.publish_words(foreign),
+            Err(Error::InvalidArg(_))
+        ));
+        let memory = RegisteredWords::register(owner.pd(), &[7, 0]).unwrap();
+        assert_eq!(owner.outstanding_exports(), 0);
+        let grant = owner.publish_words(memory).unwrap();
+        let remote = grant.descriptor();
+        assert_eq!(remote.access(), RemoteAccess::Read);
+        assert_eq!(remote.capacity(), 8);
+        assert!(matches!(grant.store(2, 1), Err(Error::InvalidArg(_))));
+
+        let sample = RegisteredBuf::register(reader.pd(), vec![0; 4]).unwrap();
+        let (read, sample) = reader.read(sample, remote, 0).await;
+        read.unwrap();
+        assert_eq!(sample.as_slice(), 7u32.to_ne_bytes());
+        grant.store(1, u32::MAX).unwrap();
+        grant.store(0, 42).unwrap();
+        let (read, sample) = reader.read(sample, remote, 4).await;
+        read.unwrap();
+        assert_eq!(sample.as_slice(), u32::MAX.to_ne_bytes());
+        let (read, sample) = reader.read(sample, remote, 0).await;
+        read.unwrap();
+        assert_eq!(sample.as_slice(), 42u32.to_ne_bytes());
+
+        let larger = RegisteredWords::register(owner.pd(), &[0; 128]).unwrap();
+        let other = owner.publish_words(larger).unwrap();
+        other.store(127, 99).unwrap();
+        let id = other.id();
+        let region = other.descriptor();
+        drop(other);
+        let (read, sample) = reader.read(sample, region, 127 * 4).await;
+        read.unwrap();
+        assert_eq!(sample.as_slice(), 99u32.to_ne_bytes());
+
+        owner.request_close();
+        assert!(grant.reclaim().now_or_never().is_none());
+        assert_eq!(owner.outstanding_exports(), 2);
+        owner.retired().await.unwrap();
+        grant.reclaim().await.unwrap();
+        owner.reclaim_words(id).await.unwrap();
+        assert_eq!(owner.outstanding_exports(), 0);
+        reader.retired().await.unwrap();
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_shared_heap_write_and_retirement() {
     use rdma_io::v3::{RemoteAccess, SharedRegisteredMemory};
 
@@ -607,6 +669,10 @@ async fn safe_v3_export_outlives_connection_and_driver() {
             let large = server.export(vec![0; 65536], RemoteAccess::Read).unwrap();
             assert!(matches!(
                 large.publish(),
+                Err(rdma_io::Error::InvalidArg(_))
+            ));
+            assert!(matches!(
+                rdma_io::v3::RegisteredWords::register(server.pd(), &[0; 16384]),
                 Err(rdma_io::Error::InvalidArg(_))
             ));
         }

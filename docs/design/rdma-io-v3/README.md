@@ -32,8 +32,10 @@ wire codecs and flow-control state. The Linux
 [credit-ring stream](transport-migration.md#credit-ring-stream) uses
 library-owned heap storage and caller-driven protocol progress.
 It requires immediate data and assumes [coherent external writes](ring-streams.md#receive-copy-boundary).
-The [read-ring stream](transport-migration.md#read-ring-stream) adds a
-separate aligned head registration and assumes untorn four-byte RDMA READs.
+Both rings publish a separate [eight-byte control region](transport-migration.md#wire-contract).
+The credit-ring connector and both [read-ring](transport-migration.md#read-ring-stream)
+endpoints require outbound READ capacity. Only the read ring samples the
+head during data transfer and assumes untorn four-byte RDMA READs.
 
 ## Library boundary
 
@@ -223,6 +225,7 @@ Verbs                post work           dispatch completions
 | [Typed submission](operations.md#typed-submission) | How can a caller post now and await the result later? |
 | [Operation ownership](operation-ownership.md) | How do the ticket and driver share an `Arc`-backed operation cell? |
 | [Shutdown and DMA reclamation](teardown.md#shutdown-api) | How do close, abort and last-handle drop affect in-flight work? |
+| [Stream shutdown](stream-shutdown.md) | How can a writer send EOF without interrupting the peer's final response or credit returns? |
 | [Protocol rewrites](transport-migration.md) | How do the three concrete streams implement standard I/O traits and preserve their wire formats? |
 | [Ring streams](ring-streams.md) | When may the peer reuse bytes, how do controls progress and what permits reclaiming a grant? |
 | [Registered buffers](registered-buffers.md) | How can applications encode, receive and forward data without staging copies? |
@@ -259,6 +262,9 @@ FD arming and recording-backend tests use a local RDMA device. The live
 loopback tests use RXE to post SEND and RECV, both with direct sweeps and
 with an externally spawned task in all modes. The latter also verifies that
 shutdown flushes an unmatched receive before the task exits.
+The SEND/RECV deferred-repost test uses SIW or RXE by default. It runs
+independent drivers, forces a repost to block on each role in turn, and
+requires the peer's last control SEND to complete before resuming the reader.
 `cargo test -p rdma-io-tests --test safe_api_tests safe_v3_`
 exercises the public CM handshake, preposted receives, echo, disconnect
 isolation and abort in all modes on SIW or RXE by default. Set

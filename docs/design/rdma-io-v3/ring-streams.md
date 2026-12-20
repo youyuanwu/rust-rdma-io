@@ -3,7 +3,9 @@
 [v3 overview](README.md) | [Wire contract](transport-migration.md#wire-contract) | [Teardown](teardown.md#remote-access)
 
 **Phase 7.4: [credit-ring](transport-migration.md#credit-ring-stream) and
-[read-ring](transport-migration.md#read-ring-stream) streams implemented on Linux, tested on RXE and MANA RoCE.**
+[read-ring](transport-migration.md#read-ring-stream) streams implemented on Linux.**
+The original streams were tested on RXE and MANA RoCE. The revised
+[setup tokens](transport-migration.md#wire-contract) have been tested on RXE.
 The read ring needs one additional guarantee: a coherent, untorn
 four-byte head read concurrent with a CPU update. Both streams use the
 same [copy-out boundary](#receive-copy-boundary): remotely writable bytes
@@ -12,9 +14,10 @@ are never borrowed as Rust payloads, even inside the library.
 `CreditRingStream` and `ReadRingStream` implement the standard byte-stream
 traits directly in `v3::stream`. They share [ring I/O](../../../rdma-io/src/v3/stream/ring_io.rs)
 and concrete range accounting, not a
-transport trait, dispatch enum or access to private driver state. Preserve
-the existing tokens, immediate words and head encoding exactly. There is
-no extra readiness, FIN or release message.
+transport trait, dispatch enum or access to private driver state. The shared
+token layout leaves immediate words and head encoding unchanged. The
+[shutdown controls](stream-shutdown.md#ring-finish-barrier) add no work
+requests during ordinary data transfer.
 
 **The [read-ring fast path](#read-ring-fast-path) is fixed for performance.**
 The rewrite changes ownership and completion handling, not the transfer
@@ -61,21 +64,23 @@ The third is a memory-safety obligation even if both queues are empty.
    write immediately after receiving our token. Keep tickets in post order.
    Managed message pools do not accept remote-write notifications.
 2. Check [effective QP limits](resources.md#capabilities-and-admission)
-   before publication. Require immediate data on this connection, and one
-   outbound READ credit for the read ring. Reject unsupported providers,
+   before publication. Require immediate data on this connection and one
+   outbound READ credit on the credit-ring connector and both read-ring
+   endpoints. Reject unsupported providers,
    including iWARP. Reserve at least one send WR and operation slot for
    control traffic beyond the data pipeline. Collect setup tickets before
    spending those slots on data.
-3. Publish a dedicated remote-write ring and, for the read ring only, a
-   separate remote-read head initialized to zero. Record each local grant
-   ID before sending its descriptor. Send exactly one token in each
+3. Publish a dedicated remote-write ring and a separate eight-byte
+   remote-read control region initialized to zero. The QP registry retains
+   both grants through retirement. Send exactly one 32-byte token in each
    direction. The caller [bounds setup](transport-migration.md#credit-ring-stream),
    including the wait for the peer token, with its runtime's timeout.
    Both token operations race `qp.closed()` so a terminal fault cannot
    leave setup waiting for a quarantined operation to return its buffer.
 4. Require an ordinary SEND of the exact token size, expected version and
    zero reserved bytes. Check address arithmetic, capacity `1..=65536`
-   (`2..=65536` for read ring), and the separate aligned four-byte head.
+   (`2..=65536` for read ring), four-byte control alignment, disjoint
+   address ranges and distinct keys.
    The read ring requires matching native byte order. Retain early
    notification tickets but do not interpret them before setup succeeds.
 
@@ -90,12 +95,13 @@ general be detected by these tokens.
 
 | Protocol | Notification receives needed at B, excluding token |
 |---|---|
-| Credit ring | `D_b >= W_ab + W_ba` |
-| Read ring | `D_b >= M_ab` |
+| Credit ring | `D_b >= W_ab + W_ba + 2` (FIN and DRAINED) |
+| Read ring | `D_b >= M_ab + 1` (FIN) |
 
 Apply the same rule with A and B exchanged. `1 + D` must fit the local
-receive queue and operation budget. For example, with 16 receive slots,
-four credits each way require nine slots including the token.
+receive queue and operation budget. Four credits each way require eleven
+slots including the token; seven each way require seventeen. Use
+`CreditRingConfig::queue_depths()` when reserving shared CQ capacity.
 
 **Why the sum:** A data notification occupies a B slot until B reposts it.
 B must repost before advertising its release. A credit notification from A
@@ -189,7 +195,8 @@ Retain the existing [write admission and heartbeat](https://github.com/youyuanwu
 [proactive refresh](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs#L1498) and
 [early doorbell repost](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs#L1680).
 The 32-byte token advertises the writable payload ring and separate
-read-only head. Only the sender reads the head; it never reads payloads.
+read-only control region. The sender reads only the four-byte head at
+offset zero, never the second word or payloads during data transfer.
 
 1. Gather application bytes directly into the registered send ring. Use
    the cached peer head `H` and remote write tail `T` to compute
@@ -261,18 +268,18 @@ stop polling reads under write pressure.
   tracking budget. A stalled reader can stop data
   intentionally, but cannot prevent control processing. No finite ring
   guarantees completion of two unlimited write-only workloads.
-- Dropping progress aborts the QP and wakes I/O waiters with failure.
-  On closure, preserve validated unread data and account for final receive
-  tickets. Do not infer EOF merely from `closed()` or one flushed WR.
-  Both protocols wait for `retired()` and drain the ordered tickets
-  before publishing EOF. Final records without a replacement receive remain
-  readable but never return capacity. The stream retains the grant
-  until drop; after retirement the registry releases unclaimed storage.
+- Dropping unfinished progress aborts the QP and wakes I/O waiters with
+  failure. Peer FIN, not disconnect, ends reads after the preceding bytes.
+  Progress stops reposts on the final inbound marker and completes the
+  [finish barrier](stream-shutdown.md#ring-finish-barrier) independently of
+  application reads. It checks the close reason, retirement and remaining
+  receive tickets. Validated bytes remain readable through the retained
+  grant even after retirement.
 - If shutdown closes admission during a write, roll back the rejected
   record and report `BrokenPipe` without discarding unread data. An
-  ambiguous post remains fatal. A flushed credit SEND or head READ leaves
-  the disconnect classification to the driver, even when the control
-  flush precedes all receive flushes and the CM event.
+  ambiguous post remains fatal. A flushed credit SEND or head READ fails
+  progress, even if the CM event indicates ordinary disconnect. Only unused
+  receive slots may flush on a successful shutdown.
 
 ## Safety and release gates
 
@@ -372,8 +379,10 @@ atomicity on other systems.
 
 ### Head publication and grant release
 
-**Head publication.** `qp.publish_u32(0)` registers a separate aligned
-`AtomicU32` for remote READ only. A release store orders local consumption
+**Head publication.** `RegisteredWords::register(prepared.pd(), &[0, 0])`
+registers the two aligned control words. After establishment,
+`qp.publish_words(control)` grants remote READ only. A release store at
+word index zero leaves the second word untouched and orders local consumption
 before the update but does not establish a portable atomicity contract
 with an RNIC. Like the original read ring, selecting this protocol assumes
 coherent, untorn native-endian reads. There is no verbs capability bit for
@@ -381,8 +390,8 @@ this. Prefix validation detects some bad samples, not a torn value that
 happens to equal a valid boundary. Such a sample could allow premature
 reuse and corrupt data. RXE tests do not qualify a hardware provider.
 
-**Whole-grant release.** The existing wire formats have no final release
-acknowledgement. Neither credits nor a head update retires the peer's key.
+**Whole-grant release.** Neither READY, credits nor a head update retires
+the peer's key.
 Even an external release acknowledgement can coordinate shutdown but cannot
 authorize reuse. Require the [core reclamation contract](teardown.md#safe-public-reclamation):
 exclude future accesses, confirm earlier accesses ended, drain local users

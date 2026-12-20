@@ -1,4 +1,4 @@
-//! Version-2 read ring. Only the consumed head is fetched by RDMA READ.
+//! Read ring. Only the consumed head is fetched by RDMA READ during data transfer.
 #![forbid(unsafe_code)]
 
 use std::io::{self, IoSlice};
@@ -10,10 +10,12 @@ use std::task::{Context, Poll, ready};
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::ring::{ReadWindow, ReceiveRing, decode_read_token, encode_read_token};
-use super::ring_io::{Notifications, Shared, Status, exchange, flushed, post_error, prepost};
+use super::ring_io::{Notifications, Shared, exchange, prepost};
+use super::{StreamAbort, StreamRole, post_error};
 use crate::v3::{
     DriverHandle, Listener, PostError, PreparedQueuePair, QueueDepths, QueuePair, RdmaBuf,
-    RegisteredBuf, RegisteredBufRanges, RemoteRegion, SharedRegisteredMemory, Submitted, op,
+    RegisteredBuf, RegisteredBufRanges, RegisteredWords, RemoteRegion, SharedRegisteredMemory,
+    Submitted, op,
 };
 use crate::{Error, Result};
 
@@ -23,7 +25,7 @@ mod tests;
 /// Match each outbound pipeline to the peer's inbound pipeline out of band.
 /// The threshold reserves peer bytes in addition to the one-byte gap.
 /// Each pipeline defaults to 43 entries (65,536 / 1,500). Setup requests
-/// one extra send slot for a head READ and one extra receive for the token.
+/// one extra send slot for a head READ and two receives for the token and FIN.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadRingConfig {
     pub ring_capacity: usize,
@@ -50,7 +52,7 @@ impl ReadRingConfig {
         if !(1..=65535).contains(&self.max_message_size)
             || self.min_free_threshold >= 65535
             || !(3..i32::MAX as usize).contains(&self.send_pipeline)
-            || !(3..i32::MAX as usize).contains(&self.recv_pipeline)
+            || !(3..=i32::MAX as usize - 2).contains(&self.recv_pipeline)
         {
             return Err(Error::InvalidArg("invalid read-ring configuration".into()));
         }
@@ -58,17 +60,16 @@ impl ReadRingConfig {
     }
 
     fn depths(self) -> QueueDepths {
-        // Validation leaves room for the heartbeat READ and the token RECV.
         QueueDepths {
             send: self.send_pipeline as u32 + 1,
-            recv: self.recv_pipeline as u32 + 1,
+            recv: self.recv_pipeline as u32 + 2,
         }
     }
 }
 
 struct Sender {
     window: ReadWindow,
-    remote_head: RemoteRegion,
+    remote_control: RemoteRegion,
     sample: Option<RegisteredBuf>,
     read: Option<Submitted<op::Read<RegisteredBuf>>>,
 }
@@ -84,7 +85,7 @@ impl Sender {
             .sample
             .take()
             .ok_or(Error::ConnectionFault("missing head READ buffer"))?;
-        match qp.try_submit(op::Read::new(sample, self.remote_head, 0)) {
+        match qp.try_submit(op::Read::new(sample, self.remote_control, 0)) {
             Ok(ticket) => {
                 self.read = Some(ticket);
                 self.window.head_read_posted()
@@ -104,6 +105,8 @@ impl Sender {
 
 /// Full-duplex pipelined WRITE_WITH_IMM stream. Drive [`ReadRingProgress`]
 /// independently of application I/O, alongside the core driver.
+/// Close ends writes only. Read through EOF and call [`Self::finish`] on
+/// both endpoints under a caller-supplied deadline.
 ///
 /// Requires the Linux DMA assumptions of [`SharedRegisteredMemory`], matching
 /// native byte order and coherent, untorn aligned four-byte remote READs
@@ -114,7 +117,6 @@ pub struct ReadRingStream {
     remote: RemoteRegion,
     send_ring: RegisteredBufRanges,
     max_message_size: usize,
-    closing: bool,
 }
 
 /// Collects data and head completions and replenishes notification receives.
@@ -127,6 +129,21 @@ pub struct ReadRingProgress {
 }
 
 impl ReadRingStream {
+    /// After read EOF, complete write shutdown and wait for local retirement.
+    pub async fn finish(&mut self) -> io::Result<()> {
+        self.shared.finish().await
+    }
+
+    /// Request forced teardown without waiting for DMA retirement.
+    pub fn abort(&self) {
+        self.shared.abort();
+    }
+
+    /// Allow a supervisor to abort even while another task owns the stream.
+    pub fn abort_handle(&self) -> StreamAbort {
+        StreamAbort::new(&self.shared)
+    }
+
     /// Remote address supplied by RDMA CM.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.shared.qp.peer_addr()
@@ -140,7 +157,7 @@ impl ReadRingStream {
     ) -> Result<(Self, ReadRingProgress)> {
         let rx = config.validate()?;
         let prepared = driver.prepare_connect(addr, config.depths()).await?;
-        Self::establish(prepared, config, rx).await
+        Self::establish(prepared, config, rx, StreamRole::Connector).await
     }
 
     /// Accept and exchange tokens. A caller deadline includes the listener wait.
@@ -150,17 +167,18 @@ impl ReadRingStream {
     ) -> Result<(Self, ReadRingProgress)> {
         let rx = config.validate()?;
         let prepared = listener.prepare_accept(config.depths()).await?;
-        Self::establish(prepared, config, rx).await
+        Self::establish(prepared, config, rx, StreamRole::Acceptor).await
     }
 
     async fn establish(
         prepared: PreparedQueuePair,
         config: ReadRingConfig,
         rx: ReceiveRing,
+        role: StreamRole,
     ) -> Result<(Self, ReadRingProgress)> {
         let caps = prepared.capabilities()?;
         if !caps.immediate_data
-            || config.recv_pipeline >= caps.recv_capacity
+            || config.recv_pipeline + 2 > caps.recv_capacity
             || config.send_pipeline >= caps.send_capacity
         {
             return Err(Error::InvalidArg(
@@ -168,8 +186,9 @@ impl ReadRingStream {
             ));
         }
         let memory = SharedRegisteredMemory::register(prepared.pd(), config.ring_capacity)?;
+        let control = RegisteredWords::register(prepared.pd(), &[0, 0])?;
         let sample = RegisteredBuf::register(prepared.pd(), vec![0; 4])?;
-        let (token, receives) = prepost(&prepared, config.recv_pipeline, 32)?;
+        let (token, receives) = prepost(&prepared, config.recv_pipeline + 1)?;
         let qp = prepared.establish().await?;
         if qp.capabilities()?.read_capacity == 0 {
             return Err(Error::InvalidArg(
@@ -177,29 +196,28 @@ impl ReadRingStream {
             ));
         }
         let grant = qp.publish_shared(memory)?;
-        let head = qp.publish_u32(0)?;
-        let bytes = encode_read_token(grant.descriptor(), head.descriptor())?;
+        let control = qp.publish_words(control)?;
+        let bytes = encode_read_token(grant.descriptor(), control.descriptor())?;
         let token = exchange(&qp, token, bytes).await?;
-        let (remote, remote_head) = decode_read_token(token.as_slice())?;
+        let (remote, remote_control) = decode_read_token(token.as_slice())?;
         let tx = Sender {
             window: ReadWindow::new(
                 remote.capacity(),
                 config.send_pipeline,
                 config.min_free_threshold,
             )?,
-            remote_head,
+            remote_control,
             sample: Some(sample),
             read: None,
         };
         let send_ring = RegisteredBufRanges::new(qp.pd(), remote.capacity())?;
-        let notifications = Notifications::new(&qp, receives);
-        let shared = Shared::new(qp, grant, Some(head), tx, rx, config.send_pipeline);
+        let notifications = Notifications::new(&qp, receives, role, remote_control, token);
+        let shared = Shared::new(qp, grant, control, false, tx, rx, config.send_pipeline);
         let stream = Self {
             shared: shared.clone(),
             remote,
             send_ring,
             max_message_size: config.max_message_size,
-            closing: false,
         };
         Ok((
             stream,
@@ -221,7 +239,7 @@ impl ReadRingStream {
         }
         let shared = &self.shared;
         shared.writer.register(cx.waker());
-        if self.closing || shared.qp.is_closing() {
+        if shared.qp.is_closing() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let (mut tx, writes) = ready!(shared.begin_post(cx))?;
@@ -246,7 +264,7 @@ impl ReadRingStream {
                 // The data WR already owns this prefix. Reporting a failed
                 // write could cause the caller to send the same bytes twice.
                 tracing::error!(%error, accepted, "head READ failed after accepted WRITE");
-                shared.finish(Status::Failed);
+                shared.abort();
             } else {
                 result = Err(error);
             }
@@ -259,6 +277,7 @@ impl ReadRingProgress {
     fn poll_head(&self, cx: &mut Context<'_>) -> Result<bool> {
         let shared = &self.shared;
         let mut state = shared.state.lock().unwrap();
+        let sealed = state.sealed;
         let Some(tx) = &mut state.tx else {
             state.waiting_for_tx = true;
             return Ok(false);
@@ -268,16 +287,14 @@ impl ReadRingProgress {
                 return Ok(false);
             };
             tx.read = None;
-            if !(flushed(&result) && shared.qp.is_closing()) {
-                result?;
-                tx.window
-                    .on_head(sample.as_slice().try_into().expect("four-byte READ"))?;
-            }
+            result?;
+            tx.window
+                .on_head(sample.as_slice().try_into().expect("four-byte READ"))?;
             tx.sample = Some(sample);
             drop(state);
             // Unchanged samples also drive heartbeat retries.
             shared.writer.wake();
-        } else if tx.window.needs_head_read() && !shared.qp.is_closing() {
+        } else if !sealed && tx.window.needs_head_read() && !shared.qp.is_closing() {
             let mut tx = state.tx.take().unwrap();
             drop(state);
             let result = tx.refresh(&shared.qp);
@@ -291,16 +308,25 @@ impl ReadRingProgress {
 
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let shared = &self.shared;
-        self.notifications.start(shared, cx)?;
-        self.notifications
-            .drain(&shared.qp, cx, |event, reposted| {
-                shared.on_write(event, reposted)?;
-                Ok(true)
-            })?;
-        if self.poll_head(cx)? && self.notifications.drained(shared) {
-            return Poll::Ready(Ok(()));
+        ready!(
+            self.notifications
+                .poll_receives(shared, cx, |event, reposted| {
+                    shared.on_write(event, reposted)?;
+                    Ok(true)
+                })
+        )?;
+        match self.poll_sends(cx) {
+            Poll::Ready(Err(error)) => self.notifications.fail_send(&self.shared, cx, error),
+            result => result,
         }
-        Poll::Pending
+    }
+
+    fn poll_sends(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let shared = &self.shared;
+        let writes_drained = shared.collect_writes(cx)?;
+        let head_drained = self.poll_head(cx)?;
+        self.notifications
+            .poll_shutdown(shared, cx, writes_drained && head_drained, true)
     }
 }
 
@@ -310,28 +336,21 @@ impl Future for ReadRingProgress {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let result = ready!(self.turn(cx));
         self.done = true;
-        self.shared.finish(if result.is_ok() {
-            Status::Eof
-        } else {
-            Status::Failed
-        });
-        Poll::Ready(result)
+        Poll::Ready(self.shared.complete(result))
     }
 }
 
 impl Drop for ReadRingProgress {
     fn drop(&mut self) {
         if !self.done {
-            self.shared.finish(Status::Failed);
+            self.shared.abort();
         }
     }
 }
 
 impl Drop for ReadRingStream {
     fn drop(&mut self) {
-        if !self.shared.qp.is_closing() {
-            self.shared.qp.abort();
-        }
+        self.shared.abort();
     }
 }
 
@@ -366,8 +385,7 @@ impl AsyncWrite for ReadRingStream {
         self.shared.poll_flush(cx)
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.closing = true;
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.shared.poll_close(cx)
     }
 }

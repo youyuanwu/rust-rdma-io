@@ -11,7 +11,7 @@ use rdma_io::v3::stream::{
 use rdma_io::v3::{RdmaDriver, TokioReactor};
 use rdma_io_tests::greeter_service::{GreeterClient, GreeterServer, MyGreeter};
 use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for, retry_addr_in_use};
-use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
+use rdma_io_tonic::{Handoff, RdmaConnector, RdmaIncoming, TokioRdmaStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 use tonic::transport::{Channel, Endpoint, Server};
@@ -28,27 +28,32 @@ pub async fn run(
     tls: Option<(SslAcceptor, SslConnector)>,
     case: impl AsyncFnOnce(GreeterClient<Channel>),
 ) {
-    let (handle, driver) = RdmaDriver::builder()
-        .reactor(TokioReactor)
-        .build(ctx)
-        .unwrap();
-    let progress = tokio::spawn(driver.run());
-    let listener = retry_addr_in_use("tonic listen", || handle.listen(bind_addr()))
+    let build = || {
+        let (handle, driver) = RdmaDriver::builder()
+            .reactor(TokioReactor)
+            .build(ctx.clone())
+            .unwrap();
+        (handle, tokio::spawn(driver.run()))
+    };
+    let (client_driver, client_progress) = build();
+    let (server_driver, server_progress) = build();
+    let listener = retry_addr_in_use("tonic listen", || server_driver.listen(bind_addr()))
         .await
         .unwrap();
     let addr = connect_addr_for(Some(listener.local_addr()));
     let listener = Arc::new(listener);
-    let driver = handle.clone();
+    let driver = client_driver.clone();
     let tasks = Arc::new(Mutex::new(JoinSet::new()));
 
-    macro_rules! ring {
+    macro_rules! supervised {
         ($stream:ty, $config:expr) => {{
             let server_tasks = tasks.clone();
             let incoming = RdmaIncoming::new(move || {
                 let listener = listener.clone();
                 let tasks = server_tasks.clone();
                 async move {
-                    let (stream, progress) = <$stream>::accept(&listener, $config).await?;
+                    let (stream, progress) =
+                        Handoff::<$stream>::new(<$stream>::accept(&listener, $config).await?);
                     tasks.lock().unwrap().spawn(progress);
                     Ok(stream)
                 }
@@ -58,45 +63,37 @@ pub async fn run(
                 let driver = driver.clone();
                 let tasks = client_tasks.clone();
                 async move {
-                    let (stream, progress) = <$stream>::connect(&driver, addr, $config).await?;
+                    let connection = retry_addr_in_use("tonic connect", || {
+                        <$stream>::connect(&driver, addr, $config)
+                    })
+                    .await?;
+                    let (stream, progress) = Handoff::<$stream>::new(connection);
                     tasks.lock().unwrap().spawn(progress);
                     Ok(stream)
                 }
             });
-            exercise(addr, incoming, connector, tls, case, &handle).await
+            exercise(addr, incoming, connector, tls, case).await
         }};
     }
 
-    let channel = match protocol {
-        Protocol::SendRecv(config) => {
-            let incoming = RdmaIncoming::new(move || {
-                let listener = listener.clone();
-                async move { SendRecvStream::accept(&listener, config).await }
-            });
-            let connector = RdmaConnector::new(move |addr| {
-                let driver = driver.clone();
-                async move {
-                    retry_addr_in_use("tonic connect", || {
-                        SendRecvStream::connect(&driver, addr, config)
-                    })
-                    .await
-                }
-            });
-            exercise(addr, incoming, connector, tls, case, &handle).await
-        }
-        Protocol::CreditRing => ring!(CreditRingStream, CreditRingConfig::default()),
-        Protocol::ReadRing => ring!(ReadRingStream, ReadRingConfig::default()),
+    let server = match protocol {
+        Protocol::SendRecv(config) => supervised!(SendRecvStream, config),
+        Protocol::CreditRing => supervised!(CreditRingStream, CreditRingConfig::default()),
+        Protocol::ReadRing => supervised!(ReadRingStream, ReadRingConfig::default()),
     };
     tokio::time::timeout(Duration::from_secs(10), async {
-        progress.await.unwrap().unwrap();
         let mut tasks = std::mem::take(&mut *tasks.lock().unwrap());
         while let Some(result) = tasks.join_next().await {
             result.unwrap().unwrap();
         }
+        client_driver.shutdown();
+        client_progress.await.unwrap().unwrap();
+        server_driver.shutdown();
+        server.await.unwrap().unwrap();
+        server_progress.await.unwrap().unwrap();
     })
     .await
     .expect("RDMA progress did not stop");
-    drop(channel);
 }
 
 async fn exercise<S, F, Fut>(
@@ -105,8 +102,7 @@ async fn exercise<S, F, Fut>(
     connector: RdmaConnector<F>,
     tls: Option<(SslAcceptor, SslConnector)>,
     case: impl AsyncFnOnce(GreeterClient<Channel>),
-    handle: &rdma_io::v3::DriverHandle,
-) -> Channel
+) -> tokio::task::JoinHandle<Result<(), tonic::transport::Error>>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     F: Fn(SocketAddr) -> Fut + Clone + Send + Sync + 'static,
@@ -134,14 +130,6 @@ where
             .unwrap();
         (server, channel)
     };
-    // These tests cover RPC delivery, not HTTP/2 half-close (#99). Stop
-    // both idle QPs together before dropping either endpoint can abort one.
-    case(GreeterClient::new(channel.clone())).await;
-    handle.shutdown();
-    tokio::time::timeout(Duration::from_secs(10), server)
-        .await
-        .expect("tonic shutdown timed out")
-        .unwrap()
-        .unwrap();
-    channel
+    case(GreeterClient::new(channel)).await;
+    server
 }

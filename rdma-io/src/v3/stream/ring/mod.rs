@@ -13,7 +13,8 @@ mod wire;
 pub use receive::{ReceiveRing, RecordId};
 pub use send::{CreditWindow, ReadWindow};
 pub use wire::{
-    RingWrite, decode_credit_token, decode_read_token, encode_credit_token, encode_read_token,
+    RingWrite, TOKEN_SIZE, decode_credit_token, decode_read_token, encode_credit_token,
+    encode_read_token,
 };
 
 #[cfg(test)]

@@ -13,9 +13,9 @@ use super::post::Submitter;
 use super::receive::Managed;
 use super::remote::Exports;
 use super::{
-    ExportId, ExportedU32, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut,
-    ReceivedBuf, RecvEvent, RemoteAccess, RemoteRegion, SharedExport, SharedRegisteredMemory,
-    Submitted, op,
+    ExportId, ExportedWords, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut,
+    ReceivedBuf, RecvEvent, RegisteredWords, RemoteAccess, RemoteRegion, SharedExport,
+    SharedRegisteredMemory, Submitted, op,
 };
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -268,16 +268,16 @@ impl QueuePair {
         self.0.life.publish_shared(&self.0.pd, memory)
     }
 
-    /// Publish an aligned native-endian word for remote READs only.
-    /// See [`ExportedU32`] for the limits of concurrent publication.
-    pub fn publish_u32(&self, initial: u32) -> Result<ExportedU32> {
+    /// Publish remote-read-only words registered on this QP's PD.
+    /// See [`ExportedWords`] for the limits of concurrent publication.
+    pub fn publish_words(&self, memory: RegisteredWords) -> Result<ExportedWords> {
         self.0.check_export_open()?;
-        self.0.life.publish_u32(&self.0.pd, initial)
+        self.0.life.publish_words(&self.0.pd, memory)
     }
 
-    /// Deregister a published word by ID after close or abort.
-    pub async fn reclaim_u32(&self, id: ExportId) -> Result<()> {
-        self.0.life.reclaim_u32(id).await
+    /// Deregister a published word array by ID after close or abort.
+    pub async fn reclaim_words(&self, id: ExportId) -> Result<()> {
+        self.0.life.reclaim_words(id).await
     }
 
     /// Number of grants still awaiting release, including detached ones.

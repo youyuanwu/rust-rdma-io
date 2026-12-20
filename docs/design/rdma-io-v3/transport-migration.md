@@ -2,7 +2,7 @@
 
 [v3 overview](README.md) | [Operations](operations.md) | [Registered buffers](registered-buffers.md)
 
-**Preserve all three wire formats and the [read-ring algorithm](ring-streams.md#read-ring-fast-path).**
+**Preserve the data paths and the [read-ring algorithm](ring-streams.md#read-ring-fast-path).**
 Rewrite Send/Recv, credit ring and read ring directly on the v3 operation
 API. Do not wrap the old transports or
 require implementations of `Transport` or `TransportBuilder`. The v1 Rust
@@ -54,39 +54,46 @@ let client = SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).a
 let server = SendRecvStream::accept(&listener, SendRecvConfig::default()).await?;
 ```
 
-`SendRecvConfig` specifies separate local send and receive pools. Each
-queue reserves one entry per buffer in its pool, not the ordinary QP's
-fixed default of 16. The defaults are one send slot and eight receive
-slots, each 64 KiB. Each
-peer's send slot must fit the other's receive slot. No sizes or receive
-credits are negotiated. Preposting managed receives covers the handshake,
-not unlimited traffic. Keep reading during bidirectional writes. RXE can
-retry a SEND when no receive is ready; iWARP need not. Size and pace
-traffic accordingly. For pipelined echo at depth `D`, use
-`SendRecvConfig::for_depth(D)?` on both endpoints. It reserves `D + 1`
-send slots and `max(8, 2 * D)` receives: the application may send the next
-window before the driver reposts the previous one. This is not flow
-control for arbitrary streams.
+`SendRecvConfig` specifies local data slots, by default one send and eight
+receives, each 64 KiB. `SendRecvConfig::for_depth(n)?` requests `n + 1`
+send slots and `max(8, 2 * n)` receive data slots for pipelined echo.
+For `D` receive data slots the stream preposts `D + 3` full-sized receives
+on the connector and `D + 2` on the acceptor: one spare for a deferred
+repost, one for FIN and, on the connector, one for DRAINED. For shared
+CQs sum `config.queue_depths(StreamRole::Connector)?` or the corresponding
+`StreamRole::Acceptor` reservation for each local endpoint.
+
+Each peer's send slot must fit the other's receive slot. No sizes or
+receive credits are negotiated. All messages consume the same FIFO, so
+the extra slots do not guarantee progress against arbitrary traffic. Keep
+reading during bidirectional writes. RXE can retry a SEND when no receive
+is ready; iWARP need not.
 
 - A scalar or vectored write copies a prefix directly into one registered
   slot. Only a posted SEND counts as accepted. A pending write retains no
   caller bytes. An empty write posts nothing.
-- Flush collects accepted SENDs, reporting completion errors. This does not
-  acknowledge application consumption. Close drains writes and disconnects
-  the whole connection; the wire format has no half-close marker.
-- Reads hold at most one partially consumed receive lease. Consuming its
-  last byte frees the slot for reposting. Empty SENDs are not EOF. Drain
-  queued payloads before reporting EOF on local close or peer disconnect.
-  The protocol cannot distinguish a peer abort from a graceful peer
-  disconnect solely from that event. Local faults are errors, not EOF.
+- Flush collects accepted data SENDs. Tokio `shutdown()` / futures `close()`
+  seals writes, drains data and sends FIN once. Neither waits for peer
+  consumption. Reads and replies in the opposite direction remain legal.
+- The stream owns explicit receive tickets in posting order. After copying
+  a message's last byte it reposts the slot, retrying a deferred repost
+  before collecting another message. It never reposts FIN or DRAINED.
+  Read EOF requires peer FIN after all earlier bytes, not just disconnect.
+- Both peers must read through EOF and call `finish().await` under a
+  caller-owned deadline. This also shuts down local writes if needed.
+  The [receive barrier](stream-shutdown.md#sendrecv-receive-barrier)
+  precedes connector-initiated disconnect and local retirement. Cancelling
+  a wait preserves progress; dropping the unfinished stream is abortive.
+  `abort()` requests forced teardown without waiting for retirement.
 
 ## Credit-ring stream
 
 [`CreditRingStream`](../../../rdma-io/src/v3/stream/credit.rs) requires Linux
 (x86-64 or AArch64), InfiniBand/RoCE immediate data and
 [coherent registered memory](ring-streams.md#receive-copy-boundary).
-Tested on RXE and [Linux MANA RoCE](ring-streams.md#copy-out-boundary);
-the provider requirements still apply.
+The connector also requires outbound READ capacity for the
+[finish probe](stream-shutdown.md#ring-finish-barrier). Ordinary
+credit-ring traffic does not issue READs.
 The stream requires an independently driven
 protocol future **in addition to** the core driver. No hidden task is
 spawned. For example, on the connecting side with Tokio:
@@ -94,7 +101,7 @@ spawned. For example, on the connecting side with Tokio:
 ```rust
 use rdma_io::v3::stream::{CreditRingConfig, CreditRingStream};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 let config = CreditRingConfig::default();
 let setup = CreditRingStream::connect(&driver, addr, config);
@@ -102,6 +109,9 @@ let (mut stream, protocol) = tokio::time::timeout(Duration::from_secs(5), setup)
 let progress = tokio::spawn(protocol);
 stream.write_all(b"hello").await?;
 stream.shutdown().await?;
+let mut reply = Vec::new();
+stream.read_to_end(&mut reply).await?;
+stream.finish().await?;
 progress.await??;
 ```
 
@@ -120,8 +130,11 @@ must fit before connecting. Unsupported configurations never switch protocols.
 
 Flush waits for local WRITE completions, not returned credits. A blocked
 write retains no application bytes. Shutdown drains accepted writes and
-disconnects the entire QP. Read buffered data before EOF, even after the
-protocol future has completed. Avoid two unbounded write-only peers:
+sends FIN without waiting for the peer's reply. Continue driving progress:
+credit returns remain necessary until peer FIN. Read buffered data before
+EOF, even after the protocol future has completed. Both endpoints must
+call `finish()` after reading EOF. Bound the exchange and driver joins with
+caller deadlines. Avoid two unbounded write-only peers:
 application reads must eventually return byte and record capacity.
 
 ## Read-ring stream
@@ -134,8 +147,8 @@ bytes, with a 1,500-byte message limit, a one-byte gap and a 128-byte
 reserve. Match `send_pipeline` to the peer's `recv_pipeline` (default
 43, minimum three). The default matches the original 65,536 / 1,500
 pipeline. Each connection [requests queue depths](execution.md#connection-management)
-of `send_pipeline + 1` and `recv_pipeline + 1` for the additional head READ
-and token RECV. Setup fails rather than silently shrinking the agreed
+of `send_pipeline + 1` and `recv_pipeline + 2` for the additional head READ,
+token RECV and FIN. Setup fails rather than silently shrinking the agreed
 pipeline. The threshold must leave at least one usable byte in the **peer's** ring.
 
 Data travels by pipelined WRITE_WITH_IMM. A four-byte RDMA READ refreshes
@@ -144,29 +157,46 @@ are involved. In addition to the credit ring's platform requirements,
 this requires an outbound READ credit, matching native byte order and
 [coherent, untorn head samples](ring-streams.md#head-publication-and-grant-release).
 As in the original protocol, selecting this stream assumes the last
-property; verbs cannot discover it. Use the credit ring if uncertain.
+property; verbs cannot discover it. Both rings require coherent four-byte
+samples of the finish word at shutdown.
 
 ## Wire contract
 
-The Rust API version is not a protocol version. Do not add a v3 header,
-change the token versions or introduce negotiation messages.
+Both peers must upgrade together. All three streams implement
+[directional shutdown](stream-shutdown.md). There is no
+version negotiation or fallback to the old credit (1) or read (2) formats.
 
-**Send/Recv** sends the payload as one RC SEND per message, without a
-transport header or ring token. Preserve message boundaries.
+**Send/Recv** uses plain RC SENDs without a transport header or setup
+token. All nonempty messages before FIN are data, including `0x02`.
+A zero-byte SEND is FIN. Only the acceptor sends a one-byte `0x02`
+DRAINED after receiving FIN and completing its own FIN. The connector
+waits for this marker before requesting disconnect. Raw QP SENDs still
+support empty messages without stream semantics.
 
-**Both rings** exchange a token by SEND before data. Each token starts with
-a one-byte version and three zero bytes. Multi-byte token fields are
-little-endian. Byte ranges below are half-open; note that the capacity and
-ring key are in different positions.
+**Both rings** exchange one 32-byte plain SEND per direction before data.
+Multi-byte token fields are little-endian. Byte ranges are half-open.
 
-| Bytes | Credit ring (20 bytes, version 1) | Read ring (32 bytes, version 2) |
-|---|---|---|
-| `0..4` | `01 00 00 00` | `02 00 00 00` |
-| `4..12` | Ring address | Ring address |
-| `12..16` | Ring rkey | Ring capacity in bytes |
-| `16..20` | Ring capacity in bytes | Ring rkey |
-| `20..28` | Absent | Head address |
-| `28..32` | Absent | Head rkey |
+| Bytes | Field |
+|---|---|
+| `0..4` | Credit ring `03 00 00 00`; read ring `04 00 00 00` |
+| `4..12` | Ring address |
+| `12..16` | Ring capacity in bytes |
+| `16..20` | Ring rkey |
+| `20..28` | Control address |
+| `28..32` | Control rkey |
+
+The remote-write ring and remote-read control region must have distinct
+keys and disjoint ranges. The control region is four-byte aligned and
+contains two native-endian `u32` words initialized to zero. The first
+is the consumed head on read ring and reserved on credit ring. The second
+is the finish word. Only the acceptor changes it, to `u32::MAX` after
+the [ring finish barrier](stream-shutdown.md#ring-finish-barrier) prerequisites.
+The connector must successfully READ that value at offset four before
+requesting disconnect. No finish READ runs during data transfer.
+
+Both rings use one-byte plain SENDs for FIN (`0x01`). Credit ring additionally
+exchanges DRAINED (`0x02`) after both FINs and completion of earlier credit
+SENDs. These markers consume notification slots, not data bytes or credits.
 
 Ring data uses `WRITE_WITH_IMM` into the advertised ring. The immediate
 word is `(offset << 16) | length`, with two 16-bit byte quantities. Preserve
@@ -178,7 +208,7 @@ message. The next data starts at offset zero.
   credits with a payload-free `SEND_WITH_IMM` carrying the cumulative count
   of released slots modulo 2^32, not a delta.
 - **Read ring:** publish the receive head as a native-endian `u32` byte
-  offset at the advertised head address. The sender refreshes it with a
+  offset at the advertised control address. The sender refreshes it with a
   four-byte RDMA READ, not a credit message. Keep payloads on the pipelined
   WRITE_WITH_IMM path. The receiver does not pull payloads with RDMA READ.
 

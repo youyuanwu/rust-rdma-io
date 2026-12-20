@@ -20,6 +20,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{Ssl, SslAcceptor, SslConnector};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::task::JoinSet;
 use tokio_openssl::SslStream;
 
 use crate::common::{ClientOpts, ServerOpts, connect_with_retry};
@@ -30,6 +31,7 @@ use crate::tls_common;
 
 /// HTTP/1.1 client `SendRequest` handle over the shared body type.
 type H1Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+type H1Connection<S> = hyper::client::conn::http1::Connection<TokioIo<SslStream<S>>, Full<Bytes>>;
 
 // ---------------------------------------------------------------------------
 // Client
@@ -41,23 +43,17 @@ pub(crate) async fn run_stream_client(
     builder: impl tonic_tls::Transport<Error = rdma_io::Error>,
     opts: &ClientOpts,
     transport_label: &str,
+    protocols: &crate::streams::Protocols,
 ) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let connector = tls_common::build_connector_h1(&opts.cert);
     let addr = opts.connect;
     let uri = format!("https://{addr}").parse::<http::Uri>()?;
 
     let mut senders = Vec::with_capacity(opts.connections);
-    for i in 0..opts.connections {
-        let sender = connect_with_retry(&format!("rh1 conn {i}"), Duration::from_secs(15), || {
-            let builder = builder.clone();
-            let uri = uri.clone();
-            let connector = connector.clone();
-            async move {
-                let rdma = builder.connect(&uri).await?;
-                h1_connect(rdma, &connector).await
-            }
-        })
-        .await?;
+    let mut drivers = JoinSet::new();
+    for _ in 0..opts.connections {
+        let (sender, connection) = h1_connect(builder.connect(&uri).await?, &connector).await?;
+        drivers.spawn(connection);
         senders.push(sender);
     }
 
@@ -66,7 +62,12 @@ pub(crate) async fn run_stream_client(
         opts.connections, addr, transport_label, opts.threads
     );
 
-    run_h1_clients(opts, senders, "rh1", transport_label).await
+    protocols.measuring(opts)?;
+    let result = run_h1_clients(opts, senders, "rh1", transport_label).await?;
+    while let Some(done) = drivers.join_next().await {
+        done??;
+    }
+    Ok(result)
 }
 
 /// TCP HTTP/1.1 baseline client (`--mode tcp1`): the same hyper `http1` +
@@ -86,7 +87,13 @@ pub async fn run_tcp1_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error
                 // workload, so coalescing delays would inflate latency (and
                 // RDMA has no Nagle equivalent) — keep the baseline fair.
                 tcp.set_nodelay(true)?;
-                h1_connect(tcp, &connector).await
+                let (sender, connection) = h1_connect(tcp, &connector).await?;
+                tokio::spawn(async move {
+                    if let Err(e) = connection.await {
+                        tracing::trace!(error = %e, "h1 connection closed");
+                    }
+                });
+                Ok(sender)
             }
         })
         .await?;
@@ -105,12 +112,11 @@ pub async fn run_tcp1_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error
 }
 
 /// TLS-wrap an async byte stream (RDMA or TCP), perform the OpenSSL client
-/// handshake, then complete the hyper HTTP/1.1 handshake and spawn the
-/// connection driver. Returns the `SendRequest` used to issue requests.
+/// handshake, then return both the sender and the hyper connection driver.
 async fn h1_connect<S>(
     stream: S,
     connector: &SslConnector,
-) -> Result<H1Sender, Box<dyn std::error::Error>>
+) -> Result<(H1Sender, H1Connection<S>), Box<dyn std::error::Error>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -118,24 +124,27 @@ where
     let mut tls = SslStream::new(ssl, stream)?;
     Pin::new(&mut tls).connect().await?;
 
-    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::trace!(error = %e, "h1 connection closed");
-        }
-    });
-    Ok(sender)
+    Ok(hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?)
 }
 
 /// Issue one HTTP/1.1 request and fully drain the response body (required for
 /// keep-alive connection reuse).
-async fn send_h1(
-    sender: &mut H1Sender,
-    req: hyper::Request<Full<Bytes>>,
-) -> Result<(), hyper::Error> {
-    sender.ready().await?;
-    let resp = sender.send_request(req).await?;
-    resp.into_body().collect().await?;
+async fn send_h1(sender: &mut H1Sender, req: hyper::Request<Full<Bytes>>) -> std::io::Result<()> {
+    sender.ready().await.map_err(std::io::Error::other)?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(std::io::Error::other)?;
+    if !resp.status().is_success() {
+        return Err(std::io::Error::other(format!(
+            "h1 response status {}",
+            resp.status()
+        )));
+    }
+    resp.into_body()
+        .collect()
+        .await
+        .map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -179,12 +188,13 @@ async fn run_h1_clients(
         senders.len()
     );
 
-    let mut handles = Vec::new();
+    let mut handles = JoinSet::new();
+    let fail_fast = mode == "rh1";
     for (id, mut sender) in senders.into_iter().enumerate() {
         let m = metrics.clone();
         let body = payload.clone().into_bytes();
         let authority = authority.clone();
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             let mut sched = rate_pc.map(|rate| RateSchedule::new(rate, Instant::now()));
             while Instant::now() < bench_deadline {
                 // Open-loop: wait until this request's scheduled time (non-busy),
@@ -211,6 +221,7 @@ async fn run_h1_clients(
                     .body(Full::new(Bytes::from(body.clone())))
                 {
                     Ok(req) => req,
+                    Err(error) if fail_fast => return Err(std::io::Error::other(error)),
                     Err(_) => {
                         m.record_error();
                         continue;
@@ -231,6 +242,7 @@ async fn run_h1_clients(
                             m.record(id, done.saturating_duration_since(start)).await;
                         }
                     }
+                    Err(e) if fail_fast => return Err(e),
                     Err(e) => {
                         tracing::trace!(id, error = %e, "h1 request failed");
                         let in_window = if paced {
@@ -244,16 +256,15 @@ async fn run_h1_clients(
                     }
                 }
             }
-        }));
+            Ok(())
+        });
     }
 
-    for (i, h) in handles.into_iter().enumerate() {
-        if let Err(e) = h.await {
-            tracing::warn!(task = i, error = %e, "h1 bench task failed");
-        }
+    while let Some(done) = handles.join_next().await {
+        done??;
     }
 
-    let (cpu_seconds, peak_rss_kb) = sampler.await.unwrap_or((0.0, 0));
+    let (cpu_seconds, peak_rss_kb) = sampler.await?;
     let hist = metrics.merged_histogram().await;
     let result = BenchResult::from_histogram(
         &hist,
@@ -312,7 +323,11 @@ pub async fn run_tcp1_server(
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
                     let acceptor = acceptor.clone();
-                    tokio::spawn(serve_h1_conn(stream, acceptor));
+                    tokio::spawn(async move {
+                        if let Err(error) = serve_h1_conn(stream, acceptor).await {
+                            tracing::trace!(%error, "tcp1 connection failed");
+                        }
+                    });
                 }
                 Err(e) => tracing::warn!(error = %e, "tcp1 accept failed"),
             }
@@ -324,35 +339,20 @@ pub async fn run_tcp1_server(
 
 /// TLS-accept an incoming byte stream (RDMA or TCP) and serve it as an HTTP/1.1
 /// connection whose handler echoes each request body back as the response body.
-async fn serve_h1_conn<S>(stream: S, acceptor: Arc<SslAcceptor>)
+async fn serve_h1_conn<S>(stream: S, acceptor: Arc<SslAcceptor>) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let ssl = match Ssl::new(acceptor.context()) {
-        Ok(ssl) => ssl,
-        Err(e) => {
-            tracing::trace!(error = %e, "h1 ssl init failed");
-            return;
-        }
-    };
-    let mut tls = match SslStream::new(ssl, stream) {
-        Ok(tls) => tls,
-        Err(e) => {
-            tracing::trace!(error = %e, "h1 ssl stream init failed");
-            return;
-        }
-    };
-    if let Err(e) = Pin::new(&mut tls).accept().await {
-        tracing::trace!(error = %e, "h1 tls handshake failed");
-        return;
-    }
-
-    if let Err(e) = hyper::server::conn::http1::Builder::new()
+    let ssl = Ssl::new(acceptor.context()).map_err(std::io::Error::other)?;
+    let mut tls = SslStream::new(ssl, stream).map_err(std::io::Error::other)?;
+    Pin::new(&mut tls)
+        .accept()
+        .await
+        .map_err(std::io::Error::other)?;
+    hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(tls), service_fn(h1_echo))
         .await
-    {
-        tracing::trace!(error = %e, "h1 connection error");
-    }
+        .map_err(std::io::Error::other)
 }
 
 /// HTTP/1.1 echo handler: returns the request body as the response body so the
@@ -360,12 +360,7 @@ where
 /// with the gRPC `say_hello` round-trip).
 async fn h1_echo(
     req: hyper::Request<Incoming>,
-) -> Result<hyper::Response<Full<Bytes>>, std::convert::Infallible> {
-    let body = req
-        .into_body()
-        .collect()
-        .await
-        .map(|c| c.to_bytes())
-        .unwrap_or_default();
+) -> Result<hyper::Response<Full<Bytes>>, hyper::Error> {
+    let body = req.into_body().collect().await?.to_bytes();
     Ok(hyper::Response::new(Full::new(body)))
 }

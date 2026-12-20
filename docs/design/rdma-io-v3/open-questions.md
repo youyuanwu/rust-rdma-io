@@ -20,6 +20,11 @@ implementation or hardware test results. Each blocker applies to the layer named
 
 ### RDMA core
 
+- [ ] **Late CM errors after peer disconnect.** The first terminal reason
+  can already be `PeerDisconnected` when the reciprocal CM call fails.
+  Preserve that reason and DMA retirement semantics, but make the late
+  failure observable independently. Inject errors before and after the
+  reciprocal call. This is separate from the stream protocol in #99.
 - [x] **Blocking: graceful shutdown can hang.** With the current
   [infinite receiver-not-ready retry setting](../../../rdma-io/src/cm.rs#L105),
   an accepted SEND may never complete if the peer stops posting receives.
@@ -36,6 +41,14 @@ implementation or hardware test results. Each blocker applies to the layer named
 
 ### Transport library
 
+- [ ] **Graceful stream shutdown ([#99](https://github.com/youyuanwu/rust-rdma-io/issues/99)).**
+  [Separate write EOF from QP teardown](stream-shutdown.md) without driver
+  changes. Validate explicit SEND/RECV repost ordering on SIW, shared
+  [ring control layout](stream-shutdown.md#ring-control-region), independent
+  head and finish updates, pending credits and bounded adapter handoff.
+- [ ] **[HTTP/2 and TLS pre-handoff deadlock](../../bugs/credit-ring-tls-pre-handoff-deadlock.md).**
+  Reproduced on credit-ring before RDMA shutdown starts. Investigate
+  bidirectional write pressure separately from #99.
 - [ ] **Blocking: concurrent ring writers can release unread bytes.**
   [Disjoint reservations](transport-migration.md#build-directly-on-v3) do not
   guarantee posting order. If the second reservation arrives first, advancing

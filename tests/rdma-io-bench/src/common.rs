@@ -58,31 +58,41 @@ pub struct ServerOpts {
 pub async fn connect_with_retry<T, F, Fut>(
     what: &str,
     per_attempt: Duration,
-    mut make: F,
+    make: F,
 ) -> Result<T, Box<dyn std::error::Error>>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
 {
+    retry_connect(what, per_attempt, make).await
+}
+
+pub(crate) async fn retry_connect<T, E, F, Fut>(
+    what: &str,
+    per_attempt: Duration,
+    mut make: F,
+) -> Result<T, E>
+where
+    E: std::fmt::Display + From<std::io::Error>,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
     const MAX_ATTEMPTS: u32 = 5;
-    let mut last_err: Option<Box<dyn std::error::Error>> = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        match tokio::time::timeout(per_attempt, make()).await {
+        let error = match tokio::time::timeout(per_attempt, make()).await {
             Ok(Ok(v)) => return Ok(v),
-            Ok(Err(e)) => {
-                eprintln!("{what}: connect attempt {attempt}/{MAX_ATTEMPTS} failed: {e}");
-                last_err = Some(e);
-            }
-            Err(_) => {
-                eprintln!(
-                    "{what}: connect attempt {attempt}/{MAX_ATTEMPTS} timed out after {per_attempt:?}"
-                );
-                last_err = Some(format!("connect timed out after {per_attempt:?}").into());
-            }
+            Ok(Err(e)) => e,
+            Err(_) => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("connect timed out after {per_attempt:?}"),
+            )
+            .into(),
+        };
+        eprintln!("{what}: connect attempt {attempt}/{MAX_ATTEMPTS} failed: {error}");
+        if attempt == MAX_ATTEMPTS {
+            return Err(error);
         }
-        if attempt < MAX_ATTEMPTS {
-            tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
-        }
+        tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
     }
-    Err(last_err.unwrap_or_else(|| "connect failed".into()))
+    unreachable!("at least one attempt")
 }

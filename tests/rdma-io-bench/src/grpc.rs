@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt;
+use tokio::task::JoinSet;
 use tonic::transport::{Endpoint, Server};
 use tonic::{Request, Response, Status};
 
@@ -26,31 +27,21 @@ pub(crate) async fn run_stream_client(
     transport: impl tonic_tls::Transport,
     opts: &ClientOpts,
     transport_label: &str,
+    protocols: &crate::streams::Protocols,
 ) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let uri = format!("https://{}", opts.connect);
     let ssl_connector = tls_common::build_connector(&opts.cert);
 
-    // Create connections (retry: read-ring's RDMA-CM is flaky under connect
-    // churn on MANA — see connect_with_retry).
     let mut clients = Vec::with_capacity(opts.connections);
-    for i in 0..opts.connections {
-        let channel = connect_with_retry(&format!("rh2 conn {i}"), Duration::from_secs(15), || {
-            let transport = transport.clone();
-            let ssl_connector = ssl_connector.clone();
-            let uri = uri.clone();
-            async move {
-                let connector = tonic_tls::openssl::TlsConnector::new(
-                    transport,
-                    ssl_connector,
-                    "rdma-bench".to_string(),
-                );
-                Endpoint::from_shared(uri)?
-                    .connect_with_connector(connector)
-                    .await
-                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
-            }
-        })
-        .await?;
+    for _ in 0..opts.connections {
+        let connector = tonic_tls::openssl::TlsConnector::new(
+            transport.clone(),
+            ssl_connector.clone(),
+            "rdma-bench".to_string(),
+        );
+        let channel = Endpoint::from_shared(uri.clone())?
+            .connect_with_connector(connector)
+            .await?;
         clients.push(GreeterClient::new(channel));
     }
 
@@ -59,6 +50,7 @@ pub(crate) async fn run_stream_client(
         opts.connections, uri, transport_label, opts.threads
     );
 
+    protocols.measuring(opts)?;
     run_channel_clients(opts, clients, "rh2", transport_label).await
 }
 
@@ -142,6 +134,7 @@ async fn run_channel_clients(
     // bubbles); prefer send-recv/credit-ring for large-payload pipelines.
     // See docs/bugs/read-ring-concurrent-stream-deadlock.md.
     let depth = opts.in_flight.max(1);
+    let fail_fast = mode == "rh2";
 
     // Client CPU + peak-RSS sampling window is [warmup_deadline, bench_deadline],
     // so the reported CPU-per-op excludes connection setup and warmup (mirrors
@@ -154,21 +147,25 @@ async fn run_channel_clients(
     // Warmup
     if opts.warmup > 0 {
         eprintln!("Warming up for {}s...", opts.warmup);
-        let mut warmup_handles = Vec::new();
+        let mut warmup_handles = JoinSet::new();
         for client in clients.clone() {
             for _ in 0..depth {
                 let mut client = client.clone();
                 let p = payload.clone();
                 let deadline = warmup_deadline;
-                warmup_handles.push(tokio::spawn(async move {
+                warmup_handles.spawn(async move {
                     while Instant::now() < deadline {
-                        let _ = client.say_hello(HelloRequest { name: p.clone() }).await;
+                        let result = client.say_hello(HelloRequest { name: p.clone() }).await;
+                        if fail_fast {
+                            result?;
+                        }
                     }
-                }));
+                    Ok::<_, Status>(())
+                });
             }
         }
-        for h in warmup_handles {
-            let _ = h.await;
+        while let Some(done) = warmup_handles.join_next().await {
+            done??;
         }
         eprintln!("Warmup complete");
     }
@@ -182,7 +179,7 @@ async fn run_channel_clients(
         opts.duration
     );
 
-    let mut handles = Vec::new();
+    let mut handles = JoinSet::new();
     for (conn_id, client) in clients.into_iter().enumerate() {
         for sub in 0..depth {
             let slot = conn_id * depth + sub;
@@ -190,31 +187,31 @@ async fn run_channel_clients(
             let m = metrics.clone();
             let p = payload.clone();
             let deadline = bench_deadline;
-            handles.push(tokio::spawn(async move {
+            handles.spawn(async move {
                 while Instant::now() < deadline {
                     let start = Instant::now();
                     match client.say_hello(HelloRequest { name: p.clone() }).await {
                         Ok(_) => {
                             m.record(slot, start.elapsed()).await;
                         }
+                        Err(e) if fail_fast => return Err(e),
                         Err(e) => {
                             tracing::trace!(conn_id, error = %e, "RPC failed");
                             m.record_error();
                         }
                     }
                 }
-            }));
+                Ok(())
+            });
         }
     }
 
-    for (i, h) in handles.into_iter().enumerate() {
-        if let Err(e) = h.await {
-            tracing::warn!(task = i, error = %e, "bench task failed");
-        }
+    while let Some(done) = handles.join_next().await {
+        done??;
     }
 
     // Report
-    let (cpu_seconds, peak_rss_kb) = sampler.await.unwrap_or((0.0, 0));
+    let (cpu_seconds, peak_rss_kb) = sampler.await?;
     let hist = metrics.merged_histogram().await;
     let result = BenchResult::from_histogram(
         &hist,
@@ -262,21 +259,69 @@ where
     I::Io: tonic::transport::server::Connected,
 {
     let acceptor = tls_common::build_acceptor(&opts.cert, &opts.key);
-    // Tonic logs incoming errors and returns success at EOF. Preserve the
-    // terminal RDMA accept error from tonic-tls for the benchmark runner.
-    let mut accept_error = None;
-    let tls_incoming = tonic_tls::openssl::TlsIncoming::new(incoming, acceptor)
-        .inspect_err(|e| accept_error = Some(format!("rh2 accept failed: {e}")));
+    serve_incoming(
+        tonic_tls::openssl::TlsIncoming::new(incoming, acceptor),
+        shutdown,
+    )
+    .await
+}
 
-    Server::builder()
+async fn serve_incoming<IO, E>(
+    incoming: impl futures_util::Stream<Item = Result<IO, E>>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    IO: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + tonic::transport::server::Connected
+        + Unpin
+        + Send
+        + 'static,
+    E: Into<Box<dyn std::error::Error + Send + Sync>> + std::fmt::Display,
+{
+    // Tonic logs accept errors and can wait indefinitely for active RPCs
+    // after EOF. Report the error even if its server future never returns.
+    let mut accept_error = None;
+    let failed = tokio::sync::Notify::new();
+    let incoming = incoming.inspect_err(|e| {
+        accept_error = Some(format!("rh2 accept failed: {e}"));
+        failed.notify_one();
+    });
+    let server = Server::builder()
         .add_service(GreeterServer::new(BenchGreeter))
-        .serve_with_incoming_shutdown(tls_incoming, shutdown)
-        .await?;
+        .serve_with_incoming_shutdown(incoming, shutdown);
+    tokio::select! {
+        result = server => result?,
+        _ = failed.notified() => {}
+    }
 
     if let Some(error) = accept_error {
         return Err(error.into());
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn terminal_accept_failure_interrupts_active_connection_drain() {
+    use futures_util::{StreamExt, stream};
+    use tokio::io::AsyncReadExt;
+
+    // Leave HTTP/2's initial SETTINGS write blocked while the listener fails.
+    let (mut client, server) = tokio::io::duplex(1);
+    let incoming = stream::iter([Ok(server)]).chain(stream::once(async {
+        client.read_exact(&mut [0]).await.unwrap();
+        Err(std::io::Error::other("terminal accept failure"))
+    }));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_incoming(incoming, std::future::pending()),
+    )
+    .await
+    .expect("tonic waited for the held connection");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "rh2 accept failed: terminal accept failure"
+    );
 }
 
 /// TCP baseline gRPC server (`--mode tcp`): same TLS/gRPC stack as `rh2` over a

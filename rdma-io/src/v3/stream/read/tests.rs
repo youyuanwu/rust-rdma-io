@@ -44,7 +44,12 @@ async fn accepted_write_survives_proactive_read_rejection() {
             .unwrap();
         let submitter = prepared.0.submitter.upgrade().unwrap();
         let ((mut stream, progress), (_peer, peer_progress)) = tokio::try_join!(
-            ReadRingStream::establish(prepared, config, config.validate().unwrap()),
+            ReadRingStream::establish(
+                prepared,
+                config,
+                config.validate().unwrap(),
+                StreamRole::Connector
+            ),
             ReadRingStream::accept(listener, config),
         )
         .unwrap();
@@ -56,7 +61,7 @@ async fn accepted_write_survives_proactive_read_rejection() {
         assert!(stream.flush().await.is_err());
         assert!(stream.write(b"retry").await.is_err());
         assert!(progress.await.is_err());
-        peer_progress.await.unwrap();
+        assert!(peer_progress.await.is_err());
     })
     .await;
 }
@@ -89,6 +94,56 @@ async fn token_exchange_observes_abort_without_a_completion() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn ready_waits_for_acceptor_fin_collection_not_just_delivery() {
+    run_modes(async |handle, listener| {
+        let config = ReadRingConfig::default();
+        let ((mut client, mut cp), (mut server, mut sp)) = tokio::try_join!(
+            ReadRingStream::connect(handle, listener.local_addr(), config),
+            ReadRingStream::accept(listener, config),
+        )
+        .unwrap();
+        let control = client
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .tx
+            .as_ref()
+            .unwrap()
+            .remote_control;
+        tokio::select! {
+            result = client.close() => result.unwrap(),
+            result = &mut cp => panic!("early protocol exit: {result:?}"),
+        }
+        let mut byte = [0];
+        tokio::select! {
+            n = server.read(&mut byte) => assert_eq!(n.unwrap(), 0),
+            result = &mut sp => panic!("early protocol exit: {result:?}"),
+        }
+        assert!(server.close().now_or_never().is_none());
+        // Post FIN, then withhold server progress even as its driver reaps CQEs.
+        assert!((&mut sp).now_or_never().is_none());
+        tokio::select! {
+            n = client.read(&mut byte) => assert_eq!(n.unwrap(), 0),
+            result = &mut cp => panic!("early protocol exit: {result:?}"),
+        }
+        // Pause connector probes too: the diagnostic READ shares their credit.
+        let sample = RegisteredBuf::register(client.shared.qp.pd(), vec![0; 4]).unwrap();
+        let (result, sample) = client.shared.qp.read(sample, control, 4).await;
+        result.unwrap();
+        assert_eq!(sample.as_slice(), [0; 4]);
+        assert!(client.finish().now_or_never().is_none());
+        assert!(!client.shared.qp.is_closing());
+        let cp = tokio::spawn(cp);
+        let sp = tokio::spawn(sp);
+        tokio::try_join!(client.finish(), server.finish()).unwrap();
+        cp.await.unwrap().unwrap();
+        sp.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn legacy_pipeline_fits_both_queue_directions() {
     run_modes(async |handle, listener| {
         let config = ReadRingConfig::default();
@@ -109,6 +164,10 @@ async fn legacy_pipeline_fits_both_queue_directions() {
         peer.read_exact(&mut data).await.unwrap();
         assert_eq!(data, std::array::from_fn(|i| i as u8));
         stream.close().await.unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        peer.close().await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        tokio::try_join!(stream.finish(), peer.finish()).unwrap();
         progress.await.unwrap().unwrap();
         peer_progress.await.unwrap().unwrap();
     })
@@ -129,7 +188,12 @@ async fn doorbell_heartbeat_and_flushed_head_preserve_final_data() {
             .unwrap();
         let submitter = prepared.0.submitter.upgrade().unwrap();
         let ((mut stream, mut progress), (mut peer, peer_progress)) = tokio::try_join!(
-            ReadRingStream::establish(prepared, config, config.validate().unwrap()),
+            ReadRingStream::establish(
+                prepared,
+                config,
+                config.validate().unwrap(),
+                StreamRole::Connector
+            ),
             ReadRingStream::accept(listener, config),
         )
         .unwrap();
@@ -175,7 +239,7 @@ async fn doorbell_heartbeat_and_flushed_head_preserve_final_data() {
         {
             let mut state = progress.shared.state.lock().unwrap();
             let tx = state.tx.as_mut().unwrap();
-            let op = op::Read::new(tx.sample.take().unwrap(), tx.remote_head, 0);
+            let op = op::Read::new(tx.sample.take().unwrap(), tx.remote_control, 0);
             let posting = submitter
                 .registry
                 .try_register(op)
@@ -188,12 +252,13 @@ async fn doorbell_heartbeat_and_flushed_head_preserve_final_data() {
         }
         submitter.dispatch(Direction::Send, wc).unwrap();
         drop(submitter);
-        assert!((&mut progress).now_or_never().is_none());
-        peer.close().await.unwrap();
-        progress.await.unwrap();
-        peer_progress.await.unwrap().unwrap();
+        assert!(matches!(
+            progress.await,
+            Err(crate::Error::WorkCompletion { .. })
+        ));
+        assert!(peer_progress.await.unwrap().is_err());
         let mut tail = Vec::new();
-        stream.read_to_end(&mut tail).await.unwrap();
+        assert!(stream.read_to_end(&mut tail).await.is_err());
         assert_eq!(tail, b"ast");
     })
     .await;
