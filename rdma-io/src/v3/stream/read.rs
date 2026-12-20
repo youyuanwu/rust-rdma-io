@@ -10,7 +10,8 @@ use std::task::{Context, Poll, ready};
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::ring::{ReadWindow, ReceiveRing, decode_read_token, encode_read_token};
-use super::ring_io::{Notifications, Shared, Status, exchange, flushed, post_error, prepost};
+use super::ring_io::{Notifications, Shared, Status, exchange, prepost};
+use super::{flushed, post_error};
 use crate::v3::{
     DriverHandle, Listener, PostError, PreparedQueuePair, QueueDepths, QueuePair, RdmaBuf,
     RegisteredBuf, RegisteredBufRanges, RegisteredWords, RemoteRegion, SharedRegisteredMemory,

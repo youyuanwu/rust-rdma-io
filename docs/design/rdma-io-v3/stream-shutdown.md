@@ -3,17 +3,17 @@
 [v3 overview](README.md) | [Current streams](transport-migration.md) | [QP teardown](teardown.md)
 
 **Proposal for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99).**
-The [ring setup layout](#ring-control-region) is implemented. Directional
-shutdown, the finish handshake and adapter handoff are not yet implemented.
+The [ring setup layout](#ring-control-region) and direct
+[SEND/RECV shutdown](#sendrecv-receive-barrier) are implemented. Ring
+shutdown and adapter handoff are not yet implemented.
 Upgrade both endpoints together. Keep `rdma_io::v3` and the three concrete
 streams. Implement shutdown in the streams using public QP operations.
 Use [read-only word publication](#ring-control-region) to cover two
 words in one registration. No driver, operation registry, managed-pool or
 CM changes. No new executor, background thread or CQ reader.
 
-Today [ring close](../../../rdma-io/src/v3/stream/ring_io.rs) and
-[SEND/RECV close](../../../rdma-io/src/v3/stream/send_recv.rs) disconnect the
-QP after draining local writes. That can interrupt the peer's final reply,
+Today [ring close](../../../rdma-io/src/v3/stream/ring_io.rs) still disconnects
+the QP after draining local writes. That can interrupt the peer's final reply,
 TLS `close_notify` or credit SEND. Picking a different endpoint to close
 first just moves the race. FIN ends application data in one direction.
 Disconnect also requires knowing which protocol operations and receive
@@ -35,8 +35,8 @@ tell the reader where EOF falls in the ordered receive queue.
 | `flush()` | All data and padding accepted before the flush completed locally. Both directions remain open. | Peer consumption, a returned credit or EOF |
 | Tokio `shutdown()` / futures `close()` | The write side is sealed, accepted data drained and one ordered FIN completed locally. Reads still work. | Peer FIN, a final reply or disconnect |
 | Read with nonempty destination | Return bytes in order. Return zero only after peer FIN and all preceding bytes, including a partial record, have been delivered. | Local shutdown or QP retirement |
-| Proposed `stream.finish(&mut self)` | [Local success](#what-counts-as-success): after reading EOF, complete write shutdown if needed, the stream barrier and QP retirement. | The peer's final outcome or an acknowledgement of application consumption |
-| Proposed `stream.abort(&self)` | Request forced QP teardown and wake pending I/O with failure. | A handshake or proof that DMA stopped |
+| `stream.finish(&mut self)` | [Local success](#what-counts-as-success): after reading EOF, complete write shutdown if needed, the stream barrier and QP retirement. | The peer's final outcome or an acknowledgement of application consumption |
+| `stream.abort(&self)` | Request forced QP teardown and wake pending I/O with failure. | A handshake or proof that DMA stopped |
 
 `finish` requires observed read EOF; otherwise return `InvalidInput` without
 consuming data or changing either direction. It processes trailing controls,
@@ -241,8 +241,8 @@ peer's disconnect flushed the RQ may never complete. With a managed pool,
 even returning the FIN lease can trigger an independent driver repost.
 Another message or a memory flag **alone** cannot stop that poster.
 
-Replace the [stream's managed inbox](../../../rdma-io/src/v3/stream/send_recv.rs)
-with explicit receives. Leave managed receives available to other QP users.
+The [stream](../../../rdma-io/src/v3/stream/send_recv.rs) uses explicit
+receives. Managed receives remain available to other QP users.
 
 1. Use `prepare_connect` / `prepare_accept`, allocate a `RegisteredBufPool`
    on the prepared PD and prepost `op::Recv` tickets with `try_submit`
@@ -259,21 +259,20 @@ with explicit receives. Leave managed receives available to other QP users.
    preserves the slot. Once posting stops, release it without retrying and
    keep draining accepted tickets. An ambiguous post fails the stream.
    Do not add a SEND/RECV progress task.
-3. The acceptor disables reposts when it consumes connector FIN. Do not
-   repost that slot. The connector instead keeps a receive available for
-   DRAINED, reposting its FIN slot if necessary. After peer FIN, write
+3. Both sides stop reposting on peer FIN. The connector has already
+   preposted a receive for DRAINED, and no further peer data is legal.
+   Neither FIN nor DRAINED is reposted. After peer FIN, write
    shutdown checks for premature DRAINED before posting its own FIN.
    Only `finish` waits for and consumes a valid DRAINED.
-   On the last inbound marker, stop posting and discard only **unposted**
-   replacement intent. No concurrent refill, lease destructor or split
+   No concurrent refill, lease destructor or split
    writer can post a receive. Keep posted tickets for terminal collection.
 
 ```text
 Connector                                      Acceptor
 send FIN               -------- FIN -------->  consume FIN; stop reposts
-consume FIN            <------- FIN ---------  send FIN
+consume FIN; stop reposts <---- FIN ---------  send FIN
                                                wait for local FIN success
-stop reposts           <----- DRAINED -------  post once; collect its ticket
+consume DRAINED        <----- DRAINED -------  post once; collect its ticket
 after local FIN success ---- disconnect ---->  keep polling through retirement
 ```
 

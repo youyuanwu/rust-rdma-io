@@ -54,31 +54,37 @@ let client = SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).a
 let server = SendRecvStream::accept(&listener, SendRecvConfig::default()).await?;
 ```
 
-`SendRecvConfig` specifies separate local send and receive pools. Each
-queue reserves one entry per buffer in its pool, not the ordinary QP's
-fixed default of 16. The defaults are one send slot and eight receive
-slots, each 64 KiB. Each
-peer's send slot must fit the other's receive slot. No sizes or receive
-credits are negotiated. Preposting managed receives covers the handshake,
-not unlimited traffic. Keep reading during bidirectional writes. RXE can
-retry a SEND when no receive is ready; iWARP need not. Size and pace
-traffic accordingly. For pipelined echo at depth `D`, use
-`SendRecvConfig::for_depth(D)?` on both endpoints. It reserves `D + 1`
-send slots and `max(8, 2 * D)` receives: the application may send the next
-window before the driver reposts the previous one. This is not flow
-control for arbitrary streams.
+`SendRecvConfig` specifies local data slots, by default one send and eight
+receives, each 64 KiB. `SendRecvConfig::for_depth(n)?` requests `n + 1`
+send slots and `max(8, 2 * n)` receive data slots for pipelined echo.
+For `D` receive data slots the stream preposts `D + 3` full-sized receives
+on the connector and `D + 2` on the acceptor: one spare for a deferred
+repost, one for FIN and, on the connector, one for DRAINED. For shared
+CQs sum `config.queue_depths(StreamRole::Connector)?` or the corresponding
+`StreamRole::Acceptor` reservation for each local endpoint.
+
+Each peer's send slot must fit the other's receive slot. No sizes or
+receive credits are negotiated. All messages consume the same FIFO, so
+the extra slots do not guarantee progress against arbitrary traffic. Keep
+reading during bidirectional writes. RXE can retry a SEND when no receive
+is ready; iWARP need not.
 
 - A scalar or vectored write copies a prefix directly into one registered
   slot. Only a posted SEND counts as accepted. A pending write retains no
   caller bytes. An empty write posts nothing.
-- Flush collects accepted SENDs, reporting completion errors. This does not
-  acknowledge application consumption. Close drains writes and disconnects
-  the whole connection; the wire format has no half-close marker.
-- Reads hold at most one partially consumed receive lease. Consuming its
-  last byte frees the slot for reposting. Empty SENDs are not EOF. Drain
-  queued payloads before reporting EOF on local close or peer disconnect.
-  The protocol cannot distinguish a peer abort from a graceful peer
-  disconnect solely from that event. Local faults are errors, not EOF.
+- Flush collects accepted data SENDs. Tokio `shutdown()` / futures `close()`
+  seals writes, drains data and sends FIN once. Neither waits for peer
+  consumption. Reads and replies in the opposite direction remain legal.
+- The stream owns explicit receive tickets in posting order. After copying
+  a message's last byte it reposts the slot, retrying a deferred repost
+  before collecting another message. It never reposts FIN or DRAINED.
+  Read EOF requires peer FIN after all earlier bytes, not just disconnect.
+- Both peers must read through EOF and call `finish().await` under a
+  caller-owned deadline. This also shuts down local writes if needed.
+  The [receive barrier](stream-shutdown.md#sendrecv-receive-barrier)
+  precedes connector-initiated disconnect and local retirement. Cancelling
+  a wait preserves progress; dropping the unfinished stream is abortive.
+  `abort()` requests forced teardown without waiting for retirement.
 
 ## Credit-ring stream
 
@@ -149,12 +155,17 @@ property; verbs cannot discover it. Use the credit ring if uncertain.
 
 ## Wire contract
 
-Both ring peers must upgrade together. The setup layout below is implemented;
-the [graceful shutdown handshake](stream-shutdown.md) is not. There is no
+Both peers must upgrade together. SEND/RECV implements directional shutdown;
+the rings implement the setup layout but not yet the
+[ring finish barrier](stream-shutdown.md#ring-finish-barrier). There is no
 version negotiation or fallback to the old credit (1) or read (2) formats.
 
-**Send/Recv** sends the payload as one RC SEND per message, without a
-transport header or ring token. Preserve message boundaries.
+**Send/Recv** uses plain RC SENDs without a transport header or setup
+token. All nonempty messages before FIN are data, including `0x02`.
+A zero-byte SEND is FIN. Only the acceptor sends a one-byte `0x02`
+DRAINED after receiving FIN and completing its own FIN. The connector
+waits for this marker before requesting disconnect. Raw QP SENDs still
+support empty messages without stream semantics.
 
 **Both rings** exchange one 32-byte plain SEND per direction before data.
 Multi-byte token fields are little-endian. Byte ranges are half-open.

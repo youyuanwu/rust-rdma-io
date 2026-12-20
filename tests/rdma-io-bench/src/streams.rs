@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use rdma_io::v3::stream::{
     CreditRingConfig, CreditRingStream, ReadRingConfig, ReadRingStream, SendRecvConfig,
-    SendRecvStream,
+    SendRecvStream, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
 use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
@@ -113,6 +113,7 @@ fn credit_config(size: usize, queue: usize) -> rdma_io::Result<CreditRingConfig>
 impl FdMode {
     fn driver_mode(
         self,
+        role: StreamRole,
         transport: &str,
         connections: usize,
         depth: usize,
@@ -126,8 +127,8 @@ impl FdMode {
         }
         let (send, recv) = match transport {
             "send-recv" => {
-                let config = SendRecvConfig::for_depth(depth)?;
-                (config.send.buffer_count, config.recv.buffer_count)
+                let slots = SendRecvConfig::for_depth(depth)?.queue_depths(role)?;
+                (slots.send as usize, slots.recv as usize)
             }
             "read-ring" => {
                 // Each QP also reserves a head READ and a token receive.
@@ -271,9 +272,13 @@ pub async fn v3_client(
     queue: usize,
 ) -> BenchResult {
     let addr = opts.connect;
-    let completion =
-        opts.completion_mode
-            .driver_mode(transport, opts.connections, opts.in_flight, queue)?;
+    let completion = opts.completion_mode.driver_mode(
+        StreamRole::Connector,
+        transport,
+        opts.connections,
+        opts.in_flight,
+        queue,
+    )?;
     let mut report =
         with_driver(
             addr,
@@ -367,9 +372,13 @@ pub async fn v3_server(
     queue: usize,
     shutdown: impl Future<Output = ()>,
 ) -> BenchResult {
-    let completion = opts
-        .completion_mode
-        .driver_mode(transport, opts.connections, depth, queue)?;
+    let completion = opts.completion_mode.driver_mode(
+        StreamRole::Acceptor,
+        transport,
+        opts.connections,
+        depth,
+        queue,
+    )?;
     with_driver(opts.bind, completion, async |handle, protocols| {
         let listener = Arc::new(handle.listen(opts.bind).await?);
         eprintln!(
@@ -431,15 +440,17 @@ mod tests {
 
     #[test]
     fn shared_fd_reserves_all_qp_slots() {
-        for (transport, depth, queue, send, recv) in [
-            ("send-recv", 1, 0, 8, 32),
-            ("send-recv", 8, 0, 36, 64),
-            ("read-ring", 1, 0, 68, 68),
-            ("read-ring", 1, 7, 32, 32),
+        for (role, transport, depth, queue, send, recv) in [
+            (StreamRole::Connector, "send-recv", 1, 0, 8, 44),
+            (StreamRole::Acceptor, "send-recv", 1, 0, 8, 40),
+            (StreamRole::Connector, "send-recv", 8, 0, 36, 76),
+            (StreamRole::Acceptor, "send-recv", 8, 0, 36, 72),
+            (StreamRole::Connector, "read-ring", 1, 0, 68, 68),
+            (StreamRole::Acceptor, "read-ring", 1, 7, 32, 32),
         ] {
             assert_eq!(
                 FdMode::SharedFd
-                    .driver_mode(transport, 4, depth, queue)
+                    .driver_mode(role, transport, 4, depth, queue)
                     .unwrap(),
                 CompletionMode::SharedFd(QueueDepths { send, recv })
             );
@@ -450,7 +461,11 @@ mod tests {
     fn reject_inapplicable_or_invalid_fd_budgets() {
         assert!(validate("echo", "tcp", 1500, 0, Some(FdMode::SharedFd)).is_err());
         for n in [0, i32::MAX as usize / 8 + 1, usize::MAX] {
-            assert!(FdMode::SharedFd.driver_mode("send-recv", n, 1, 0).is_err());
+            assert!(
+                FdMode::SharedFd
+                    .driver_mode(StreamRole::Connector, "send-recv", n, 1, 0)
+                    .is_err()
+            );
         }
     }
 

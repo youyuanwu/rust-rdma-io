@@ -11,6 +11,7 @@ use futures::future::{BoxFuture, Either, select};
 use futures::task::AtomicWaker;
 
 use super::ring::{ReceiveRing, RingWrite, TOKEN_SIZE};
+use super::{flushed, post_error};
 use crate::v3::{
     CloseReason, ExportedWords, PoolConfig, PostError, PreparedQueuePair, QueuePair, RecvEvent,
     RegisteredBuf, RegisteredBufPool, RemoteRegion, SharedExport, Submitted, op,
@@ -19,22 +20,6 @@ use crate::{Error, Result};
 
 type Receive = Submitted<op::Recv<RegisteredBuf>>;
 type Write = Submitted<op::Write<RegisteredBuf>>;
-
-pub(super) fn post_error<T>(error: PostError<T>) -> Error {
-    match error {
-        PostError::Rejected(error, _) | PostError::Fault(error) => error,
-    }
-}
-
-pub(super) fn flushed<T>(result: &Result<T>) -> bool {
-    matches!(
-        result,
-        Err(Error::WorkCompletion {
-            status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
-            ..
-        })
-    )
-}
 
 pub(super) fn prepost(
     prepared: &PreparedQueuePair,

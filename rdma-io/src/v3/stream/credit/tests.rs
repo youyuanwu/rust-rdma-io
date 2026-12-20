@@ -30,7 +30,7 @@ async fn final_drain(race: Race) {
             let prepared = handle.prepare_connect(listener.local_addr(), QueueDepths::default()).await.unwrap();
             let submitter = prepared.0.submitter.upgrade().unwrap();
             let ((mut stream, mut progress), (peer, peer_progress)) = tokio::try_join!(
-                CreditRingStream::establish(prepared, config, config.validate().unwrap(), Role::Connector),
+                CreditRingStream::establish(prepared, config, config.validate().unwrap(), StreamRole::Connector),
                 CreditRingStream::accept(&listener, config),
             ).unwrap();
             let qp = &peer.shared.qp;

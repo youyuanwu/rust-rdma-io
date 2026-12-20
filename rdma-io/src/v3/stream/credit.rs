@@ -10,7 +10,8 @@ use std::task::{Context, Poll, ready};
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::ring::{CreditWindow, ReceiveRing, decode_credit_token, encode_credit_token};
-use super::ring_io::{Notifications, Shared, Status, exchange, flushed, post_error, prepost};
+use super::ring_io::{Notifications, Shared, Status, exchange, prepost};
+use super::{StreamRole, flushed, post_error};
 use crate::v3::{
     DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths, RdmaBuf,
     RecvEvent, RegisteredBufPool, RegisteredWords, RemoteRegion, SharedRegisteredMemory, Submitted,
@@ -20,11 +21,6 @@ use crate::{Error, Result};
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests;
-
-enum Role {
-    Connector,
-    Acceptor,
-}
 
 /// The two windows count records (including padding), not bytes. Each
 /// send window must match the other endpoint's receive window out of band.
@@ -100,7 +96,7 @@ impl CreditRingStream {
     ) -> Result<(Self, CreditRingProgress)> {
         let rx = config.validate()?;
         let prepared = driver.prepare_connect(addr, QueueDepths::default()).await?;
-        Self::establish(prepared, config, rx, Role::Connector).await
+        Self::establish(prepared, config, rx, StreamRole::Connector).await
     }
 
     /// Accept and exchange ring tokens. A caller-supplied timeout around
@@ -111,14 +107,14 @@ impl CreditRingStream {
     ) -> Result<(Self, CreditRingProgress)> {
         let rx = config.validate()?;
         let prepared = listener.prepare_accept(QueueDepths::default()).await?;
-        Self::establish(prepared, config, rx, Role::Acceptor).await
+        Self::establish(prepared, config, rx, StreamRole::Acceptor).await
     }
 
     async fn establish(
         prepared: PreparedQueuePair,
         config: CreditRingConfig,
         rx: ReceiveRing,
-        role: Role,
+        role: StreamRole,
     ) -> Result<(Self, CreditRingProgress)> {
         let caps = prepared.capabilities()?;
         let depth = config.send_window + config.recv_window;
@@ -142,7 +138,7 @@ impl CreditRingStream {
         )?;
         let (token, receives) = prepost(&prepared, depth)?;
         let qp = prepared.establish().await?;
-        if matches!(role, Role::Connector) && qp.capabilities()?.read_capacity == 0 {
+        if role == StreamRole::Connector && qp.capabilities()?.read_capacity == 0 {
             return Err(Error::InvalidArg(
                 "credit-ring connector requires outbound READ capacity".into(),
             ));

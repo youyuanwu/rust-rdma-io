@@ -99,7 +99,9 @@ before using this with a new provider.
 Choose one receive policy per QP: supply each buffer with `recv_into(buf)`,
 or configure a plain SEND/RECV message pool and call `recv()`. Do not mix
 them on one receive queue: the next incoming message consumes a posted WR,
-not a particular application future. [Ring transports](transport-migration.md)
+not a particular application future. The [SEND/RECV byte stream](transport-migration.md#sendrecv-stream)
+owns explicit receives so that it can stop reposts at peer FIN.
+[Ring transports](transport-migration.md)
 use explicit receives for their setup token and subsequent doorbells, not
 the message pool. A doorbell lease and the ring bytes it announces have
 independent lifetimes. Unlike a `ReceivedBuf`, the remotely writable ring
