@@ -3,7 +3,7 @@ use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
 use crate::v3::op::private::Direction;
 use crate::v3::{CloseReason, CompletionMode, RdmaDriver, RegisteredBuf, TokioReactor};
 use crate::wc::WorkCompletion;
-use futures::{AsyncReadExt, FutureExt};
+use futures::AsyncReadExt;
 use std::task::Waker;
 use std::time::Duration;
 
@@ -68,14 +68,16 @@ async fn final_drain(race: Race) {
                     progress.credit = Some(posting.posted().unwrap());
                     submitter.dispatch(Direction::Send, wc).unwrap();
                     drop(submitter);
-                    assert!((&mut progress).now_or_never().is_none(), "credit flush ended progress");
-                    qp.close().await.unwrap();
                 }
             }
-            progress.await.unwrap();
-            peer_progress.await.unwrap();
+            let result = progress.await;
+            match race {
+                Race::RejectedWrite => assert!(result.is_err()),
+                Race::FlushedCredit => assert!(matches!(result, Err(Error::WorkCompletion { .. }))),
+            }
+            assert!(peer_progress.await.is_err());
             let mut tail = Vec::new();
-            stream.read_to_end(&mut tail).await.unwrap();
+            assert!(stream.read_to_end(&mut tail).await.is_err());
             assert_eq!(tail, match race {
                 Race::RejectedWrite => b"st".as_slice(),
                 Race::FlushedCredit => b"ast",
@@ -92,6 +94,6 @@ async fn rejected_write_preserves_final_receive() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
-async fn flushed_credit_waits_for_disconnect() {
+async fn flushed_credit_fails_progress_without_waiting_for_disconnect() {
     final_drain(Race::FlushedCredit).await;
 }

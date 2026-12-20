@@ -70,13 +70,15 @@ let client = MyServiceClient::new(channel);
 
 ### Ring Buffer Transports
 
-`ReadRingStream` and `CreditRingStream` return `(stream, progress)`. Drive
-each protocol future independently on both endpoints, including reconnects.
+`ReadRingStream` and `CreditRingStream` return `(stream, progress)`. Wrap
+the pair in `Handoff` before exposing it to tonic. Drive the resulting
+future independently on both endpoints, including reconnects.
 For example, with an application-owned `Arc<Mutex<JoinSet<rdma_io::Result<()>>>>`
 named `tasks`:
 
 ```rust
 use rdma_io::v3::stream::{ReadRingConfig, ReadRingStream};
+use rdma_io_tonic::Handoff;
 
 let driver = handle.clone();
 let protocols = tasks.clone();
@@ -84,17 +86,22 @@ let connector = RdmaConnector::new(move |addr| {
     let driver = driver.clone();
     let protocols = protocols.clone();
     async move {
-        let (stream, progress) =
+        let pair =
             ReadRingStream::connect(&driver, addr, ReadRingConfig::default()).await?;
+        let (stream, progress) = Handoff::<ReadRingStream>::new(pair);
         protocols.lock().unwrap().spawn(progress);
         Ok(stream)
     }
 });
 ```
 
-Do the same for `ReadRingStream::accept`. Supervise and join the tasks,
-checking both join and protocol results; dropping a live protocol future
-aborts its connection. See the [benchmark](../tests/rdma-io-bench/src/streams.rs)
+Do the same for `ReadRingStream::accept`. Dropping the adapter transfers
+the stream into a reserved one-shot slot. The caller-driven future resumes
+write shutdown, drains abandoned incoming bytes through FIN and calls
+`finish`. This establishes a local transport result, not HTTP or TLS success.
+Bound the entire wait, including adapter release. Join the tasks before
+driver shutdown, checking both join and protocol results; dropping a live
+protocol future aborts its connection. See the [benchmark](../tests/rdma-io-bench/src/streams.rs)
 for error propagation and bounded setup and shutdown.
 
 ### TLS (mTLS with OpenSSL)
@@ -104,7 +111,7 @@ Enable the `tls` feature for TLS support via [`tonic-tls`](https://crates.io/cra
 Use `incoming` and `connector` from above before passing them to tonic.
 The adapter exposes socket-style flush for already-posted writes because
 OpenSSL cannot wait for a pending BIO flush. Shutdown still waits for local
-writes and disconnects the entire QP; it is not a half-close (see
+writes and sends a directional FIN; it does not disconnect the QP (see
 [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99)).
 
 **Server:**

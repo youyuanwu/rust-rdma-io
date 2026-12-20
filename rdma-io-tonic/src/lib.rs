@@ -39,4 +39,4 @@ mod stream;
 
 pub use connector::RdmaConnector;
 pub use incoming::RdmaIncoming;
-pub use stream::{RdmaConnectInfo, TokioRdmaStream};
+pub use stream::{Handoff, RdmaConnectInfo, TokioRdmaStream};

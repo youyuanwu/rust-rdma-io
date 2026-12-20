@@ -2,18 +2,18 @@
 
 [v3 overview](README.md) | [Current streams](transport-migration.md) | [QP teardown](teardown.md)
 
-**Proposal for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99).**
-The [ring setup layout](#ring-control-region) and direct
-[SEND/RECV shutdown](#sendrecv-receive-barrier) are implemented. Ring
-shutdown and adapter handoff are not yet implemented.
+**Design for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99).**
+All three direct streams implement directional shutdown. The tonic
+[ring handoff](../../../rdma-io-tonic/README.md#ring-buffer-transports)
+drains released streams. Full owner supervision, deadline escalation
+and provider validation remain rollout work.
 Upgrade both endpoints together. Keep `rdma_io::v3` and the three concrete
 streams. Implement shutdown in the streams using public QP operations.
 Use [read-only word publication](#ring-control-region) to cover two
 words in one registration. No driver, operation registry, managed-pool or
 CM changes. No new executor, background thread or CQ reader.
 
-Today [ring close](../../../rdma-io/src/v3/stream/ring_io.rs) still disconnects
-the QP after draining local writes. That can interrupt the peer's final reply,
+Disconnecting the QP after draining local writes can interrupt the peer's final reply,
 TLS `close_notify` or credit SEND. Picking a different endpoint to close
 first just moves the race. FIN ends application data in one direction.
 Disconnect also requires knowing which protocol operations and receive
@@ -295,9 +295,10 @@ Another ACK would just move this uncertainty to a different SEND.
 ### Ring finish barrier
 
 The connector reads **four bytes at offset 4** of the acceptor's
-[control region](#ring-control-region). Read ring can reuse its local
-four-byte sample buffer after collecting the last head READ. Credit ring
-needs a local four-byte registered destination on the connector. Check
+[control region](#ring-control-region). Both protocols reuse the completed
+setup token receive buffer for one-byte marker SENDs and then a four-byte
+registered slice for finish READs. These operations cannot overlap, so
+neither ring needs an additional registration for probes. Check
 nonzero negotiated `read_capacity` at establishment on both read-ring
 endpoints and on the credit-ring connector. Fail unsupported setup rather
 than switching protocols. SEND/RECV needs neither grant nor READ.
@@ -496,8 +497,9 @@ On success, stop admission and reconnects, release upper-layer owners,
 and concurrently collect their results, handoffs and protocol results.
 Never wait for all owners to exit before servicing handoffs. Release a
 reservation only when its required results have been accounted for.
-Then request driver shutdown and check its join and return value. Reverse
-the current [driver-first order](../../../tests/rdma-io-bench/src/streams.rs).
+Then request driver shutdown and check its join and return value. The
+[benchmark](../../../tests/rdma-io-bench/src/streams.rs) joins ring handoffs
+and progress before successful driver shutdown.
 Each endpoint reports its own workload, transport and driver outcomes.
 The [benchmark runner](../../../tests/e2e/playbooks/bench_run.yml), not
 either stream, requires success from both endpoints before publishing

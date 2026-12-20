@@ -11,7 +11,7 @@ use rdma_io::v3::stream::{
     SendRecvStream, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
-use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
+use rdma_io_tonic::{Handoff, RdmaConnector, RdmaIncoming, TokioRdmaStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -52,8 +52,8 @@ pub fn validate(
     if transport != "send-recv" && !(1..=65535).contains(&size) {
         return Err("v3 rings require --ring-max-msg in 1..=65535".into());
     }
-    if transport == "read-ring" && queue != 0 && !(3..i32::MAX as usize).contains(&queue) {
-        return Err("v3 read-ring requires --ring-queue-depth 0 or 3..=2147483646".into());
+    if transport == "read-ring" && queue != 0 && !(3..=i32::MAX as usize - 2).contains(&queue) {
+        return Err("v3 read-ring requires --ring-queue-depth 0 or 3..=2147483645".into());
     }
     Ok(())
 }
@@ -94,7 +94,7 @@ fn read_config(size: usize, queue: usize, depth: usize) -> ReadRingConfig {
 }
 
 fn credit_config(size: usize, queue: usize) -> rdma_io::Result<CreditRingConfig> {
-    // v3 posts both data and credit notifications plus the token on the default RQ.
+    // Preserve the seven-record benchmark window independently of control headroom.
     let max = (QueueDepths::default().recv as usize - 1) / 2;
     let window = if queue == 0 { max } else { queue };
     if window > max {
@@ -131,12 +131,11 @@ impl FdMode {
                 (slots.send as usize, slots.recv as usize)
             }
             "read-ring" => {
-                // Each QP also reserves a head READ and a token receive.
-                let slots = read_pipeline(queue, depth) + 1;
-                (slots, slots)
+                let pipeline = read_pipeline(queue, depth);
+                (pipeline + 1, pipeline + 2)
             }
             "credit-ring" => {
-                let qp = QueueDepths::default();
+                let qp = credit_config(1, queue)?.queue_depths()?;
                 (qp.send as usize, qp.recv as usize)
             }
             _ => return Err(format!("unsupported v3 transport: {transport}").into()),
@@ -218,6 +217,13 @@ async fn with_driver<T>(
             return Err("v3 driver stopped during benchmark".into());
         }
     };
+    let result = match result {
+        Ok(value) => match tokio::time::timeout(Duration::from_secs(4), protocols.finish()).await {
+            Ok(done) => done.map(|()| value),
+            Err(_) => Err("v3 ring progress shutdown timed out".into()),
+        },
+        Err(error) => Err(error),
+    };
     if result.is_err() {
         handle.abort();
     } else {
@@ -231,9 +237,6 @@ async fn with_driver<T>(
             return Err("v3 driver shutdown timed out".into());
         }
     }
-    tokio::time::timeout(Duration::from_secs(4), protocols.finish())
-        .await
-        .map_err(|_| "v3 ring progress shutdown timed out")??;
     result
 }
 
@@ -279,45 +282,48 @@ pub async fn v3_client(
         opts.in_flight,
         queue,
     )?;
-    let mut report =
-        with_driver(
-            addr,
-            completion,
-            async |handle, protocols| match transport {
-                "send-recv" => {
-                    let config = send_recv_config(mode, opts.in_flight, opts.payload)?;
-                    let open = move |addr| {
-                        let driver = handle.clone();
-                        async move { SendRecvStream::connect(&driver, addr, config).await }
-                    };
-                    client(open, opts, mode, transport).await
-                }
-                "read-ring" => {
-                    let config = read_config(size, queue, opts.in_flight);
-                    let open = move |addr| {
-                        let driver = handle.clone();
-                        let protocols = protocols.clone();
-                        async move {
-                            protocols.drive(ReadRingStream::connect(&driver, addr, config).await?)
-                        }
-                    };
-                    client(open, opts, mode, transport).await
-                }
-                "credit-ring" => {
-                    let config = credit_config(size, queue)?;
-                    let open = move |addr| {
-                        let driver = handle.clone();
-                        let protocols = protocols.clone();
-                        async move {
-                            protocols.drive(CreditRingStream::connect(&driver, addr, config).await?)
-                        }
-                    };
-                    client(open, opts, mode, transport).await
-                }
-                _ => Err(format!("unsupported v3 transport: {transport}").into()),
-            },
-        )
-        .await?;
+    let mut report = with_driver(
+        addr,
+        completion,
+        async |handle, protocols| match transport {
+            "send-recv" => {
+                let config = send_recv_config(mode, opts.in_flight, opts.payload)?;
+                let open = move |addr| {
+                    let driver = handle.clone();
+                    async move { SendRecvStream::connect(&driver, addr, config).await }
+                };
+                client(open, opts, mode, transport).await
+            }
+            "read-ring" => {
+                let config = read_config(size, queue, opts.in_flight);
+                let open = move |addr| {
+                    let driver = handle.clone();
+                    let protocols = protocols.clone();
+                    async move {
+                        protocols.drive(Handoff::<ReadRingStream>::new(
+                            ReadRingStream::connect(&driver, addr, config).await?,
+                        ))
+                    }
+                };
+                client(open, opts, mode, transport).await
+            }
+            "credit-ring" => {
+                let config = credit_config(size, queue)?;
+                let open = move |addr| {
+                    let driver = handle.clone();
+                    let protocols = protocols.clone();
+                    async move {
+                        protocols.drive(Handoff::<CreditRingStream>::new(
+                            CreditRingStream::connect(&driver, addr, config).await?,
+                        ))
+                    }
+                };
+                client(open, opts, mode, transport).await
+            }
+            _ => Err(format!("unsupported v3 transport: {transport}").into()),
+        },
+    )
+    .await?;
     report.api_version = Some("v3");
     report.completion_mode = Some(opts.completion_mode);
     report.print(&opts.report);
@@ -399,7 +405,11 @@ pub async fn v3_server(
                 let streams = RdmaIncoming::fail_fast(move || {
                     let l = listener.clone();
                     let protocols = protocols.clone();
-                    async move { protocols.drive(ReadRingStream::accept(&l, config).await?) }
+                    async move {
+                        protocols.drive(Handoff::<ReadRingStream>::new(
+                            ReadRingStream::accept(&l, config).await?,
+                        ))
+                    }
                 });
                 serve(streams, opts, mode, shutdown).await
             }
@@ -408,7 +418,11 @@ pub async fn v3_server(
                 let streams = RdmaIncoming::fail_fast(move || {
                     let l = listener.clone();
                     let protocols = protocols.clone();
-                    async move { protocols.drive(CreditRingStream::accept(&l, config).await?) }
+                    async move {
+                        protocols.drive(Handoff::<CreditRingStream>::new(
+                            CreditRingStream::accept(&l, config).await?,
+                        ))
+                    }
                 });
                 serve(streams, opts, mode, shutdown).await
             }
@@ -445,8 +459,10 @@ mod tests {
             (StreamRole::Acceptor, "send-recv", 1, 0, 8, 40),
             (StreamRole::Connector, "send-recv", 8, 0, 36, 76),
             (StreamRole::Acceptor, "send-recv", 8, 0, 36, 72),
-            (StreamRole::Connector, "read-ring", 1, 0, 68, 68),
-            (StreamRole::Acceptor, "read-ring", 1, 7, 32, 32),
+            (StreamRole::Connector, "read-ring", 1, 0, 68, 72),
+            (StreamRole::Acceptor, "read-ring", 1, 7, 32, 36),
+            (StreamRole::Connector, "credit-ring", 1, 0, 64, 68),
+            (StreamRole::Acceptor, "credit-ring", 1, 2, 64, 28),
         ] {
             assert_eq!(
                 FdMode::SharedFd

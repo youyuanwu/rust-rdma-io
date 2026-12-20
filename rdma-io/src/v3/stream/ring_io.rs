@@ -11,10 +11,11 @@ use futures::future::{BoxFuture, Either, select};
 use futures::task::AtomicWaker;
 
 use super::ring::{ReceiveRing, RingWrite, TOKEN_SIZE};
-use super::{flushed, post_error};
+use super::{StreamRole, flushed, post_error};
 use crate::v3::{
-    CloseReason, ExportedWords, PoolConfig, PostError, PreparedQueuePair, QueuePair, RecvEvent,
-    RegisteredBuf, RegisteredBufPool, RemoteRegion, SharedExport, Submitted, op,
+    CloseReason, ExportedWords, PoolConfig, PostError, PreparedQueuePair, QueuePair, RdmaBuf,
+    RdmaBufMut, RecvEvent, RegisteredBuf, RegisteredBufPool, RegisteredSlice, RemoteRegion,
+    SharedExport, Submitted, op,
 };
 use crate::{Error, Result};
 
@@ -80,7 +81,7 @@ pub(super) async fn exchange(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Status {
     Active,
-    Eof,
+    Retired,
     Failed,
 }
 
@@ -88,6 +89,10 @@ pub(super) struct State<T> {
     pub tx: Option<T>,
     pub waiting_for_tx: bool,
     pub rx: ReceiveRing,
+    pub sealed: bool,
+    fin_sent: bool,
+    peer_fin: bool,
+    eof: bool,
     writes: VecDeque<Write>,
     status: Status,
 }
@@ -95,7 +100,8 @@ pub(super) struct State<T> {
 pub(super) struct Shared<T> {
     pub qp: QueuePair,
     grant: SharedExport,
-    head: Option<ExportedWords>,
+    control: ExportedWords,
+    credits: bool,
     pub state: Mutex<State<T>>,
     reader: AtomicWaker,
     pub writer: AtomicWaker,
@@ -106,7 +112,8 @@ impl<T> Shared<T> {
     pub fn new(
         qp: QueuePair,
         grant: SharedExport,
-        head: Option<ExportedWords>,
+        control: ExportedWords,
+        credits: bool,
         tx: T,
         rx: ReceiveRing,
         depth: usize,
@@ -114,11 +121,16 @@ impl<T> Shared<T> {
         Arc::new(Self {
             qp,
             grant,
-            head,
+            control,
+            credits,
             state: Mutex::new(State {
                 tx: Some(tx),
                 waiting_for_tx: false,
                 rx,
+                sealed: false,
+                fin_sent: false,
+                peer_fin: false,
+                eof: false,
                 writes: VecDeque::with_capacity(depth),
                 status: Status::Active,
             }),
@@ -128,26 +140,39 @@ impl<T> Shared<T> {
         })
     }
 
-    pub fn finish(&self, status: Status) {
+    pub fn abort(&self) {
         let mut state = self.state.lock().unwrap();
         if state.status != Status::Active {
             return;
         }
-        state.status = status;
+        state.status = Status::Failed;
         drop(state);
-        if status == Status::Failed {
-            self.qp.abort();
-        }
+        self.qp.abort();
         self.reader.wake();
         self.writer.wake();
         self.progress.wake();
+    }
+
+    pub fn complete(&self, result: Result<()>) -> Result<()> {
+        if result.is_err() {
+            self.abort();
+            return result;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.status == Status::Failed {
+            return Err(Error::ConnectionFault("ring aborted during retirement"));
+        }
+        state.status = Status::Retired;
+        drop(state);
+        self.writer.wake();
+        Ok(())
     }
 
     // Keep the ledger exclusive across synchronous posting without holding
     // the state mutex over verbs. A racing head READ post also takes it.
     pub fn begin_post(&self, cx: &mut Context<'_>) -> Poll<io::Result<(T, usize)>> {
         let mut state = self.state.lock().unwrap();
-        if state.status != Status::Active {
+        if state.status != Status::Active || state.sealed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let Some(tx) = state.tx.take() else {
@@ -208,7 +233,7 @@ impl<T> Shared<T> {
                 Poll::Pending
             }
             Err(error) => {
-                self.finish(Status::Failed);
+                self.abort();
                 Poll::Ready(Err(io::Error::other(error)))
             }
         }
@@ -217,8 +242,9 @@ impl<T> Shared<T> {
     // Serialize publication with consumption and reposting so a delayed
     // publisher cannot overwrite a newer head with an older sample.
     fn publish_head(&self, rx: &ReceiveRing) {
-        if let Some(head) = &self.head {
-            head.store(0, u32::from_ne_bytes(rx.head_bytes()))
+        if !self.credits {
+            self.control
+                .store(0, u32::from_ne_bytes(rx.head_bytes()))
                 .expect("word registrations are nonempty");
         }
     }
@@ -249,8 +275,8 @@ impl<T> Shared<T> {
         }
         self.reader.register(cx.waker());
         let mut state = self.state.lock().unwrap();
-        if state.status == Status::Failed {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        if state.eof {
+            return Poll::Ready(Ok(0));
         }
         let before = state.rx.credits();
         match state.rx.read_prefix(capacity, |offset, n| {
@@ -260,17 +286,28 @@ impl<T> Shared<T> {
                 if state.rx.credits() != before {
                     self.publish_head(&state.rx);
                     drop(state);
-                    if self.head.is_none() {
+                    if self.credits {
                         self.progress.wake();
                     }
                 }
                 Poll::Ready(Ok(n))
             }
-            Err(Error::WouldBlock) if state.status == Status::Eof => Poll::Ready(Ok(0)),
+            Err(Error::WouldBlock) if state.peer_fin => {
+                state.eof = true;
+                Poll::Ready(Ok(0))
+            }
+            Err(Error::WouldBlock) if state.status == Status::Failed => {
+                let kind = if self.qp.close_reason() == Some(CloseReason::PeerDisconnected) {
+                    io::ErrorKind::UnexpectedEof
+                } else {
+                    io::ErrorKind::ConnectionAborted
+                };
+                Poll::Ready(Err(kind.into()))
+            }
             Err(Error::WouldBlock) => Poll::Pending,
             Err(error) => {
                 drop(state);
-                self.finish(Status::Failed);
+                self.abort();
                 Poll::Ready(Err(io::Error::other(error)))
             }
         }
@@ -290,19 +327,45 @@ impl<T> Shared<T> {
     }
 
     pub fn poll_close(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush(cx))?;
-        if !self.qp.is_closing() {
-            self.qp.request_close();
+        self.writer.register(cx.waker());
+        let mut state = self.state.lock().unwrap();
+        if state.status == Status::Failed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        match self.state.lock().unwrap().status {
-            Status::Active => Poll::Pending,
-            Status::Failed => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Status::Eof => Poll::Ready(Ok(())),
+        if state.fin_sent {
+            return Poll::Ready(Ok(()));
         }
+        if !state.sealed {
+            state.sealed = true;
+            drop(state);
+            self.progress.wake();
+        }
+        Poll::Pending
     }
 
-    fn collect_writes(&self, cx: &mut Context<'_>) -> Result<()> {
+    pub async fn finish(&self) -> io::Result<()> {
+        if !self.state.lock().unwrap().eof {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read through EOF before finish",
+            ));
+        }
+        std::future::poll_fn(|cx| {
+            ready!(self.poll_close(cx))?;
+            match self.state.lock().unwrap().status {
+                Status::Active => Poll::Pending,
+                Status::Failed => Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
+                Status::Retired => Poll::Ready(Ok(())),
+            }
+        })
+        .await
+    }
+
+    fn collect_writes(&self, cx: &mut Context<'_>) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
+        if state.status == Status::Failed {
+            return Err(Error::ConnectionFault("ring aborted"));
+        }
         let before = state.writes.len();
         while let Some(ticket) = state.writes.front_mut() {
             let Poll::Ready((result, _)) = Pin::new(ticket).poll(cx) else {
@@ -311,27 +374,63 @@ impl<T> Shared<T> {
             result?;
             state.writes.pop_front();
         }
+        // Admission and the sender ledger must both be quiescent before FIN.
+        if state.sealed && state.tx.is_none() {
+            state.waiting_for_tx = true;
+        }
+        let drained = state.sealed && state.tx.is_some() && state.writes.is_empty();
         if state.writes.len() != before {
             drop(state);
             self.writer.wake();
         }
-        Ok(())
+        Ok(drained)
     }
+}
+
+const FIN: u8 = 1;
+const DRAINED: u8 = 2;
+
+enum Shutdown {
+    Data,
+    Fin(Submitted<op::Send<RegisteredBuf>>),
+    FinSent,
+    Drained(Submitted<op::Send<RegisteredBuf>>),
+    DrainedSent,
+    Probe(Submitted<op::Read<RegisteredSlice>>),
+    Closing,
 }
 
 pub(super) struct Notifications {
     receives: VecDeque<Receive>,
     repost: Option<(RecvEvent, RegisteredBuf)>,
+    role: StreamRole,
+    remote_control: RemoteRegion,
+    token: Option<RegisteredBuf>,
+    shutdown: Shutdown,
+    pub peer_fin: bool,
+    peer_drained: bool,
     retirement: BoxFuture<'static, Result<()>>,
     retired: bool,
 }
 
 impl Notifications {
-    pub fn new(qp: &QueuePair, receives: VecDeque<Receive>) -> Self {
+    pub fn new(
+        qp: &QueuePair,
+        receives: VecDeque<Receive>,
+        role: StreamRole,
+        remote_control: RemoteRegion,
+        token: RegisteredBuf,
+    ) -> Self {
         let observer = qp.clone();
         Self {
             receives,
             repost: None,
+            role,
+            remote_control,
+            token: Some(token),
+            shutdown: Shutdown::Data,
+            peer_fin: false,
+            peer_drained: false,
             retired: false,
             retirement: Box::pin(async move {
                 match observer.closed().await {
@@ -344,7 +443,7 @@ impl Notifications {
         }
     }
 
-    pub fn start<T>(&mut self, shared: &Shared<T>, cx: &mut Context<'_>) -> Result<()> {
+    pub fn start<T>(&mut self, shared: &Shared<T>, cx: &mut Context<'_>) -> Result<bool> {
         shared.progress.register(cx.waker());
         if !self.retired
             && let Poll::Ready(result) = self.retirement.as_mut().poll(cx)
@@ -355,13 +454,15 @@ impl Notifications {
         shared.collect_writes(cx)
     }
 
-    // Repost before applying any event. Process at most one RQ per turn.
-    pub fn drain(
+    // Repost ordinary notifications before applying them. Each marker has
+    // its own extra receive budget and is never reposted.
+    pub fn drain<T>(
         &mut self,
-        qp: &QueuePair,
+        shared: &Shared<T>,
         cx: &mut Context<'_>,
         mut apply: impl FnMut(RecvEvent, bool) -> Result<bool>,
     ) -> Result<()> {
+        let qp = &shared.qp;
         let budget = self.receives.len() + usize::from(self.repost.is_some());
         for _ in 0..budget {
             let (event, slot) = if let Some(pending) = self.repost.take() {
@@ -377,6 +478,37 @@ impl Notifications {
                 }
                 (result?, slot)
             };
+            if self.peer_drained || (self.peer_fin && !shared.credits) {
+                return Err(Error::ConnectionFault("message after final ring marker"));
+            }
+            match event {
+                RecvEvent::Message { imm: None, .. } => {
+                    match slot.as_slice() {
+                        [FIN] if !self.peer_fin => {
+                            self.peer_fin = true;
+                            shared.state.lock().unwrap().peer_fin = true;
+                            shared.reader.wake();
+                        }
+                        [DRAINED]
+                            if shared.credits
+                                && self.peer_fin
+                                && !matches!(self.shutdown, Shutdown::Data) =>
+                        {
+                            self.peer_drained = true;
+                        }
+                        _ => {
+                            return Err(Error::ConnectionFault(
+                                "invalid or out-of-order ring marker",
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                RecvEvent::RemoteWrite { .. } if self.peer_fin => {
+                    return Err(Error::ConnectionFault("ring WRITE after FIN"));
+                }
+                _ => {}
+            }
             let reposted = if qp.is_closing() {
                 false
             } else {
@@ -406,15 +538,148 @@ impl Notifications {
         Ok(())
     }
 
-    pub fn drained<T>(&self, shared: &Shared<T>) -> bool {
-        if !self.retired || !self.receives.is_empty() || self.repost.is_some() {
-            return false;
+    // Reuse the completed token RECV for both marker SENDs and the four-byte
+    // finish READ. These operations never overlap one another.
+    fn post_marker(&mut self, qp: &QueuePair, cx: &mut Context<'_>, marker: u8) -> Result<()> {
+        let mut slot = self.token.take().expect("idle control slot");
+        slot.as_mut_slice()[0] = marker;
+        slot.set_len(1)?;
+        match qp.try_submit(op::Send::new(slot)) {
+            Ok(ticket) => {
+                self.shutdown = if marker == FIN {
+                    Shutdown::Fin(ticket)
+                } else {
+                    Shutdown::Drained(ticket)
+                };
+            }
+            Err(PostError::Rejected(Error::WouldBlock, op)) => self.token = Some(op.into_inner()),
+            Err(error) => return Err(post_error(error)),
         }
-        let mut state = shared.state.lock().unwrap();
-        if state.tx.is_none() {
-            state.waiting_for_tx = true;
-            return false;
+        cx.waker().wake_by_ref();
+        Ok(())
+    }
+
+    fn probe(&mut self, qp: &QueuePair, cx: &mut Context<'_>) -> Result<()> {
+        let sample = self.token.take().expect("idle control slot").slice(..4);
+        match qp.try_submit(op::Read::new(sample, self.remote_control, 4)) {
+            Ok(ticket) => self.shutdown = Shutdown::Probe(ticket),
+            Err(PostError::Rejected(Error::WouldBlock, op)) => {
+                self.token = Some(op.into_inner().into_inner());
+            }
+            Err(error) => return Err(post_error(error)),
         }
-        state.writes.is_empty()
+        cx.waker().wake_by_ref();
+        Ok(())
+    }
+
+    pub fn poll_shutdown<T>(
+        &mut self,
+        shared: &Shared<T>,
+        cx: &mut Context<'_>,
+        can_send_fin: bool,
+        credits_drained: bool,
+    ) -> Poll<Result<()>> {
+        let qp = &shared.qp;
+        if matches!(self.shutdown, Shutdown::Closing) {
+            if !self.retired || !self.receives.is_empty() {
+                return Poll::Pending;
+            }
+            let expected = match self.role {
+                StreamRole::Connector => CloseReason::LocalClose,
+                StreamRole::Acceptor => CloseReason::PeerDisconnected,
+            };
+            return if qp.close_reason() == Some(expected) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Ready(Err(Error::ConnectionFault("unexpected ring disconnect")))
+            };
+        }
+        if qp.close_reason().is_some() {
+            // Let the driver dispatch any remaining ordered receives.
+            if !self.retired || !self.receives.is_empty() || self.repost.is_some() {
+                return Poll::Pending;
+            }
+            return Poll::Ready(Err(Error::ConnectionFault(
+                "disconnect before ring barrier",
+            )));
+        }
+        match &mut self.shutdown {
+            Shutdown::Data => {
+                if can_send_fin {
+                    self.post_marker(qp, cx, FIN)?;
+                }
+                return Poll::Pending;
+            }
+            Shutdown::Fin(ticket) => {
+                let (result, slot) = ready!(Pin::new(ticket).poll(cx));
+                result?;
+                self.token = Some(slot);
+                self.shutdown = Shutdown::FinSent;
+                shared.state.lock().unwrap().fin_sent = true;
+                shared.writer.wake();
+            }
+            Shutdown::Drained(ticket) => {
+                let (result, slot) = ready!(Pin::new(ticket).poll(cx));
+                result?;
+                self.token = Some(slot);
+                self.shutdown = Shutdown::DrainedSent;
+            }
+            Shutdown::Probe(ticket) => {
+                let (result, sample) = ready!(Pin::new(ticket).poll(cx));
+                result?;
+                match u32::from_ne_bytes(sample.as_slice().try_into().expect("four-byte READ")) {
+                    0 => {
+                        self.token = Some(sample.into_inner());
+                        self.shutdown = if shared.credits {
+                            Shutdown::DrainedSent
+                        } else {
+                            Shutdown::FinSent
+                        };
+                        cx.waker().wake_by_ref();
+                    }
+                    u32::MAX => {
+                        if qp.is_closing() {
+                            return Poll::Ready(Err(Error::ConnectionFault(
+                                "disconnect before READY",
+                            )));
+                        }
+                        self.shutdown = Shutdown::Closing;
+                        qp.request_close();
+                    }
+                    _ => {
+                        return Poll::Ready(Err(Error::ConnectionFault(
+                            "invalid ring finish word",
+                        )));
+                    }
+                }
+                return Poll::Pending;
+            }
+            Shutdown::FinSent | Shutdown::DrainedSent => {}
+            Shutdown::Closing => unreachable!(),
+        }
+        if !self.peer_fin || !credits_drained {
+            return Poll::Pending;
+        }
+        if shared.credits {
+            if matches!(self.shutdown, Shutdown::FinSent) {
+                self.post_marker(qp, cx, DRAINED)?;
+                return Poll::Pending;
+            }
+            if !self.peer_drained {
+                return Poll::Pending;
+            }
+        }
+        match self.role {
+            StreamRole::Connector => self.probe(qp, cx)?,
+            StreamRole::Acceptor => {
+                let state = shared.state.lock().unwrap();
+                if state.status != Status::Active || qp.is_closing() {
+                    return Poll::Ready(Err(Error::ConnectionFault("ring closed before READY")));
+                }
+                shared.control.store(1, u32::MAX)?;
+                self.shutdown = Shutdown::Closing;
+            }
+        }
+        Poll::Pending
     }
 }

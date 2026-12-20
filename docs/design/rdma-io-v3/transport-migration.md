@@ -92,7 +92,7 @@ is ready; iWARP need not.
 (x86-64 or AArch64), InfiniBand/RoCE immediate data and
 [coherent registered memory](ring-streams.md#receive-copy-boundary).
 The connector also requires outbound READ capacity for the
-[planned finish probe](stream-shutdown.md#ring-finish-barrier). Ordinary
+[finish probe](stream-shutdown.md#ring-finish-barrier). Ordinary
 credit-ring traffic does not issue READs.
 The stream requires an independently driven
 protocol future **in addition to** the core driver. No hidden task is
@@ -101,7 +101,7 @@ spawned. For example, on the connecting side with Tokio:
 ```rust
 use rdma_io::v3::stream::{CreditRingConfig, CreditRingStream};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 let config = CreditRingConfig::default();
 let setup = CreditRingStream::connect(&driver, addr, config);
@@ -109,6 +109,9 @@ let (mut stream, protocol) = tokio::time::timeout(Duration::from_secs(5), setup)
 let progress = tokio::spawn(protocol);
 stream.write_all(b"hello").await?;
 stream.shutdown().await?;
+let mut reply = Vec::new();
+stream.read_to_end(&mut reply).await?;
+stream.finish().await?;
 progress.await??;
 ```
 
@@ -127,8 +130,11 @@ must fit before connecting. Unsupported configurations never switch protocols.
 
 Flush waits for local WRITE completions, not returned credits. A blocked
 write retains no application bytes. Shutdown drains accepted writes and
-disconnects the entire QP. Read buffered data before EOF, even after the
-protocol future has completed. Avoid two unbounded write-only peers:
+sends FIN without waiting for the peer's reply. Continue driving progress:
+credit returns remain necessary until peer FIN. Read buffered data before
+EOF, even after the protocol future has completed. Both endpoints must
+call `finish()` after reading EOF. Bound the exchange and driver joins with
+caller deadlines. Avoid two unbounded write-only peers:
 application reads must eventually return byte and record capacity.
 
 ## Read-ring stream
@@ -141,8 +147,8 @@ bytes, with a 1,500-byte message limit, a one-byte gap and a 128-byte
 reserve. Match `send_pipeline` to the peer's `recv_pipeline` (default
 43, minimum three). The default matches the original 65,536 / 1,500
 pipeline. Each connection [requests queue depths](execution.md#connection-management)
-of `send_pipeline + 1` and `recv_pipeline + 1` for the additional head READ
-and token RECV. Setup fails rather than silently shrinking the agreed
+of `send_pipeline + 1` and `recv_pipeline + 2` for the additional head READ,
+token RECV and FIN. Setup fails rather than silently shrinking the agreed
 pipeline. The threshold must leave at least one usable byte in the **peer's** ring.
 
 Data travels by pipelined WRITE_WITH_IMM. A four-byte RDMA READ refreshes
@@ -151,13 +157,13 @@ are involved. In addition to the credit ring's platform requirements,
 this requires an outbound READ credit, matching native byte order and
 [coherent, untorn head samples](ring-streams.md#head-publication-and-grant-release).
 As in the original protocol, selecting this stream assumes the last
-property; verbs cannot discover it. Use the credit ring if uncertain.
+property; verbs cannot discover it. Both rings require coherent four-byte
+samples of the finish word at shutdown.
 
 ## Wire contract
 
-Both peers must upgrade together. SEND/RECV implements directional shutdown;
-the rings implement the setup layout but not yet the
-[ring finish barrier](stream-shutdown.md#ring-finish-barrier). There is no
+Both peers must upgrade together. All three streams implement
+[directional shutdown](stream-shutdown.md). There is no
 version negotiation or fallback to the old credit (1) or read (2) formats.
 
 **Send/Recv** uses plain RC SENDs without a transport header or setup
@@ -183,7 +189,14 @@ The remote-write ring and remote-read control region must have distinct
 keys and disjoint ranges. The control region is four-byte aligned and
 contains two native-endian `u32` words initialized to zero. The first
 is the consumed head on read ring and reserved on credit ring. The second
-is reserved for shutdown on both rings and currently remains zero.
+is the finish word. Only the acceptor changes it, to `u32::MAX` after
+the [ring finish barrier](stream-shutdown.md#ring-finish-barrier) prerequisites.
+The connector must successfully READ that value at offset four before
+requesting disconnect. No finish READ runs during data transfer.
+
+Both rings use one-byte plain SENDs for FIN (`0x01`). Credit ring additionally
+exchanges DRAINED (`0x02`) after both FINs and completion of earlier credit
+SENDs. These markers consume notification slots, not data bytes or credits.
 
 Ring data uses `WRITE_WITH_IMM` into the advertised ring. The immediate
 word is `(offset << 16) | length`, with two 16-bit byte quantities. Preserve

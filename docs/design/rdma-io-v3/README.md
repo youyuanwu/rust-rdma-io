@@ -225,7 +225,7 @@ Verbs                post work           dispatch completions
 | [Typed submission](operations.md#typed-submission) | How can a caller post now and await the result later? |
 | [Operation ownership](operation-ownership.md) | How do the ticket and driver share an `Arc`-backed operation cell? |
 | [Shutdown and DMA reclamation](teardown.md#shutdown-api) | How do close, abort and last-handle drop affect in-flight work? |
-| [Stream shutdown proposal](stream-shutdown.md) | How can a writer send EOF without interrupting the peer's final response or credit returns? |
+| [Stream shutdown](stream-shutdown.md) | How can a writer send EOF without interrupting the peer's final response or credit returns? |
 | [Protocol rewrites](transport-migration.md) | How do the three concrete streams implement standard I/O traits and preserve their wire formats? |
 | [Ring streams](ring-streams.md) | When may the peer reuse bytes, how do controls progress and what permits reclaiming a grant? |
 | [Registered buffers](registered-buffers.md) | How can applications encode, receive and forward data without staging copies? |

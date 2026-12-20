@@ -15,8 +15,9 @@ are never borrowed as Rust payloads, even inside the library.
 traits directly in `v3::stream`. They share [ring I/O](../../../rdma-io/src/v3/stream/ring_io.rs)
 and concrete range accounting, not a
 transport trait, dispatch enum or access to private driver state. The shared
-token layout leaves immediate words and head encoding unchanged. There is
-no extra readiness, FIN or release message.
+token layout leaves immediate words and head encoding unchanged. The
+[shutdown controls](stream-shutdown.md#ring-finish-barrier) add no work
+requests during ordinary data transfer.
 
 **The [read-ring fast path](#read-ring-fast-path) is fixed for performance.**
 The rewrite changes ownership and completion handling, not the transfer
@@ -94,12 +95,13 @@ general be detected by these tokens.
 
 | Protocol | Notification receives needed at B, excluding token |
 |---|---|
-| Credit ring | `D_b >= W_ab + W_ba` |
-| Read ring | `D_b >= M_ab` |
+| Credit ring | `D_b >= W_ab + W_ba + 2` (FIN and DRAINED) |
+| Read ring | `D_b >= M_ab + 1` (FIN) |
 
 Apply the same rule with A and B exchanged. `1 + D` must fit the local
-receive queue and operation budget. For example, with 16 receive slots,
-four credits each way require nine slots including the token.
+receive queue and operation budget. Four credits each way require eleven
+slots including the token; seven each way require seventeen. Use
+`CreditRingConfig::queue_depths()` when reserving shared CQ capacity.
 
 **Why the sum:** A data notification occupies a B slot until B reposts it.
 B must repost before advertising its release. A credit notification from A
@@ -266,18 +268,18 @@ stop polling reads under write pressure.
   tracking budget. A stalled reader can stop data
   intentionally, but cannot prevent control processing. No finite ring
   guarantees completion of two unlimited write-only workloads.
-- Dropping progress aborts the QP and wakes I/O waiters with failure.
-  On closure, preserve validated unread data and account for final receive
-  tickets. Do not infer EOF merely from `closed()` or one flushed WR.
-  Both protocols wait for `retired()` and drain the ordered tickets
-  before publishing EOF. Final records without a replacement receive remain
-  readable but never return capacity. The stream retains the grant
-  until drop; after retirement the registry releases unclaimed storage.
+- Dropping unfinished progress aborts the QP and wakes I/O waiters with
+  failure. Peer FIN, not disconnect, ends reads after the preceding bytes.
+  Progress stops reposts on the final inbound marker and completes the
+  [finish barrier](stream-shutdown.md#ring-finish-barrier) independently of
+  application reads. It checks the close reason, retirement and remaining
+  receive tickets. Validated bytes remain readable through the retained
+  grant even after retirement.
 - If shutdown closes admission during a write, roll back the rejected
   record and report `BrokenPipe` without discarding unread data. An
-  ambiguous post remains fatal. A flushed credit SEND or head READ leaves
-  the disconnect classification to the driver, even when the control
-  flush precedes all receive flushes and the CM event.
+  ambiguous post remains fatal. A flushed credit SEND or head READ fails
+  progress, even if the CM event indicates ordinary disconnect. Only unused
+  receive slots may flush on a successful shutdown.
 
 ## Safety and release gates
 
@@ -388,8 +390,8 @@ this. Prefix validation detects some bad samples, not a torn value that
 happens to equal a valid boundary. Such a sample could allow premature
 reuse and corrupt data. RXE tests do not qualify a hardware provider.
 
-**Whole-grant release.** The existing wire formats have no final release
-acknowledgement. Neither credits nor a head update retires the peer's key.
+**Whole-grant release.** Neither READY, credits nor a head update retires
+the peer's key.
 Even an external release acknowledgement can coordinate shutdown but cannot
 authorize reuse. Require the [core reclamation contract](teardown.md#safe-public-reclamation):
 exclude future accesses, confirm earlier accesses ended, drain local users

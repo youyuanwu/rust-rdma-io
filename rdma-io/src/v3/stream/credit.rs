@@ -10,8 +10,8 @@ use std::task::{Context, Poll, ready};
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::ring::{CreditWindow, ReceiveRing, decode_credit_token, encode_credit_token};
-use super::ring_io::{Notifications, Shared, Status, exchange, prepost};
-use super::{StreamRole, flushed, post_error};
+use super::ring_io::{Notifications, Shared, exchange, prepost};
+use super::{StreamRole, post_error};
 use crate::v3::{
     DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths, RdmaBuf,
     RecvEvent, RegisteredBufPool, RegisteredWords, RemoteRegion, SharedRegisteredMemory, Submitted,
@@ -44,6 +44,26 @@ impl Default for CreditRingConfig {
 }
 
 impl CreditRingConfig {
+    /// Per-QP reservation for both windows, the token, FIN and DRAINED.
+    pub fn queue_depths(self) -> Result<QueueDepths> {
+        let recv = self
+            .send_window
+            .checked_add(self.recv_window)
+            .and_then(|n| n.checked_add(3))
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| Error::InvalidArg("credit-ring receive depth overflow".into()))?;
+        let depths = QueueDepths::default();
+        if self.send_window >= depths.send as usize {
+            return Err(Error::InvalidArg(
+                "credit window exceeds send capacity".into(),
+            ));
+        }
+        Ok(QueueDepths {
+            recv: recv as u32,
+            ..depths
+        })
+    }
+
     fn validate(self) -> Result<ReceiveRing> {
         if !(1..=65535).contains(&self.max_message_size) || !(1..=65536).contains(&self.send_window)
         {
@@ -57,7 +77,8 @@ impl CreditRingConfig {
 
 /// A full-duplex WRITE_WITH_IMM stream with cumulative SEND_WITH_IMM credits.
 /// Drive the returned [`CreditRingProgress`] independently of application I/O
-/// and keep the core driver running. Close disconnects both directions.
+/// and keep the core driver running. Close ends writes only. Read through
+/// EOF and call [`Self::finish`] on both peers under a caller-supplied deadline.
 /// Requires immediate data and the coherent Linux DMA assumptions of
 /// [`SharedRegisteredMemory`]. A doorbell does not freeze the payload.
 /// The connector also requires negotiated outbound RDMA READ capacity.
@@ -66,7 +87,6 @@ pub struct CreditRingStream {
     remote: RemoteRegion,
     pool: RegisteredBufPool,
     max_message_size: usize,
-    closing: bool,
 }
 
 /// Caller-driven protocol work. Polling only the stream is insufficient.
@@ -82,6 +102,16 @@ pub struct CreditRingProgress {
 }
 
 impl CreditRingStream {
+    /// After read EOF, complete write shutdown and wait for local retirement.
+    pub async fn finish(&mut self) -> io::Result<()> {
+        self.shared.finish().await
+    }
+
+    /// Request forced teardown without waiting for DMA retirement.
+    pub fn abort(&self) {
+        self.shared.abort();
+    }
+
     /// Remote address supplied by RDMA CM.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.shared.qp.peer_addr()
@@ -95,7 +125,7 @@ impl CreditRingStream {
         config: CreditRingConfig,
     ) -> Result<(Self, CreditRingProgress)> {
         let rx = config.validate()?;
-        let prepared = driver.prepare_connect(addr, QueueDepths::default()).await?;
+        let prepared = driver.prepare_connect(addr, config.queue_depths()?).await?;
         Self::establish(prepared, config, rx, StreamRole::Connector).await
     }
 
@@ -106,7 +136,7 @@ impl CreditRingStream {
         config: CreditRingConfig,
     ) -> Result<(Self, CreditRingProgress)> {
         let rx = config.validate()?;
-        let prepared = listener.prepare_accept(QueueDepths::default()).await?;
+        let prepared = listener.prepare_accept(config.queue_depths()?).await?;
         Self::establish(prepared, config, rx, StreamRole::Acceptor).await
     }
 
@@ -117,7 +147,7 @@ impl CreditRingStream {
         role: StreamRole,
     ) -> Result<(Self, CreditRingProgress)> {
         let caps = prepared.capabilities()?;
-        let depth = config.send_window + config.recv_window;
+        let depth = config.queue_depths()?.recv as usize - 1;
         if !caps.immediate_data
             || depth + 1 > caps.recv_capacity
             || config.send_window + 1 > caps.send_capacity
@@ -147,17 +177,15 @@ impl CreditRingStream {
         let control = qp.publish_words(control)?;
         let bytes = encode_credit_token(grant.descriptor(), control.descriptor())?;
         let token = exchange(&qp, token, bytes).await?;
-        // Credit traffic uses neither word. The QP retains the grant through retirement.
-        let (remote, _) = decode_credit_token(token.as_slice())?;
+        let (remote, remote_control) = decode_credit_token(token.as_slice())?;
         let tx = CreditWindow::new(remote.capacity(), config.send_window)?;
-        let notifications = Notifications::new(&qp, receives);
-        let shared = Shared::new(qp, grant, None, tx, rx, config.send_window);
+        let notifications = Notifications::new(&qp, receives, role, remote_control, token);
+        let shared = Shared::new(qp, grant, control, true, tx, rx, config.send_window);
         let stream = Self {
             shared: shared.clone(),
             remote,
             pool,
             max_message_size: config.max_message_size,
-            closing: false,
         };
         let progress = CreditRingProgress {
             shared,
@@ -180,7 +208,7 @@ impl CreditRingStream {
         }
         let shared = &self.shared;
         shared.writer.register(cx.waker());
-        if self.closing || shared.qp.is_closing() {
+        if shared.qp.is_closing() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         self.post_prefix(cx, bufs, requested)
@@ -237,17 +265,14 @@ impl AsyncWrite for CreditRingStream {
         self.shared.poll_flush(cx)
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.closing = true;
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.shared.poll_close(cx)
     }
 }
 
 impl Drop for CreditRingStream {
     fn drop(&mut self) {
-        if !self.shared.qp.is_closing() {
-            self.shared.qp.abort();
-        }
+        self.shared.abort();
     }
 }
 
@@ -277,7 +302,7 @@ impl CreditRingProgress {
         {
             return Ok(());
         }
-        self.notifications.drain(&shared.qp, cx, apply)
+        self.notifications.drain(shared, cx, apply)
     }
 
     fn return_credits(&mut self, cx: &mut Context<'_>) -> Result<()> {
@@ -287,10 +312,10 @@ impl CreditRingProgress {
                 return Ok(());
             };
             self.credit = None;
-            if flushed(&result) && qp.is_closing() {
-                return Ok(());
-            }
             result?;
+        }
+        if self.notifications.peer_fin {
+            return Ok(());
         }
         let count = self.shared.state.lock().unwrap().rx.credits();
         if count != self.advertised && !qp.is_closing() {
@@ -312,16 +337,15 @@ impl CreditRingProgress {
     }
 
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.notifications.start(&self.shared, cx)?;
+        let writes_drained = self.notifications.start(&self.shared, cx)?;
         self.notifications(cx)?;
         self.return_credits(cx)?;
-        if self.deferred.is_none()
-            && self.credit.is_none()
-            && self.notifications.drained(&self.shared)
-        {
-            return Poll::Ready(Ok(()));
-        }
-        Poll::Pending
+        self.notifications.poll_shutdown(
+            &self.shared,
+            cx,
+            writes_drained,
+            self.deferred.is_none() && self.credit.is_none(),
+        )
     }
 }
 
@@ -331,19 +355,14 @@ impl Future for CreditRingProgress {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let result = ready!(self.turn(cx));
         self.done = true;
-        self.shared.finish(if result.is_ok() {
-            Status::Eof
-        } else {
-            Status::Failed
-        });
-        Poll::Ready(result)
+        Poll::Ready(self.shared.complete(result))
     }
 }
 
 impl Drop for CreditRingProgress {
     fn drop(&mut self) {
         if !self.done {
-            self.shared.finish(Status::Failed);
+            self.shared.abort();
         }
     }
 }

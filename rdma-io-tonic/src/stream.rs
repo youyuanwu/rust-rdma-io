@@ -5,8 +5,11 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use rdma_io::v3::stream::{CreditRingStream, ReadRingStream, SendRecvStream};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use rdma_io::v3::stream::{
+    CreditRingProgress, CreditRingStream, ReadRingProgress, ReadRingStream, SendRecvStream,
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::oneshot;
 use tonic::transport::server::Connected;
 
 /// A v3 stream with tonic metadata and socket-style flush semantics.
@@ -43,6 +46,127 @@ macro_rules! posted_stream {
 posted_stream!(SendRecvStream);
 posted_stream!(ReadRingStream);
 posted_stream!(CreditRingStream);
+
+/// Transfer a released adapter's stream to a caller-driven drain future.
+/// Drive the future immediately and bound its lifetime, including time
+/// spent waiting for the adapter. No task is spawned on drop.
+pub struct Handoff<S> {
+    owned: Option<(S, oneshot::Sender<S>)>,
+}
+
+impl<S> Handoff<S> {
+    fn reserve(stream: S) -> (Self, oneshot::Receiver<S>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                owned: Some((stream, tx)),
+            },
+            rx,
+        )
+    }
+
+    fn inner(&mut self) -> &mut S {
+        &mut self.owned.as_mut().expect("live adapter").0
+    }
+}
+
+impl<S> Drop for Handoff<S> {
+    fn drop(&mut self) {
+        if let Some((stream, tx)) = self.owned.take() {
+            // A cancelled receiver returns the stream for ordinary abortive drop.
+            drop(tx.send(stream));
+        }
+    }
+}
+
+async fn drain<S: AsyncRead + AsyncWrite + Unpin>(rx: oneshot::Receiver<S>) -> rdma_io::Result<S> {
+    let stream = rx
+        .await
+        .map_err(|_| rdma_io::Error::ConnectionFault("stream handoff lost"))?;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut sink = tokio::io::sink();
+    tokio::try_join!(writer.shutdown(), tokio::io::copy(&mut reader, &mut sink))?;
+    Ok(reader.unsplit(writer))
+}
+
+macro_rules! supervised_ring {
+    ($stream:ty, $progress:ty) => {
+        impl Handoff<$stream> {
+            /// Return the factory result and a future driving both the ring
+            /// protocol and, after adapter release, transport shutdown.
+            pub fn new(
+                (stream, progress): ($stream, $progress),
+            ) -> (Self, impl Future<Output = rdma_io::Result<()>>) {
+                let (adapter, rx) = Self::reserve(stream);
+                let task = async move {
+                    let finish = async move {
+                        drain(rx).await?.finish().await?;
+                        Ok(())
+                    };
+                    tokio::try_join!(progress, finish)?;
+                    Ok(())
+                };
+                (adapter, task)
+            }
+        }
+
+        impl From<Handoff<$stream>> for TokioRdmaStream<Handoff<$stream>> {
+            fn from(mut inner: Handoff<$stream>) -> Self {
+                Self {
+                    peer_addr: inner.inner().peer_addr(),
+                    inner,
+                }
+            }
+        }
+    };
+}
+
+supervised_ring!(ReadRingStream, ReadRingProgress);
+supervised_ring!(CreditRingStream, CreditRingProgress);
+
+impl<S: AsyncRead + Unpin> AsyncRead for Handoff<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(self.inner()).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Handoff<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.inner()).poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.owned
+            .as_ref()
+            .expect("live adapter")
+            .0
+            .is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.inner()).poll_write_vectored(cx, bufs)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.inner()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.inner()).poll_shutdown(cx)
+    }
+}
 
 impl<S> TokioRdmaStream<S> {
     /// Get the peer's socket address.
