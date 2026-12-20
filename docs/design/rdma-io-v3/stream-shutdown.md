@@ -13,6 +13,17 @@ Use [read-only word publication](#ring-control-region) to cover two
 words in one registration. No driver, operation registry, managed-pool or
 CM changes. No new executor, background thread or CQ reader.
 
+This document describes the **current** direct streams. The
+[connection driver proposal](managed-streams.md#what-changes-from-the-current-shutdown-contract)
+supersedes the `finish()` requirement, SEND/RECV progress and repost
+ownership, abortive drop, adapter handoff and
+[abort target ownership](managed-streams.md#abort-handle-lifetime)
+**for the proposed API only**. It also extends
+[outbound failure draining](managed-streams.md#outbound-failure-and-receive-draining)
+to SEND/RECV.
+Its wire barriers, capacity calculations and retirement requirements
+remain the same.
+
 Disconnecting the QP after draining local writes can interrupt the peer's final reply,
 TLS `close_notify` or credit SEND. Picking a different endpoint to close
 first just moves the race. FIN ends application data in one direction.
@@ -445,6 +456,11 @@ can therefore fail a pending wait after CM closure without claiming that
 the outstanding WRs have retired.
 
 ## Ownership and supervision
+
+The [managed streams proposal](managed-streams.md) replaces adapter handoff
+with a connection driver that the caller polls from establishment through
+retirement. The implementation described below still uses the current
+tonic adapter and caller-owned supervision.
 
 The [HTTP/2 and TLS pre-handoff deadlock](../../bugs/credit-ring-tls-pre-handoff-deadlock.md)
 is a separate flow-control issue. Neither FIN nor post-handoff draining
