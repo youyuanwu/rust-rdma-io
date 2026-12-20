@@ -5,10 +5,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use rdma_io::v3::stream::{
-    CreditRingProgress, CreditRingStream, ReadRingProgress, ReadRingStream, SendRecvStream,
-    StreamAbort,
-};
+use rdma_io::v3::stream::{CreditRingStream, ReadRingStream, SendRecvStream, StreamAbort};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::oneshot;
 use tonic::transport::server::Connected;
@@ -41,15 +38,6 @@ macro_rules! posted_stream {
                 }
             }
         }
-
-        impl From<Handoff<$stream>> for TokioRdmaStream<Handoff<$stream>> {
-            fn from(mut inner: Handoff<$stream>) -> Self {
-                Self {
-                    peer_addr: inner.inner().peer_addr(),
-                    inner,
-                }
-            }
-        }
     };
 }
 
@@ -57,7 +45,16 @@ posted_stream!(SendRecvStream);
 posted_stream!(ReadRingStream);
 posted_stream!(CreditRingStream);
 
-/// Transfer a released adapter's stream to a caller-driven drain future.
+impl From<Handoff<SendRecvStream>> for TokioRdmaStream<Handoff<SendRecvStream>> {
+    fn from(mut inner: Handoff<SendRecvStream>) -> Self {
+        Self {
+            peer_addr: inner.inner().peer_addr(),
+            inner,
+        }
+    }
+}
+
+/// Transfer a released SEND/RECV stream to a caller-driven drain future.
 /// Drive the future immediately and bound its lifetime, including time
 /// spent waiting for the adapter. No task is spawned on drop.
 pub struct Handoff<S> {
@@ -119,33 +116,6 @@ impl Handoff<SendRecvStream> {
         })
     }
 }
-
-macro_rules! supervised_ring {
-    ($stream:ty, $progress:ty) => {
-        impl Handoff<$stream> {
-            /// Return the factory result and a future driving both the ring
-            /// protocol and, after adapter release, transport shutdown.
-            pub fn new(
-                (stream, progress): ($stream, $progress),
-            ) -> (Self, impl Future<Output = rdma_io::Result<()>>) {
-                let abort = stream.abort_handle();
-                let (adapter, rx) = Self::reserve(stream, abort);
-                let task = async move {
-                    let finish = async move {
-                        drain(rx).await?.finish().await?;
-                        Ok(())
-                    };
-                    tokio::try_join!(progress, finish)?;
-                    Ok(())
-                };
-                (adapter, task)
-            }
-        }
-    };
-}
-
-supervised_ring!(ReadRingStream, ReadRingProgress);
-supervised_ring!(CreditRingStream, CreditRingProgress);
 
 impl<S: AsyncRead + Unpin> AsyncRead for Handoff<S> {
     fn poll_read(

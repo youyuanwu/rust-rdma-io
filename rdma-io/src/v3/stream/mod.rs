@@ -7,8 +7,8 @@ pub mod ring;
 mod ring_io;
 mod send_recv;
 
-pub use credit::{CreditRingConfig, CreditRingProgress, CreditRingStream};
-pub use read::{ReadRingConfig, ReadRingProgress, ReadRingStream};
+pub use credit::{CreditRingConfig, CreditRingDriver, CreditRingStream};
+pub use read::{ReadRingConfig, ReadRingDriver, ReadRingStream};
 pub use send_recv::{SendRecvConfig, SendRecvStream};
 
 use crate::v3::{PostError, RdmaBufMut, RegisteredBuf};

@@ -76,9 +76,10 @@ impl CreditRingConfig {
 }
 
 /// A full-duplex WRITE_WITH_IMM stream with cumulative SEND_WITH_IMM credits.
-/// Drive the returned [`CreditRingProgress`] independently of application I/O
-/// and keep the core driver running. Close ends writes only. Read through
-/// EOF and call [`Self::finish`] on both peers under a caller-supplied deadline.
+/// Drive [`CreditRingDriver`] alongside application I/O and the core driver.
+/// Close ends writes only. Normal drop abandons unread bytes and requests
+/// graceful shutdown. Check the connection driver's result under a
+/// caller-supplied deadline.
 /// Requires immediate data and the coherent Linux DMA assumptions of
 /// [`SharedRegisteredMemory`]. A doorbell does not freeze the payload.
 /// The connector also requires negotiated outbound RDMA READ capacity.
@@ -89,10 +90,11 @@ pub struct CreditRingStream {
     max_message_size: usize,
 }
 
-/// Caller-driven protocol work. Polling only the stream is insufficient.
-/// Dropping this future before completion aborts the connection.
-#[must_use = "drive credit-ring progress alongside application I/O"]
-pub struct CreditRingProgress {
+/// Drives credit-ring I/O and shutdown through local retirement. Poll from
+/// establishment, even while the application is idle. Dropping this future
+/// before completion aborts the connection.
+#[must_use = "drive the credit-ring connection alongside application I/O"]
+pub struct CreditRingDriver {
     shared: Arc<Shared<CreditWindow>>,
     notifications: Notifications,
     credit: Option<Submitted<op::Send<()>>>,
@@ -101,11 +103,6 @@ pub struct CreditRingProgress {
 }
 
 impl CreditRingStream {
-    /// After read EOF, complete write shutdown and wait for local retirement.
-    pub async fn finish(&mut self) -> io::Result<()> {
-        self.shared.finish().await
-    }
-
     /// Request forced teardown without waiting for DMA retirement.
     pub fn abort(&self) {
         self.shared.abort();
@@ -127,7 +124,7 @@ impl CreditRingStream {
         driver: &DriverHandle,
         addr: SocketAddr,
         config: CreditRingConfig,
-    ) -> Result<(Self, CreditRingProgress)> {
+    ) -> Result<(Self, CreditRingDriver)> {
         let rx = config.validate()?;
         let prepared = driver.prepare_connect(addr, config.queue_depths()?).await?;
         Self::establish(prepared, config, rx, StreamRole::Connector).await
@@ -138,7 +135,7 @@ impl CreditRingStream {
     pub async fn accept(
         listener: &Listener,
         config: CreditRingConfig,
-    ) -> Result<(Self, CreditRingProgress)> {
+    ) -> Result<(Self, CreditRingDriver)> {
         let rx = config.validate()?;
         let prepared = listener.prepare_accept(config.queue_depths()?).await?;
         Self::establish(prepared, config, rx, StreamRole::Acceptor).await
@@ -149,7 +146,7 @@ impl CreditRingStream {
         config: CreditRingConfig,
         rx: ReceiveRing,
         role: StreamRole,
-    ) -> Result<(Self, CreditRingProgress)> {
+    ) -> Result<(Self, CreditRingDriver)> {
         let caps = prepared.capabilities()?;
         let depth = config.queue_depths()?.recv as usize - 1;
         if !caps.immediate_data
@@ -191,14 +188,14 @@ impl CreditRingStream {
             pool,
             max_message_size: config.max_message_size,
         };
-        let progress = CreditRingProgress {
+        let driver = CreditRingDriver {
             shared,
             notifications,
             credit: None,
             advertised: 0,
             done: false,
         };
-        Ok((stream, progress))
+        Ok((stream, driver))
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
@@ -275,11 +272,17 @@ impl AsyncWrite for CreditRingStream {
 
 impl Drop for CreditRingStream {
     fn drop(&mut self) {
-        self.shared.abort();
+        self.shared.life.release();
     }
 }
 
-impl CreditRingProgress {
+impl CreditRingDriver {
+    /// Observe when the application drops the stream, not when it closes
+    /// writes. The detached wait retains neither the driver nor the QP.
+    pub fn released(&self) -> impl Future<Output = std::time::Instant> + Send + 'static + use<> {
+        self.shared.life.released()
+    }
+
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let shared = &self.shared;
         ready!(
@@ -346,7 +349,7 @@ impl CreditRingProgress {
     }
 }
 
-impl Future for CreditRingProgress {
+impl Future for CreditRingDriver {
     type Output = Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -356,7 +359,7 @@ impl Future for CreditRingProgress {
     }
 }
 
-impl Drop for CreditRingProgress {
+impl Drop for CreditRingDriver {
     fn drop(&mut self) {
         if !self.done {
             self.shared.abort();

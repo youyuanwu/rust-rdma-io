@@ -12,7 +12,8 @@ server/client/bidirectional streaming and optional mTLS via OpenSSL.
 
 Run a driver on each endpoint. Use the local RDMA address on the server and
 the destination address on the client. Keep the driver running while tonic
-uses the connection. For graceful teardown, [supervise the handoff](#supervised-shutdown)
+uses the connection. For graceful teardown, supervise the
+[SEND/RECV handoff](#supervised-shutdown) or [ring connection driver](#ring-buffer-transports)
 and join its result before calling `handle.shutdown()` and awaiting `progress.await??`.
 
 ```rust
@@ -71,8 +72,8 @@ let client = MyServiceClient::new(channel);
 
 ### Supervised shutdown
 
-The basic factories above drop the stream when tonic releases the adapter.
-Dropping an unfinished stream is abortive. For graceful transport shutdown,
+The basic factories above drop the SEND/RECV stream when tonic releases the adapter.
+Dropping an unfinished SEND/RECV stream is abortive. For graceful transport shutdown,
 reserve one slot in a caller-owned supervisor per connection, including
 reconnects. Wrap the stream in `Handoff` before returning it to the factory:
 
@@ -95,15 +96,14 @@ running a protocol loop. For driver-wide escalation see the
 
 ### Ring Buffer Transports
 
-`ReadRingStream` and `CreditRingStream` return `(stream, progress)`. Wrap
-the pair in `Handoff` before exposing it to tonic. Drive the resulting
+`ReadRingStream` and `CreditRingStream` return `(stream, connection_driver)`.
+Pass the stream directly to tonic without `Handoff`. Drive the connection
 future independently on both endpoints, including reconnects.
 For example, with an application-owned `Arc<Mutex<JoinSet<rdma_io::Result<()>>>>`
 named `tasks`:
 
 ```rust
 use rdma_io::v3::stream::{ReadRingConfig, ReadRingStream};
-use rdma_io_tonic::Handoff;
 
 let driver = handle.clone();
 let protocols = tasks.clone();
@@ -111,19 +111,19 @@ let connector = RdmaConnector::new(move |addr| {
     let driver = driver.clone();
     let protocols = protocols.clone();
     async move {
-        let pair =
+        let (stream, connection_driver) =
             ReadRingStream::connect(&driver, addr, ReadRingConfig::default()).await?;
-        let (stream, progress) = Handoff::<ReadRingStream>::new(pair);
-        protocols.lock().unwrap().spawn(progress);
+        protocols.lock().unwrap().spawn(connection_driver);
         Ok(stream)
     }
 });
 ```
 
-Do the same for `ReadRingStream::accept`. Dropping the adapter transfers
-the stream into a reserved one-shot slot. The caller-driven future resumes
-write shutdown, drains abandoned incoming bytes through FIN and calls
-`finish`. This establishes a local transport result, not HTTP or TLS success.
+Do the same for `ReadRingStream::accept`. Normal adapter drop wakes the
+connection driver to shut down writes and discard abandoned input through
+peer FIN. Its result establishes local transport retirement, not HTTP or
+TLS success. Obtain `connection_driver.released()` before spawning it to
+[bound the wait after release](../docs/design/rdma-io-v3/managed-streams.md#bound-shutdown-without-limiting-connection-lifetime).
 Bound the entire wait, including adapter release. Join the tasks before
 driver shutdown, checking both join and protocol results; dropping a live
 protocol future aborts its connection. See the [benchmark](../tests/rdma-io-bench/src/streams.rs)

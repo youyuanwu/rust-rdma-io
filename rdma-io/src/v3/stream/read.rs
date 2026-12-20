@@ -103,10 +103,10 @@ impl Sender {
     }
 }
 
-/// Full-duplex pipelined WRITE_WITH_IMM stream. Drive [`ReadRingProgress`]
-/// independently of application I/O, alongside the core driver.
-/// Close ends writes only. Read through EOF and call [`Self::finish`] on
-/// both endpoints under a caller-supplied deadline.
+/// Full-duplex pipelined WRITE_WITH_IMM stream. Drive [`ReadRingDriver`]
+/// alongside application I/O and the core driver. Close ends writes only.
+/// Normal drop abandons unread bytes and requests graceful shutdown.
+/// Check the connection driver's result under a caller-supplied deadline.
 ///
 /// Requires the Linux DMA assumptions of [`SharedRegisteredMemory`], matching
 /// native byte order and coherent, untorn aligned four-byte remote READs
@@ -119,21 +119,17 @@ pub struct ReadRingStream {
     max_message_size: usize,
 }
 
-/// Collects data and head completions and replenishes notification receives.
-/// Dropping it before completion aborts the connection.
-#[must_use = "drive read-ring progress alongside application I/O"]
-pub struct ReadRingProgress {
+/// Drives read-ring I/O and shutdown through local retirement. Poll from
+/// establishment, even while the application is idle. Dropping this future
+/// before completion aborts the connection.
+#[must_use = "drive the read-ring connection alongside application I/O"]
+pub struct ReadRingDriver {
     shared: Arc<Shared<Sender>>,
     notifications: Notifications,
     done: bool,
 }
 
 impl ReadRingStream {
-    /// After read EOF, complete write shutdown and wait for local retirement.
-    pub async fn finish(&mut self) -> io::Result<()> {
-        self.shared.finish().await
-    }
-
     /// Request forced teardown without waiting for DMA retirement.
     pub fn abort(&self) {
         self.shared.abort();
@@ -154,7 +150,7 @@ impl ReadRingStream {
         driver: &DriverHandle,
         addr: SocketAddr,
         config: ReadRingConfig,
-    ) -> Result<(Self, ReadRingProgress)> {
+    ) -> Result<(Self, ReadRingDriver)> {
         let rx = config.validate()?;
         let prepared = driver.prepare_connect(addr, config.depths()).await?;
         Self::establish(prepared, config, rx, StreamRole::Connector).await
@@ -164,7 +160,7 @@ impl ReadRingStream {
     pub async fn accept(
         listener: &Listener,
         config: ReadRingConfig,
-    ) -> Result<(Self, ReadRingProgress)> {
+    ) -> Result<(Self, ReadRingDriver)> {
         let rx = config.validate()?;
         let prepared = listener.prepare_accept(config.depths()).await?;
         Self::establish(prepared, config, rx, StreamRole::Acceptor).await
@@ -175,7 +171,7 @@ impl ReadRingStream {
         config: ReadRingConfig,
         rx: ReceiveRing,
         role: StreamRole,
-    ) -> Result<(Self, ReadRingProgress)> {
+    ) -> Result<(Self, ReadRingDriver)> {
         let caps = prepared.capabilities()?;
         if !caps.immediate_data
             || config.recv_pipeline + 2 > caps.recv_capacity
@@ -221,7 +217,7 @@ impl ReadRingStream {
         };
         Ok((
             stream,
-            ReadRingProgress {
+            ReadRingDriver {
                 shared,
                 notifications,
                 done: false,
@@ -273,7 +269,13 @@ impl ReadRingStream {
     }
 }
 
-impl ReadRingProgress {
+impl ReadRingDriver {
+    /// Observe when the application drops the stream, not when it closes
+    /// writes. The detached wait retains neither the driver nor the QP.
+    pub fn released(&self) -> impl Future<Output = std::time::Instant> + Send + 'static + use<> {
+        self.shared.life.released()
+    }
+
     fn poll_head(&self, cx: &mut Context<'_>) -> Result<bool> {
         let shared = &self.shared;
         let mut state = shared.state.lock().unwrap();
@@ -330,7 +332,7 @@ impl ReadRingProgress {
     }
 }
 
-impl Future for ReadRingProgress {
+impl Future for ReadRingDriver {
     type Output = Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -340,7 +342,7 @@ impl Future for ReadRingProgress {
     }
 }
 
-impl Drop for ReadRingProgress {
+impl Drop for ReadRingDriver {
     fn drop(&mut self) {
         if !self.done {
             self.shared.abort();
@@ -350,7 +352,7 @@ impl Drop for ReadRingProgress {
 
 impl Drop for ReadRingStream {
     fn drop(&mut self) {
-        self.shared.abort();
+        self.shared.life.release();
     }
 }
 

@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use futures::future::{FutureExt, Shared};
 use futures::task::AtomicWaker;
 
 const ACTIVE: u8 = 0;
@@ -18,7 +19,8 @@ const FINISHED: u8 = 2;
 pub(super) struct Lifecycle {
     outcome: AtomicU8,
     pub progress: AtomicWaker,
-    pub released: Released,
+    released: Released,
+    observers: OnceLock<Shared<Released>>,
 }
 
 impl Lifecycle {
@@ -36,6 +38,16 @@ impl Lifecycle {
 
     pub fn finish(&self) -> bool {
         self.commit(FINISHED)
+    }
+
+    pub fn is_released(&self) -> bool {
+        self.released.0.at.get().is_some()
+    }
+
+    pub fn released(&self) -> impl Future<Output = Instant> + Send + 'static + use<> {
+        self.observers
+            .get_or_init(|| self.released.clone().shared())
+            .clone()
     }
 
     fn commit(&self, outcome: u8) -> bool {
@@ -62,10 +74,10 @@ struct Notice {
     observer: AtomicWaker,
 }
 
-/// One supervisor waiter, independent of the progress waker. Retaining the
-/// notice keeps neither the connection state nor the QP alive.
+/// The shared observer future registers one waker independent of progress.
+/// Retaining the notice keeps neither the connection state nor the QP alive.
 #[derive(Clone, Default)]
-pub(super) struct Released(Arc<Notice>);
+struct Released(Arc<Notice>);
 
 impl Future for Released {
     type Output = Instant;
@@ -105,9 +117,10 @@ mod tests {
         let weak = Arc::downgrade(&life);
         let progress = Arc::new(Signal::default());
         life.progress.register(&Waker::from(progress.clone()));
-        assert!(life.released.clone().now_or_never().is_none());
+        assert!(life.released().now_or_never().is_none());
 
-        let mut released = life.released.clone();
+        let mut released = life.released();
+        let mut second = life.released();
         let observer = Arc::new(Signal::default());
         let waker = Waker::from(observer.clone());
         assert!(
@@ -115,19 +128,29 @@ mod tests {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
+        let other = Arc::new(Signal::default());
+        let second_waker = Waker::from(other.clone());
+        assert!(
+            Pin::new(&mut second)
+                .poll(&mut Context::from_waker(&second_waker))
+                .is_pending()
+        );
         let before = Instant::now();
-        std::thread::spawn(move || {
+        let late = std::thread::spawn(move || {
             life.release();
             assert!(life.finish());
+            life.released()
         })
         .join()
         .unwrap();
         assert!(weak.upgrade().is_none());
         assert!(progress.0.load(Ordering::Acquire));
         assert!(observer.0.load(Ordering::Acquire));
-        let at = released.clone().now_or_never().unwrap();
+        assert!(other.0.load(Ordering::Acquire));
+        let at = late.now_or_never().unwrap();
         assert!(at >= before);
         assert_eq!(released.now_or_never(), Some(at));
+        assert_eq!(second.now_or_never(), Some(at));
     }
 
     #[test]
@@ -168,7 +191,7 @@ mod tests {
                 });
                 assert!(handler.join().is_err());
             });
-            assert!(life.released.clone().now_or_never().is_some());
+            assert!(life.released().now_or_never().is_some());
             assert_eq!(life.aborted(), !retired);
             assert!(!life.finish());
             assert!(!life.abort());

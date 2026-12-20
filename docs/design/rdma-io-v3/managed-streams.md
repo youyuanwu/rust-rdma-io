@@ -2,13 +2,14 @@
 
 [v3 overview](README.md) | [Stream shutdown](stream-shutdown.md) | [QP teardown](teardown.md)
 
-**Status: internal foundations in progress; the public API below is proposed.**
-The [lifecycle state](../../../rdma-io/src/v3/stream/lifecycle.rs) now
-arbitrates SEND/RECV abort versus retirement and records application release.
-The [receive ledger](../../../rdma-io/src/v3/stream/ring/receive.rs) can
-discard a record without copying it. Connection drivers and automatic
-draining are not yet wired in. The [current direct stream contract](stream-shutdown.md)
-still applies, including abortive drop of unfinished streams.
+**Status: implemented for both rings; proposed for SEND/RECV.**
+[`ReadRingDriver`](../../../rdma-io/src/v3/stream/read.rs) and
+[`CreditRingDriver`](../../../rdma-io/src/v3/stream/credit.rs) use the
+[lifecycle state](../../../rdma-io/src/v3/stream/lifecycle.rs) and
+[receive ledger](../../../rdma-io/src/v3/stream/ring/receive.rs) to drain
+released streams without copying payloads. SEND/RECV still uses the
+[direct stream contract](stream-shutdown.md#application-contract),
+including explicit `finish()` and abortive drop of unfinished streams.
 
 The stream owns application access;
 the connection driver owns protocol progress and transport lifetime from setup
@@ -34,7 +35,7 @@ waiting for shutdown before reading its reply could block the server trying
 to write it. Reading and discarding that reply during shutdown would lose
 application data. `Drop` cannot wait for asynchronous work either.
 
-Today's tonic [Handoff](../../../rdma-io-tonic/src/stream.rs) transfers
+The remaining SEND/RECV [Handoff](../../../rdma-io-tonic/src/stream.rs) transfers
 the entire stream on drop, then splits it to drain reads and shut down
 writes concurrently. Instead, extend the existing ring progress futures
 and give SEND/RECV an active progress future too. The connection driver
@@ -69,7 +70,7 @@ polling a connection driver does not poll the hardware CQs.
 This proposal supersedes the following **ownership** rules in
 [stream shutdown](stream-shutdown.md), not its wire protocol:
 
-| Current implementation | Proposed contract |
+| Original direct streams | Connection driver contract |
 |---|---|
 | The application observes EOF before calling `finish()` | The connection driver completes the barrier and reports retirement without waiting for application EOF |
 | SEND/RECV has no progress future; the stream alone posts receives | The reader collects receives inline until [driver takeover](#sendrecv-hybrid-receive-ownership); both paths share one repost state |
@@ -82,14 +83,14 @@ calculations, DMA holds and [local success criteria](stream-shutdown.md#what-cou
 Observing peer FIN in the receive FIFO is distinct from delivering EOF
 to the application.
 
-## Proposed API
+## Connection driver API
 
-All three protocols have one public ownership model. Both constructors
-return `(stream, connection_driver)` on success:
+Both ring constructors return `(stream, connection_driver)` on success.
+SEND/RECV will adopt the same ownership model:
 
 | Protocol | Application stream | Connection driver |
 |---|---|---|
-| SEND/RECV | `SendRecvStream` | `SendRecvDriver` |
+| SEND/RECV (proposed) | `SendRecvStream` | `SendRecvDriver` |
 | Read ring | `ReadRingStream` | `ReadRingDriver` |
 | Credit ring | `CreditRingStream` | `CreditRingDriver` |
 
@@ -425,12 +426,12 @@ from `stream.abort_handle()` before passing it on. The caller independently
 monitors the framework, the RDMA driver and any earlier stop signal.
 
 ```rust
-use rdma_io::v3::stream::{SendRecvDriver, StreamAbort};
+use rdma_io::v3::stream::{ReadRingDriver, StreamAbort};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 async fn supervise(
-    connection_driver: SendRecvDriver,
+    connection_driver: ReadRingDriver,
     abort: StreamAbort,
     grace: Duration,
     cleanup: Duration,

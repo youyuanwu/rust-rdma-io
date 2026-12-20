@@ -46,14 +46,13 @@ pub async fn run(
     let tasks = Arc::new(Mutex::new(JoinSet::new()));
 
     macro_rules! supervised {
-        ($stream:ty, $config:expr) => {{
+        ($stream:ty, $config:expr, $pair:path) => {{
             let server_tasks = tasks.clone();
             let incoming = RdmaIncoming::new(move || {
                 let listener = listener.clone();
                 let tasks = server_tasks.clone();
                 async move {
-                    let (stream, progress) =
-                        Handoff::<$stream>::new(<$stream>::accept(&listener, $config).await?);
+                    let (stream, progress) = $pair(<$stream>::accept(&listener, $config).await?);
                     tasks.lock().unwrap().spawn(progress);
                     Ok(stream)
                 }
@@ -67,7 +66,7 @@ pub async fn run(
                         <$stream>::connect(&driver, addr, $config)
                     })
                     .await?;
-                    let (stream, progress) = Handoff::<$stream>::new(connection);
+                    let (stream, progress) = $pair(connection);
                     tasks.lock().unwrap().spawn(progress);
                     Ok(stream)
                 }
@@ -77,9 +76,17 @@ pub async fn run(
     }
 
     let server = match protocol {
-        Protocol::SendRecv(config) => supervised!(SendRecvStream, config),
-        Protocol::CreditRing => supervised!(CreditRingStream, CreditRingConfig::default()),
-        Protocol::ReadRing => supervised!(ReadRingStream, ReadRingConfig::default()),
+        Protocol::SendRecv(config) => supervised!(SendRecvStream, config, Handoff::new),
+        Protocol::CreditRing => supervised!(
+            CreditRingStream,
+            CreditRingConfig::default(),
+            std::convert::identity
+        ),
+        Protocol::ReadRing => supervised!(
+            ReadRingStream,
+            ReadRingConfig::default(),
+            std::convert::identity
+        ),
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut tasks = std::mem::take(&mut *tasks.lock().unwrap());

@@ -5,7 +5,8 @@
 **Design for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99).**
 All three direct streams implement directional shutdown. The tonic
 [handoff](../../../rdma-io-tonic/README.md#supervised-shutdown) drains
-released streams. The benchmarks supervise owners, transport shutdown and
+released SEND/RECV streams. The ring connection drivers drain released
+rings directly. The benchmarks supervise owners, transport shutdown and
 driver lifetime. Provider and fault-injection validation remain rollout work.
 Upgrade both endpoints together. Keep `rdma_io::v3` and the three concrete
 streams. Implement shutdown in the streams using public QP operations.
@@ -13,16 +14,10 @@ Use [read-only word publication](#ring-control-region) to cover two
 words in one registration. No driver, operation registry, managed-pool or
 CM changes. No new executor, background thread or CQ reader.
 
-This document describes the **current** direct streams. The
-[connection driver proposal](managed-streams.md#what-changes-from-the-current-shutdown-contract)
-supersedes the `finish()` requirement, SEND/RECV progress and repost
-ownership, abortive drop, adapter handoff and
-[abort target ownership](managed-streams.md#abort-handle-lifetime)
-**for the proposed API only**. It also extends
-[outbound failure draining](managed-streams.md#outbound-failure-and-receive-draining)
-to SEND/RECV.
-Its wire barriers, capacity calculations and retirement requirements
-remain the same.
+The [connection driver contract](managed-streams.md#what-changes-from-the-current-shutdown-contract)
+replaces `finish()` and adapter handoff for both rings. Its SEND/RECV
+changes are still proposed. The wire barriers, capacity calculations
+and retirement requirements remain the same.
 
 Disconnecting the QP after draining local writes can interrupt the peer's final reply,
 TLS `close_notify` or credit SEND. Picking a different endpoint to close
@@ -46,7 +41,8 @@ tell the reader where EOF falls in the ordered receive queue.
 | `flush()` | All data and padding accepted before the flush completed locally. Both directions remain open. | Peer consumption, a returned credit or EOF |
 | Tokio `shutdown()` / futures `close()` | The write side is sealed, accepted data drained and one ordered FIN completed locally. Reads still work. | Peer FIN, a final reply or disconnect |
 | Read with nonempty destination | Return bytes in order. Return zero only after peer FIN and all preceding bytes, including a partial record, have been delivered. | Local shutdown or QP retirement |
-| `stream.finish(&mut self)` | [Local success](#what-counts-as-success): after reading EOF, complete write shutdown if needed, the stream barrier and QP retirement. | The peer's final outcome or an acknowledgement of application consumption |
+| SEND/RECV `stream.finish(&mut self)` | [Local success](#what-counts-as-success): after reading EOF, complete write shutdown if needed, the stream barrier and QP retirement. | The peer's final outcome or an acknowledgement of application consumption |
+| Ring connection driver | [Local success](#what-counts-as-success): complete the stream barrier and QP retirement. Poll from establishment alongside the stream. | Application EOF or stream drop if both FINs were exchanged |
 | `stream.abort(&self)` | Request forced QP teardown and wake pending I/O with failure. | A handshake or proof that DMA stopped |
 
 `finish` requires observed read EOF; otherwise return `InvalidInput` without
@@ -57,11 +53,11 @@ receiver still holds a partial reply. Until the reader reaches FIN in its
 receive FIFO and drives `finish`, the sender's `finish` can remain pending.
 This is not an application-level delivery guarantee.
 
-For a request delimited by EOF, the intended usage is:
+For a SEND/RECV request delimited by EOF, the intended usage is:
 
 ```rust
-// Client and server run concurrently. Their drivers and any ring progress
-// futures are independently polled. The caller bounds the whole exchange.
+// Client and server run concurrently with their RDMA drivers.
+// The caller bounds the whole exchange.
 // Client:
 client.write_all(request).await?;
 client.shutdown().await?;                // does not wait for the reply
@@ -188,7 +184,8 @@ flag. On one RC QP per stream:
    order. FIN seals only inbound data. Wake the reader; drain the current
    suffix and validated queue before sticky EOF. A duplicate FIN, subsequent
    data or padding, unknown control or observable ordering violation is a
-   protocol error. A later failure still fails `finish` and progress.
+   protocol error. A later failure still fails SEND/RECV `finish` or the
+   ring connection driver.
 3. **Local protocol drain:** keep collecting work, including trailing
    controls after EOF. Repost until the protocol stops receive admission
    or the QP starts closing. Never block notification processing on a send
@@ -406,8 +403,9 @@ not guarantee progress against an arbitrary producer or a stalled reader.
 
 ## What counts as success
 
-`finish` reports **only this endpoint's result** using the [existing public
-QP API](../../../rdma-io/src/v3/qp.rs). It requires **all** of:
+SEND/RECV `finish` and the ring connection drivers report **only this
+endpoint's result** using the [existing public QP API](../../../rdma-io/src/v3/qp.rs).
+Success requires **all** of:
 
 1. The role-specific barrier completed. All data, marker, credit and READ
    tickets succeeded. Drain the explicit receive FIFO through retirement;
@@ -417,8 +415,8 @@ QP API](../../../rdma-io/src/v3/qp.rs). It requires **all** of:
    was latched before committing success. An abort racing completion wins
    until that point, even if the QP's first close reason is already set.
 3. `qp.retired()` succeeded. Ring progress drives the barrier independently
-   of `finish`, so unread data may outlive disconnect. `finish` observes
-   that result after read EOF. SEND/RECV drives its own barrier in `finish`.
+   of application reads, so unread data may outlive disconnect. SEND/RECV
+   drives its own barrier in `finish`.
 
 **Remote abort is not always observable.** The connector can abort while
 the word is still zero. If the acceptor collects its last successful ticket
@@ -442,56 +440,55 @@ Observe faults concurrently with tickets that might never resolve. A
 known failure can fail a waiter immediately while supervised cleanup
 continues. Do not infer clean EOF from a flush, CM disconnect or driver
 shutdown. Drain successful ordered receives before declaring a missing
-FIN (`UnexpectedEof`). A missing DRAINED fails `finish` even after read
+FIN (`UnexpectedEof`). A missing required DRAINED fails shutdown even after read
 EOF. Only unused receives may flush on a clean path. Never suppress failed
 data or control completions, including WC 21/vendor 1023.
 
 Ring progress checks the receive FIFO before collecting outbound tickets.
 An outbound failure stops admission and fails writers, but progress keeps
 draining posted receives without reposting. Successful inbound data and
-FIN remain readable; the original outbound failure still fails progress
-and `finish`. On SEND/RECV the receive and finish paths register for
+FIN remain readable; the original outbound failure still fails the
+connection driver. On SEND/RECV the receive and finish paths register for
 stream abort independently of the QP's first close notification. An abort
 can therefore fail a pending wait after CM closure without claiming that
 the outstanding WRs have retired.
 
 ## Ownership and supervision
 
-The [managed streams proposal](managed-streams.md) replaces adapter handoff
-with a connection driver that the caller polls from establishment through
-retirement. The implementation described below still uses the current
-tonic adapter and caller-owned supervision.
+For [managed rings](managed-streams.md), poll the connection driver from
+establishment through retirement. Normal stream drop releases the reader;
+the driver resumes shutdown and discards abandoned records without copying.
+Dropping an unfinished connection driver aborts the connection.
 
 The [HTTP/2 and TLS pre-handoff deadlock](../../bugs/credit-ring-tls-pre-handoff-deadlock.md)
 is a separate flow-control issue. Neither FIN nor post-handoff draining
 can unblock upper-layer writes that prevent handoff in the first place.
 
-Direct users keep the stream through `finish`. Dropping an unfinished live
-stream without a handoff is abortive, not an implicit asynchronous close.
-Dropping the sole ring progress future early is also fatal. Keep the QP
+Direct SEND/RECV users keep the stream through `finish`. Dropping an
+unfinished SEND/RECV stream without a handoff is abortive. Keep the RDMA
 driver and both peers' protocol progress alive during the entire exchange.
 
 For HTTP/TLS the caller drives a supervisor concurrently. The
 [benchmark supervisor](../../../tests/rdma-io-bench/src/streams.rs) uses
 one Tokio `JoinSet` entry per admitted transport, bounded by `--connections`.
-The task ID identifies the handoff; completed tasks are checked before
+The task ID identifies the connection; completed tasks are checked before
 admitting reconnects. The caller-owned task drives ring progress, if any,
 and watches for cancellation even before the adapter is dropped.
 Before exposing
 each adapter, including on reconnect, reserve a bounded entry with:
 
-- a unique connection ID and one preallocated handoff slot;
+- a unique connection ID and, for SEND/RECV, one preallocated handoff slot;
 - a cloneable **abort-only** handle targeting that connection, usable
   before, during and after handoff. It cannot submit, read or hold the
-  QP alive. Use a weak reference to **stream-owned** state holding a public
-  `QueuePair`. `stream.abort_handle()` and `handoff.abort_handle()` return
+  QP alive. Use a weak reference to [connection state](managed-streams.md#abort-handle-lifetime)
+  holding a public `QueuePair`. `stream.abort_handle()` and `handoff.abort_handle()` return
   this capability. On upgrade, latch failure, wake I/O and call `qp.abort()`.
   No private driver reference is needed. Failure to upgrade is not evidence
   of successful retirement;
 - separate upper-layer and transport outcomes, plus cancellation and
   join handles for caller-owned connection tasks.
 
-If registration fails, do not expose the adapter. On adapter drop:
+If registration fails, do not expose the adapter. On SEND/RECV adapter drop:
 
 - **Successful handoff:** move the stream and its exact shutdown state into
   the preallocated slot once, even if shutdown was never polled. The
@@ -506,8 +503,8 @@ If registration fails, do not expose the adapter. On adapter drop:
 Neither path spawns a task or waits for asynchronous cleanup in `Drop`.
 
 The supervisor resumes shutdown and concurrently drains the abandoned read
-side to peer FIN with bounded scratch space, then awaits `finish` and any
-ring progress result. Only after the upper layer relinquishes the reader
+side to peer FIN with bounded scratch space, then awaits `finish` for
+SEND/RECV. Only after the upper layer relinquishes the reader
 may it discard bytes. This cannot synthesize TLS `close_notify` or prove
 TLS success. Preserve the adapter's [posted-write BIO flush](../../../rdma-io-tonic/src/stream.rs);
 shutdown must still await actual completions.

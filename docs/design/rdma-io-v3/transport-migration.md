@@ -105,13 +105,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 let config = CreditRingConfig::default();
 let setup = CreditRingStream::connect(&driver, addr, config);
-let (mut stream, protocol) = tokio::time::timeout(Duration::from_secs(5), setup).await??;
-let progress = tokio::spawn(protocol);
+let (mut stream, connection_driver) = tokio::time::timeout(Duration::from_secs(5), setup).await??;
+let progress = tokio::spawn(connection_driver);
 stream.write_all(b"hello").await?;
 stream.shutdown().await?;
 let mut reply = Vec::new();
 stream.read_to_end(&mut reply).await?;
-stream.finish().await?;
 progress.await??;
 ```
 
@@ -132,16 +131,19 @@ Flush waits for local WRITE completions, not returned credits. A blocked
 write retains no application bytes. Shutdown drains accepted writes and
 sends FIN without waiting for the peer's reply. Continue driving progress:
 credit returns remain necessary until peer FIN. Read buffered data before
-EOF, even after the protocol future has completed. Both endpoints must
-call `finish()` after reading EOF. Bound the exchange and driver joins with
-caller deadlines. Avoid two unbounded write-only peers:
+EOF, even after the connection driver has completed. Normal stream drop
+abandons unread data and wakes `CreditRingDriver` to drain and shut down.
+Check the driver's result instead of calling `finish()`. Use
+[`released()`](managed-streams.md#bound-shutdown-without-limiting-connection-lifetime)
+to bound the wait after application release. Bound the exchange and driver
+joins with caller deadlines. Avoid two unbounded write-only peers:
 application reads must eventually return byte and record capacity.
 
 ## Read-ring stream
 
 [`ReadRingStream`](../../../rdma-io/src/v3/stream/read.rs) has the same
 connect/accept, caller timeout and shutdown pattern as the credit ring.
-Use `ReadRingConfig` and drive the returned `ReadRingProgress` separately
+Use `ReadRingConfig` and drive the returned `ReadRingDriver` separately
 from the RDMA driver and application reads. The default ring holds 65,536
 bytes, with a 1,500-byte message limit, a one-byte gap and a 128-byte
 reserve. Match `send_pipeline` to the peer's `recv_pipeline` (default

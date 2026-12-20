@@ -10,6 +10,7 @@ use std::task::{Context, Poll, ready};
 use futures::future::{BoxFuture, Either, select};
 use futures::task::AtomicWaker;
 
+use super::lifecycle::Lifecycle;
 use super::ring::{ReceiveRing, RingWrite, TOKEN_SIZE};
 use super::{StreamRole, flushed, post_error};
 use crate::v3::{
@@ -106,7 +107,7 @@ pub(super) struct Shared<T> {
     pub state: Mutex<State<T>>,
     reader: AtomicWaker,
     pub writer: AtomicWaker,
-    pub progress: AtomicWaker,
+    pub life: Lifecycle,
 }
 
 impl<T: Send> super::AbortTarget for Shared<T> {
@@ -143,7 +144,7 @@ impl<T> Shared<T> {
             }),
             reader: AtomicWaker::new(),
             writer: AtomicWaker::new(),
-            progress: AtomicWaker::new(),
+            life: Lifecycle::default(),
         })
     }
 
@@ -154,10 +155,10 @@ impl<T> Shared<T> {
         }
         state.status = Status::Failed;
         drop(state);
+        self.life.abort();
         self.qp.abort();
         self.reader.wake();
         self.writer.wake();
-        self.progress.wake();
     }
 
     pub fn complete(&self, result: Result<()>) -> Result<()> {
@@ -166,7 +167,9 @@ impl<T> Shared<T> {
             return result;
         }
         let mut state = self.state.lock().unwrap();
-        if state.status == Status::Failed {
+        if state.status == Status::Failed || !self.life.finish() {
+            drop(state);
+            self.abort();
             return Err(Error::ConnectionFault("ring aborted during retirement"));
         }
         state.status = Status::Retired;
@@ -226,7 +229,7 @@ impl<T> Shared<T> {
         let resume = std::mem::take(&mut state.waiting_for_tx);
         drop(state);
         if wake || resume {
-            self.progress.wake();
+            self.life.progress.wake();
         }
         match result {
             Ok(n) => Poll::Ready(Ok(n)),
@@ -294,7 +297,7 @@ impl<T> Shared<T> {
                     self.publish_head(&state.rx);
                     drop(state);
                     if self.credits {
-                        self.progress.wake();
+                        self.life.progress.wake();
                     }
                 }
                 Poll::Ready(Ok(n))
@@ -345,35 +348,34 @@ impl<T> Shared<T> {
         if !state.sealed {
             state.sealed = true;
             drop(state);
-            self.progress.wake();
+            self.life.progress.wake();
         }
         Poll::Pending
-    }
-
-    pub async fn finish(&self) -> io::Result<()> {
-        if !self.state.lock().unwrap().eof {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "read through EOF before finish",
-            ));
-        }
-        std::future::poll_fn(|cx| {
-            ready!(self.poll_close(cx))?;
-            match self.state.lock().unwrap().status {
-                Status::Active => Poll::Pending,
-                Status::Failed | Status::DrainingFailure => {
-                    Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()))
-                }
-                Status::Retired => Poll::Ready(Ok(())),
-            }
-        })
-        .await
     }
 
     pub fn collect_writes(&self, cx: &mut Context<'_>) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
         if state.status == Status::Failed {
             return Err(Error::ConnectionFault("ring aborted"));
+        }
+        let mut more = false;
+        // Release abandons the reader, unlike directional write shutdown.
+        // Reclaim a bounded prefix each turn, including newly arrived records.
+        if self.life.is_released() {
+            if self.life.aborted() {
+                return Err(Error::ConnectionFault("ring aborted during release"));
+            }
+            const DISCARD_BUDGET: usize = 32;
+            state.sealed = true;
+            let before = state.rx.credits();
+            let mut discarded = 0;
+            while discarded < DISCARD_BUDGET && state.rx.discard_record() {
+                discarded += 1;
+            }
+            if state.rx.credits() != before {
+                self.publish_head(&state.rx);
+            }
+            more = discarded == DISCARD_BUDGET;
         }
         let before = state.writes.len();
         while let Some(ticket) = state.writes.front_mut() {
@@ -388,8 +390,12 @@ impl<T> Shared<T> {
             state.waiting_for_tx = true;
         }
         let drained = state.sealed && state.tx.is_some() && state.writes.is_empty();
-        if state.writes.len() != before {
-            drop(state);
+        let completed = state.writes.len() != before;
+        drop(state);
+        if more {
+            cx.waker().wake_by_ref();
+        }
+        if completed {
             self.writer.wake();
         }
         Ok(drained)
@@ -468,7 +474,13 @@ impl Notifications {
         cx: &mut Context<'_>,
         apply: impl FnMut(RecvEvent, bool) -> Result<bool>,
     ) -> Poll<Result<()>> {
-        shared.progress.register(cx.waker());
+        shared.life.progress.register(cx.waker());
+        if shared.life.aborted() {
+            return Poll::Ready(Err(self
+                .send_error
+                .take()
+                .unwrap_or(Error::ConnectionFault("ring aborted"))));
+        }
         // Apply the ordered RQ before reporting an outbound or CM failure.
         let received = self.drain(shared, cx, apply);
         if let Err(error) = received {

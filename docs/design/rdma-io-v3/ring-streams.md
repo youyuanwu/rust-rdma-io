@@ -240,7 +240,7 @@ notification queues are bounded at setup. Only one credit SEND is outstanding;
 on its completion progress compares the last posted count with the latest
 released prefix, including releases while the SEND was pending.
 
-Return a caller-driven protocol future alongside each stream. The caller
+Return a [connection driver](managed-streams.md) alongside each stream. The caller
 can multiplex these futures on one task; no implicit spawn, per-QP thread
 or second hardware CQ reader. Keep the existing v3 driver running separately.
 Polling only `read` and `write` is insufficient when both applications
@@ -268,6 +268,11 @@ stop polling reads under write pressure.
   tracking budget. A stalled reader can stop data
   intentionally, but cannot prevent control processing. No finite ring
   guarantees completion of two unlimited write-only workloads.
+- Dropping a stream normally seals writes and abandons unread input. The
+  connection driver discards records in bounded turns, including the suffix
+  of a partial read, without copying payloads. Repost and consumption still
+  gate credits and head publication. Dropping during panic unwinding latches
+  failure instead. A directional close alone never abandons the reader.
 - Dropping unfinished progress aborts the QP and wakes I/O waiters with
   failure. Peer FIN, not disconnect, ends reads after the preceding bytes.
   Progress stops reposts on the final inbound marker and completes the

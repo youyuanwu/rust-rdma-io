@@ -2,9 +2,9 @@
 //!
 //! Run the driver throughout the lifetime of the server or channel. Each
 //! factory opens one connection, including on reconnect. For graceful
-//! transport shutdown, use [`Handoff`] and drive its future independently.
-//! Check its result before stopping the driver. The adapters never spawn
-//! tasks. Without handoff, dropping an unfinished stream is abortive.
+//! transport shutdown, drive each ring's connection driver or the
+//! SEND/RECV [`Handoff`] future independently. Check its result before
+//! stopping the RDMA driver. The adapters never spawn tasks.
 //!
 //! ```no_run
 //! use std::sync::Arc;
