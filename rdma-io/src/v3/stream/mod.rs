@@ -1,6 +1,7 @@
 //! Byte streams built on the public v3 operation API.
 
 mod credit;
+mod lifecycle;
 mod read;
 pub mod ring;
 mod ring_io;

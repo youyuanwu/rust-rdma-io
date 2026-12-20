@@ -5,13 +5,13 @@ use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use futures::future::BoxFuture;
-use futures::task::AtomicWaker;
 use futures_io::{AsyncRead, AsyncWrite};
 
+use super::lifecycle::Lifecycle;
 use super::{AbortTarget, StreamAbort, StreamRole, flushed, post_error};
 use crate::v3::{
     CloseReason, DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths,
@@ -96,21 +96,14 @@ enum Phase {
     Finished,
 }
 
-enum Outcome {
-    Aborted,
-    Finished,
-}
-
 struct Control {
     qp: QueuePair,
-    outcome: OnceLock<Outcome>,
-    abort_waiter: AtomicWaker,
+    life: Lifecycle,
 }
 
 impl AbortTarget for Control {
     fn abort(&self) {
-        if self.outcome.set(Outcome::Aborted).is_ok() {
-            self.abort_waiter.wake();
+        if self.life.abort() {
             self.qp.abort();
         }
     }
@@ -136,6 +129,12 @@ pub struct SendRecvStream {
     phase: Phase,
     closed: BoxFuture<'static, CloseReason>,
     retirement: Option<BoxFuture<'static, Result<()>>>,
+}
+
+impl Drop for SendRecvStream {
+    fn drop(&mut self) {
+        self.control.life.release();
+    }
 }
 
 impl SendRecvStream {
@@ -202,8 +201,7 @@ impl SendRecvStream {
         Ok(Self {
             control: Arc::new(Control {
                 qp,
-                outcome: OnceLock::new(),
-                abort_waiter: AtomicWaker::new(),
+                life: Lifecycle::default(),
             }),
             role,
             pool,
@@ -229,7 +227,7 @@ impl SendRecvStream {
     }
 
     fn failed(&self) -> bool {
-        matches!(self.control.outcome.get(), Some(Outcome::Aborted))
+        self.control.life.aborted()
     }
 
     fn fail(&self, error: Error) -> io::Error {
@@ -240,7 +238,7 @@ impl SendRecvStream {
     fn poll_retirement(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // After the first CM cause, abort cannot wake closed() again. The
         // receive/finish waiter must not depend on another CQE to notice it.
-        self.control.abort_waiter.register(cx.waker());
+        self.control.life.progress.register(cx.waker());
         if self.failed() {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
@@ -515,7 +513,7 @@ impl SendRecvStream {
                 self.fail(Error::ConnectionFault("unexpected disconnect"))
             ));
         }
-        if self.control.outcome.set(Outcome::Finished).is_err() {
+        if !self.control.life.finish() {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
         self.phase = Phase::Finished;

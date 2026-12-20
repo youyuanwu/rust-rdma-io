@@ -2,7 +2,15 @@
 
 [v3 overview](README.md) | [Stream shutdown](stream-shutdown.md) | [QP teardown](teardown.md)
 
-**Status: proposal, not implemented.** The stream owns application access;
+**Status: internal foundations in progress; the public API below is proposed.**
+The [lifecycle state](../../../rdma-io/src/v3/stream/lifecycle.rs) now
+arbitrates SEND/RECV abort versus retirement and records application release.
+The [receive ledger](../../../rdma-io/src/v3/stream/ring/receive.rs) can
+discard a record without copying it. Connection drivers and automatic
+draining are not yet wired in. The [current direct stream contract](stream-shutdown.md)
+still applies, including abortive drop of unfinished streams.
+
+The stream owns application access;
 the connection driver owns protocol progress and transport lifetime from setup
 through retirement. `connect` and `accept` always return both for all
 three protocols. Dropping the stream signals release, not a transfer of
