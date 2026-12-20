@@ -224,7 +224,10 @@ For the other streams all payload work precedes FIN.
 FIFO. Across directions, reject DRAINED if observed before local FIN
 submission. When peer FIN is already processed, check for an immediately
 available premature marker before posting local FIN; do not wait for one
-or read past application data. If FIN posting is in progress, resolve its
+or read past application data. A blocked credit repost or a credit waiting
+for the sender ledger interrupts this check. Resume the ordered receive
+queue before posting FIN; otherwise a previously dispatched DRAINED could
+be mistaken for a reply. If FIN posting is in progress, resolve its
 outcome before validating a racing DRAINED. Acceptance suffices for this
 check; local FIN completion is still required for success.
 
@@ -432,6 +435,15 @@ FIN (`UnexpectedEof`). A missing DRAINED fails `finish` even after read
 EOF. Only unused receives may flush on a clean path. Never suppress failed
 data or control completions, including WC 21/vendor 1023.
 
+Ring progress checks the receive FIFO before collecting outbound tickets.
+An outbound failure stops admission and fails writers, but progress keeps
+draining posted receives without reposting. Successful inbound data and
+FIN remain readable; the original outbound failure still fails progress
+and `finish`. On SEND/RECV the receive and finish paths register for
+stream abort independently of the QP's first close notification. An abort
+can therefore fail a pending wait after CM closure without claiming that
+the outstanding WRs have retired.
+
 ## Ownership and supervision
 
 The [HTTP/2 and TLS pre-handoff deadlock](../../bugs/credit-ring-tls-pre-handoff-deadlock.md)
@@ -518,8 +530,12 @@ The benchmark bounds client setup across all attempts to 15 seconds plus
 one second per configured connection. Only RDMA setup is retried. Once
 connected, the client sets one deadline for warmup, measurement and four
 seconds of shutdown. The server starts its four-second budget at the stop
-signal, not on return from HTTP shutdown. Owner joins, handoffs, retirement
-and graceful driver exit share the remaining time. On failure the benchmark
+signal independently of the HTTP accept loop. A terminal gRPC incoming
+error fails the workload without waiting for existing RPCs to drain.
+Owner joins, handoffs, retirement and graceful driver exit share the
+remaining time. A timer for a replaced deadline cannot expire the new
+phase. Check the clock again before accepting successful handoff and
+driver joins, even when their futures are already ready. On failure the benchmark
 signals the per-stream aborts, allows one second for cleanup and escalates
 to driver-wide abort, still awaiting the driver result.
 

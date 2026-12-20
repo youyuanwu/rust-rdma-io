@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use futures::future::BoxFuture;
+use futures::task::AtomicWaker;
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::{AbortTarget, StreamAbort, StreamRole, flushed, post_error};
@@ -103,11 +104,13 @@ enum Outcome {
 struct Control {
     qp: QueuePair,
     outcome: OnceLock<Outcome>,
+    abort_waiter: AtomicWaker,
 }
 
 impl AbortTarget for Control {
     fn abort(&self) {
         if self.outcome.set(Outcome::Aborted).is_ok() {
+            self.abort_waiter.wake();
             self.qp.abort();
         }
     }
@@ -200,6 +203,7 @@ impl SendRecvStream {
             control: Arc::new(Control {
                 qp,
                 outcome: OnceLock::new(),
+                abort_waiter: AtomicWaker::new(),
             }),
             role,
             pool,
@@ -234,6 +238,12 @@ impl SendRecvStream {
     }
 
     fn poll_retirement(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // After the first CM cause, abort cannot wake closed() again. The
+        // receive/finish waiter must not depend on another CQE to notice it.
+        self.control.abort_waiter.register(cx.waker());
+        if self.failed() {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
         if let Some(wait) = &mut self.retirement {
             let result = ready!(wait.as_mut().poll(cx));
             self.retirement = None;
@@ -618,6 +628,84 @@ mod tests {
             config.queue_depths(StreamRole::Acceptor).unwrap().recv,
             i32::MAX as u32
         );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn abort_wakes_finish_after_close_without_waiting_for_retirement() {
+        use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
+        use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+        use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Wake, Waker};
+
+        struct Signal(AtomicBool);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let device = require_rdma_device!(loopback);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        for mode in CompletionMode::TEST_MODES {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (handle, driver) = RdmaDriver::builder()
+                    .reactor(TokioReactor)
+                    .completion_mode(mode)
+                    .build(ctx.clone())
+                    .unwrap();
+                let driver = tokio::spawn(driver.run());
+                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let config = SendRecvConfig::default();
+                let role = StreamRole::Connector;
+                let depths = config.queue_depths(role).unwrap();
+                let prepared = handle
+                    .prepare_connect(listener.local_addr(), depths)
+                    .await
+                    .unwrap();
+                // As in the export retirement test, hold the last verbs QP owner.
+                let last = prepared.0.submitter.upgrade().unwrap();
+                let (mut client, mut server) = tokio::try_join!(
+                    SendRecvStream::establish(prepared, config, depths, role),
+                    SendRecvStream::accept(&listener, config)
+                )
+                .unwrap();
+                tokio::try_join!(client.close(), server.close()).unwrap();
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+                let abort = client.abort_handle();
+                let qp = client.control.qp.clone();
+                let mut finish = std::pin::pin!(client.finish());
+                tokio::select! {
+                    result = &mut finish => panic!("retired with live owner: {result:?}"),
+                    result = server.finish() => result.unwrap(),
+                }
+                assert_eq!(qp.closed().await, CloseReason::LocalClose);
+                let signal = Arc::new(Signal(AtomicBool::new(false)));
+                let waker = Waker::from(signal.clone());
+                assert!(
+                    finish
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                assert!(abort.abort());
+                assert!(signal.0.load(Ordering::Acquire));
+                assert_eq!(
+                    finish.await.unwrap_err().kind(),
+                    io::ErrorKind::ConnectionAborted
+                );
+                assert!(qp.retired().now_or_never().is_none());
+                drop(last);
+                qp.retired().await.unwrap();
+                handle.shutdown();
+                driver.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[cfg(feature = "tokio")]

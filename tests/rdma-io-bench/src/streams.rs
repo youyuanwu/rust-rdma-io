@@ -198,7 +198,12 @@ impl Protocols {
             if let Some(at) = current {
                 tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(at) => return,
+                    _ = tokio::time::sleep_until(at) => {
+                        // Setup may have handed off to measurement since our last poll.
+                        if *deadline.borrow() == Some(at) {
+                            return;
+                        }
+                    }
                     result = deadline.changed() => result.expect("supervisor owns the deadline"),
                 }
             } else {
@@ -325,8 +330,9 @@ async fn with_driver<T>(
         Ok(_) if Instant::now() >= deadline => Err("v3 workload ended outside its deadline".into()),
         Ok(_) if protocols.failed.is_cancelled() => Err("v3 stream supervision failed".into()),
         Ok(value) => match timeout_at(deadline, Protocols::finish(&mut tasks)).await {
-            Ok(done) => done.map(|()| value),
-            Err(_) => Err("v3 stream handoff or retirement timed out".into()),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(())) if Instant::now() < deadline => Ok(value),
+            _ => Err("v3 stream handoff or retirement timed out".into()),
         },
         Err(error) => Err(error),
     };
@@ -355,7 +361,13 @@ async fn with_driver<T>(
     }
     handle.shutdown();
     match timeout_at(deadline, &mut progress).await {
-        Ok(stopped) => stopped??,
+        Ok(stopped) => {
+            stopped??;
+            // timeout_at polls the join handle before its timer.
+            if Instant::now() >= deadline {
+                return Err("v3 driver shutdown timed out".into());
+            }
+        }
         Err(_) => {
             handle.abort();
             progress.await??;
@@ -483,16 +495,32 @@ async fn serve<I>(
     opts: &ServerOpts,
     mode: &str,
     shutdown: impl Future<Output = ()>,
+    supervisor: &Protocols,
 ) -> BenchResult
 where
     I: tonic_tls::Incoming<Error = std::io::Error> + Unpin,
     I::Io: Connected,
 {
-    match mode {
-        "rh1" => h1::run_stream_server(incoming, opts, shutdown).await,
-        "rh2" => grpc::run_stream_server(incoming, opts, shutdown).await,
-        "stream-echo" => serve_connections(incoming, shutdown, echo::stream_echo_conn).await,
-        _ => Err(format!("unsupported stream mode: {mode}").into()),
+    let stop = CancellationToken::new();
+    let server = async {
+        let signal = stop.cancelled();
+        match mode {
+            "rh1" => h1::run_stream_server(incoming, opts, signal).await,
+            "rh2" => grpc::run_stream_server(incoming, opts, signal).await,
+            "stream-echo" => serve_connections(incoming, signal, echo::stream_echo_conn).await,
+            _ => Err(format!("unsupported stream mode: {mode}").into()),
+        }
+    };
+    tokio::pin!(server);
+    // Keep polling the process signal even after tonic exits its accept loop.
+    tokio::select! {
+        biased;
+        _ = shutdown => {
+            supervisor.deadline.send_replace(Some(Instant::now() + GRACE));
+            stop.cancel();
+            server.await
+        }
+        result = &mut server => result,
     }
 }
 
@@ -552,12 +580,6 @@ pub async fn v3_server(
                 listener.local_addr()
             );
             let supervisor = protocols.clone();
-            let shutdown = async move {
-                shutdown.await;
-                supervisor
-                    .deadline
-                    .send_replace(Some(Instant::now() + GRACE));
-            };
             match transport {
                 "send-recv" => {
                     let config = send_recv_config(mode, depth, opts.payload)?;
@@ -570,7 +592,7 @@ pub async fn v3_server(
                             ))
                         }
                     });
-                    serve(streams, opts, mode, shutdown).await
+                    serve(streams, opts, mode, shutdown, &supervisor).await
                 }
                 "read-ring" => {
                     let config = read_config(size, queue, depth);
@@ -583,7 +605,7 @@ pub async fn v3_server(
                             ))
                         }
                     });
-                    serve(streams, opts, mode, shutdown).await
+                    serve(streams, opts, mode, shutdown, &supervisor).await
                 }
                 "credit-ring" => {
                     let config = credit_config(size, queue)?;
@@ -596,7 +618,7 @@ pub async fn v3_server(
                             ))
                         }
                     });
-                    serve(streams, opts, mode, shutdown).await
+                    serve(streams, opts, mode, shutdown, &supervisor).await
                 }
                 _ => Err(format!("unsupported v3 transport: {transport}").into()),
             }
@@ -662,6 +684,26 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn expired_setup_timer_cannot_override_measurement_deadline() {
+        use futures_util::FutureExt;
+
+        let protocols = Protocols::new(1);
+        let setup = Instant::now() + Duration::from_millis(20);
+        protocols.deadline.send_replace(Some(setup));
+        let mut expired = std::pin::pin!(protocols.expired());
+        assert!(expired.as_mut().now_or_never().is_none());
+        protocols
+            .deadline
+            .send_replace(Some(setup + Duration::from_secs(10)));
+        tokio::time::sleep_until(setup + Duration::from_millis(5)).await;
+        assert!(expired.as_mut().now_or_never().is_none());
+        protocols.deadline.send_replace(Some(Instant::now()));
+        tokio::time::timeout(Duration::from_secs(1), expired)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

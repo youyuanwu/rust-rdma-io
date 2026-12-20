@@ -308,11 +308,22 @@ impl ReadRingProgress {
 
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let shared = &self.shared;
-        let writes_drained = self.notifications.start(shared, cx)?;
-        self.notifications.drain(shared, cx, |event, reposted| {
-            shared.on_write(event, reposted)?;
-            Ok(true)
-        })?;
+        ready!(
+            self.notifications
+                .poll_receives(shared, cx, |event, reposted| {
+                    shared.on_write(event, reposted)?;
+                    Ok(true)
+                })
+        )?;
+        match self.poll_sends(cx) {
+            Poll::Ready(Err(error)) => self.notifications.fail_send(&self.shared, cx, error),
+            result => result,
+        }
+    }
+
+    fn poll_sends(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let shared = &self.shared;
+        let writes_drained = shared.collect_writes(cx)?;
         let head_drained = self.poll_head(cx)?;
         self.notifications
             .poll_shutdown(shared, cx, writes_drained && head_drained, true)

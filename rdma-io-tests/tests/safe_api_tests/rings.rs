@@ -87,6 +87,72 @@ async fn safe_v3_ring_half_close_allows_a_reply_larger_than_the_window() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_ring_write_flush_preserves_queued_data_and_fin() {
+    use rdma_io::v3::stream::ring::{
+        decode_credit_token, decode_read_token, encode_credit_token, encode_read_token,
+    };
+    use rdma_io::v3::{SharedRegisteredMemory, op};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        macro_rules! exchange {
+            ($stream:ty, $encode:ident, $decode:ident) => {{
+                let raw = async {
+                    let prepared = listener
+                        .prepare_accept(QueueDepths::default())
+                        .await
+                        .unwrap();
+                    // Only the token gets a receive. The client's WRITE_WITH_IMM
+                    // will be stuck waiting for a receive when the peer aborts.
+                    let slot = RegisteredBuf::register(prepared.pd(), vec![0; 32]).unwrap();
+                    let token = prepared.try_submit(op::Recv::new(slot)).unwrap();
+                    let peer = prepared.establish().await.unwrap();
+                    let memory = SharedRegisteredMemory::register(peer.pd(), 1024).unwrap();
+                    let ring = peer.publish_shared(memory).unwrap();
+                    let control = publish_control(&peer);
+                    let bytes = $encode(ring.descriptor(), control.descriptor()).unwrap();
+                    peer.send(RegisteredBuf::register(peer.pd(), bytes.to_vec()).unwrap())
+                        .await
+                        .0
+                        .unwrap();
+                    let (event, token) = token.await;
+                    event.unwrap();
+                    let (remote, _) = $decode(token.as_slice()).unwrap();
+                    (peer, remote)
+                };
+                let (connected, (peer, remote)) =
+                    tokio::join!(<$stream>::connect(&handle, addr, Default::default()), raw,);
+                let (mut stream, protocol) = connected.unwrap();
+                // Withhold stream progress until both inbound messages and the
+                // failed outbound completion can be observed on the same turn.
+                let data = RegisteredBuf::register(peer.pd(), b"last".to_vec()).unwrap();
+                peer.write_with_imm(data, remote, 0, 4).await.0.unwrap();
+                let fin = RegisteredBuf::register(peer.pd(), vec![1]).unwrap();
+                peer.send(fin).await.0.unwrap();
+                stream.write_all(b"pending").await.unwrap();
+                peer.abort();
+                peer.retired().await.unwrap();
+                assert!(matches!(
+                    protocol.await,
+                    Err(rdma_io::Error::WorkCompletion { .. })
+                ));
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, b"last");
+                assert!(stream.finish().await.is_err());
+            }};
+        }
+        exchange!(CreditRingStream, encode_credit_token, decode_credit_token);
+        exchange!(ReadRingStream, encode_read_token, decode_read_token);
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_credit_ring_requires_ordered_markers_and_ready() {
     use futures_util::FutureExt;
     use rdma_io::v3::stream::ring::encode_credit_token;

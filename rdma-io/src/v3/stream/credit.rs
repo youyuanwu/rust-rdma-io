@@ -95,7 +95,6 @@ pub struct CreditRingStream {
 pub struct CreditRingProgress {
     shared: Arc<Shared<CreditWindow>>,
     notifications: Notifications,
-    deferred: Option<RecvEvent>,
     credit: Option<Submitted<op::Send<()>>>,
     advertised: u32,
     done: bool,
@@ -195,7 +194,6 @@ impl CreditRingStream {
         let progress = CreditRingProgress {
             shared,
             notifications,
-            deferred: None,
             credit: None,
             advertised: 0,
             done: false,
@@ -282,32 +280,31 @@ impl Drop for CreditRingStream {
 }
 
 impl CreditRingProgress {
-    fn notifications(&mut self, cx: &mut Context<'_>) -> Result<()> {
+    fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let shared = &self.shared;
-        let deferred = self.deferred.take();
-        let mut apply = |event, reposted| {
-            match event {
-                RecvEvent::RemoteWrite { .. } => shared.on_write(event, reposted)?,
-                RecvEvent::Message { .. } => {
-                    let mut state = shared.state.lock().unwrap();
-                    let Some(tx) = &mut state.tx else {
-                        state.waiting_for_tx = true;
-                        self.deferred = Some(event);
-                        return Ok(false);
-                    };
-                    tx.on_credit(event)?;
-                    drop(state);
-                    shared.writer.wake();
-                }
-            }
-            Ok(true)
-        };
-        if let Some(event) = deferred
-            && !apply(event, false)?
-        {
-            return Ok(());
+        ready!(
+            self.notifications
+                .poll_receives(shared, cx, |event, reposted| {
+                    match event {
+                        RecvEvent::RemoteWrite { .. } => shared.on_write(event, reposted)?,
+                        RecvEvent::Message { .. } => {
+                            let mut state = shared.state.lock().unwrap();
+                            let Some(tx) = &mut state.tx else {
+                                state.waiting_for_tx = true;
+                                return Ok(false);
+                            };
+                            tx.on_credit(event)?;
+                            drop(state);
+                            shared.writer.wake();
+                        }
+                    }
+                    Ok(true)
+                })
+        )?;
+        match self.poll_sends(cx) {
+            Poll::Ready(Err(error)) => self.notifications.fail_send(&self.shared, cx, error),
+            result => result,
         }
-        self.notifications.drain(shared, cx, apply)
     }
 
     fn return_credits(&mut self, cx: &mut Context<'_>) -> Result<()> {
@@ -341,16 +338,11 @@ impl CreditRingProgress {
         Ok(())
     }
 
-    fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let writes_drained = self.notifications.start(&self.shared, cx)?;
-        self.notifications(cx)?;
+    fn poll_sends(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let writes_drained = self.shared.collect_writes(cx)?;
         self.return_credits(cx)?;
-        self.notifications.poll_shutdown(
-            &self.shared,
-            cx,
-            writes_drained,
-            self.deferred.is_none() && self.credit.is_none(),
-        )
+        self.notifications
+            .poll_shutdown(&self.shared, cx, writes_drained, self.credit.is_none())
     }
 }
 

@@ -259,21 +259,69 @@ where
     I::Io: tonic::transport::server::Connected,
 {
     let acceptor = tls_common::build_acceptor(&opts.cert, &opts.key);
-    // Tonic logs incoming errors and returns success at EOF. Preserve the
-    // terminal RDMA accept error from tonic-tls for the benchmark runner.
-    let mut accept_error = None;
-    let tls_incoming = tonic_tls::openssl::TlsIncoming::new(incoming, acceptor)
-        .inspect_err(|e| accept_error = Some(format!("rh2 accept failed: {e}")));
+    serve_incoming(
+        tonic_tls::openssl::TlsIncoming::new(incoming, acceptor),
+        shutdown,
+    )
+    .await
+}
 
-    Server::builder()
+async fn serve_incoming<IO, E>(
+    incoming: impl futures_util::Stream<Item = Result<IO, E>>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    IO: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + tonic::transport::server::Connected
+        + Unpin
+        + Send
+        + 'static,
+    E: Into<Box<dyn std::error::Error + Send + Sync>> + std::fmt::Display,
+{
+    // Tonic logs accept errors and can wait indefinitely for active RPCs
+    // after EOF. Report the error even if its server future never returns.
+    let mut accept_error = None;
+    let failed = tokio::sync::Notify::new();
+    let incoming = incoming.inspect_err(|e| {
+        accept_error = Some(format!("rh2 accept failed: {e}"));
+        failed.notify_one();
+    });
+    let server = Server::builder()
         .add_service(GreeterServer::new(BenchGreeter))
-        .serve_with_incoming_shutdown(tls_incoming, shutdown)
-        .await?;
+        .serve_with_incoming_shutdown(incoming, shutdown);
+    tokio::select! {
+        result = server => result?,
+        _ = failed.notified() => {}
+    }
 
     if let Some(error) = accept_error {
         return Err(error.into());
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn terminal_accept_failure_interrupts_active_connection_drain() {
+    use futures_util::{StreamExt, stream};
+    use tokio::io::AsyncReadExt;
+
+    // Leave HTTP/2's initial SETTINGS write blocked while the listener fails.
+    let (mut client, server) = tokio::io::duplex(1);
+    let incoming = stream::iter([Ok(server)]).chain(stream::once(async {
+        client.read_exact(&mut [0]).await.unwrap();
+        Err(std::io::Error::other("terminal accept failure"))
+    }));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_incoming(incoming, std::future::pending()),
+    )
+    .await
+    .expect("tonic waited for the held connection");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "rh2 accept failed: terminal accept failure"
+    );
 }
 
 /// TCP baseline gRPC server (`--mode tcp`): same TLS/gRPC stack as `rh2` over a

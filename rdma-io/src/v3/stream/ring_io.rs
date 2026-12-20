@@ -81,6 +81,7 @@ pub(super) async fn exchange(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Status {
     Active,
+    DrainingFailure,
     Retired,
     Failed,
 }
@@ -148,7 +149,7 @@ impl<T> Shared<T> {
 
     pub fn abort(&self) {
         let mut state = self.state.lock().unwrap();
-        if state.status != Status::Active {
+        if matches!(state.status, Status::Retired | Status::Failed) {
             return;
         }
         state.status = Status::Failed;
@@ -322,7 +323,7 @@ impl<T> Shared<T> {
     pub fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.writer.register(cx.waker());
         let state = self.state.lock().unwrap();
-        if state.status == Status::Failed {
+        if matches!(state.status, Status::Failed | Status::DrainingFailure) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if state.writes.is_empty() {
@@ -335,7 +336,7 @@ impl<T> Shared<T> {
     pub fn poll_close(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.writer.register(cx.waker());
         let mut state = self.state.lock().unwrap();
-        if state.status == Status::Failed {
+        if matches!(state.status, Status::Failed | Status::DrainingFailure) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if state.fin_sent {
@@ -360,14 +361,16 @@ impl<T> Shared<T> {
             ready!(self.poll_close(cx))?;
             match self.state.lock().unwrap().status {
                 Status::Active => Poll::Pending,
-                Status::Failed => Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
+                Status::Failed | Status::DrainingFailure => {
+                    Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()))
+                }
                 Status::Retired => Poll::Ready(Ok(())),
             }
         })
         .await
     }
 
-    fn collect_writes(&self, cx: &mut Context<'_>) -> Result<bool> {
+    pub fn collect_writes(&self, cx: &mut Context<'_>) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
         if state.status == Status::Failed {
             return Err(Error::ConnectionFault("ring aborted"));
@@ -409,17 +412,25 @@ enum Shutdown {
 pub(super) struct Notifications {
     receives: VecDeque<Receive>,
     repost: Option<(RecvEvent, RegisteredBuf)>,
+    deferred: Option<RecvEvent>,
     role: StreamRole,
     remote_control: RemoteRegion,
     token: Option<RegisteredBuf>,
     shutdown: Shutdown,
     pub peer_fin: bool,
     peer_drained: bool,
+    send_error: Option<Error>,
     retirement: BoxFuture<'static, Result<()>>,
     retired: bool,
 }
 
 impl Notifications {
+    #[cfg(all(test, feature = "tokio"))]
+    pub(super) async fn defer_next_repost(&mut self) {
+        let (event, slot) = self.receives.pop_front().unwrap().await;
+        self.repost = Some((event.unwrap(), slot));
+    }
+
     pub fn new(
         qp: &QueuePair,
         receives: VecDeque<Receive>,
@@ -431,12 +442,14 @@ impl Notifications {
         Self {
             receives,
             repost: None,
+            deferred: None,
             role,
             remote_control,
             token: Some(token),
             shutdown: Shutdown::Data,
             peer_fin: false,
             peer_drained: false,
+            send_error: None,
             retired: false,
             retirement: Box::pin(async move {
                 match observer.closed().await {
@@ -449,26 +462,82 @@ impl Notifications {
         }
     }
 
-    pub fn start<T>(&mut self, shared: &Shared<T>, cx: &mut Context<'_>) -> Result<bool> {
+    pub fn poll_receives<T>(
+        &mut self,
+        shared: &Shared<T>,
+        cx: &mut Context<'_>,
+        apply: impl FnMut(RecvEvent, bool) -> Result<bool>,
+    ) -> Poll<Result<()>> {
         shared.progress.register(cx.waker());
+        // Apply the ordered RQ before reporting an outbound or CM failure.
+        let received = self.drain(shared, cx, apply);
+        if let Err(error) = received {
+            return Poll::Ready(Err(self.send_error.take().unwrap_or(error)));
+        }
         if !self.retired
             && let Poll::Ready(result) = self.retirement.as_mut().poll(cx)
         {
-            result?;
+            if let Err(error) = result {
+                return Poll::Ready(Err(self.send_error.take().unwrap_or(error)));
+            }
             self.retired = true;
         }
-        shared.collect_writes(cx)
+        if self.send_error.is_some() {
+            if !self.receives_drained() && shared.state.lock().unwrap().status != Status::Failed {
+                return Poll::Pending;
+            }
+            return Poll::Ready(Err(self.send_error.take().unwrap()));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn receives_drained(&self) -> bool {
+        self.receives.is_empty() && self.repost.is_none() && self.deferred.is_none()
+    }
+
+    // An SQ failure ends writes immediately, but the driver may still dispatch
+    // successful data and FIN on the RQ. Keep the original error for progress.
+    pub fn fail_send<T>(
+        &mut self,
+        shared: &Shared<T>,
+        cx: &mut Context<'_>,
+        error: Error,
+    ) -> Poll<Result<()>> {
+        if self.receives_drained() {
+            return Poll::Ready(Err(error));
+        }
+        let mut state = shared.state.lock().unwrap();
+        if state.status != Status::Active {
+            return Poll::Ready(Err(error));
+        }
+        state.status = Status::DrainingFailure;
+        drop(state);
+        self.send_error = Some(error);
+        shared.qp.abort();
+        shared.writer.wake();
+        if !self.retired {
+            let qp = shared.qp.clone();
+            self.retirement = Box::pin(async move { qp.retired().await });
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     // Repost ordinary notifications before applying them. Each marker has
     // its own extra receive budget and is never reposted.
-    pub fn drain<T>(
+    fn drain<T>(
         &mut self,
         shared: &Shared<T>,
         cx: &mut Context<'_>,
         mut apply: impl FnMut(RecvEvent, bool) -> Result<bool>,
     ) -> Result<()> {
         let qp = &shared.qp;
+        if let Some(event) = self.deferred {
+            if !apply(event, false)? {
+                return Ok(());
+            }
+            self.deferred = None;
+        }
         let budget = self.receives.len() + usize::from(self.repost.is_some());
         for _ in 0..budget {
             let (event, slot) = if let Some(pending) = self.repost.take() {
@@ -535,6 +604,7 @@ impl Notifications {
                 }
             };
             if !apply(event, reposted)? {
+                self.deferred = Some(event);
                 return Ok(());
             }
         }
@@ -587,7 +657,7 @@ impl Notifications {
     ) -> Poll<Result<()>> {
         let qp = &shared.qp;
         if matches!(self.shutdown, Shutdown::Closing) {
-            if !self.retired || !self.receives.is_empty() {
+            if !self.retired || !self.receives_drained() {
                 return Poll::Pending;
             }
             let expected = match self.role {
@@ -602,7 +672,7 @@ impl Notifications {
         }
         if qp.close_reason().is_some() {
             // Let the driver dispatch any remaining ordered receives.
-            if !self.retired || !self.receives.is_empty() || self.repost.is_some() {
+            if !self.retired || !self.receives_drained() {
                 return Poll::Pending;
             }
             return Poll::Ready(Err(Error::ConnectionFault(
@@ -611,7 +681,9 @@ impl Notifications {
         }
         match &mut self.shutdown {
             Shutdown::Data => {
-                if can_send_fin {
+                // A deferred credit can hide an already-dispatched premature
+                // DRAINED. Check the FIFO behind it before accepting local FIN.
+                if can_send_fin && self.repost.is_none() && self.deferred.is_none() {
                     self.post_marker(qp, cx, FIN)?;
                 }
                 return Poll::Pending;
@@ -663,7 +735,7 @@ impl Notifications {
             Shutdown::FinSent | Shutdown::DrainedSent => {}
             Shutdown::Closing => unreachable!(),
         }
-        if !self.peer_fin || !credits_drained {
+        if !self.peer_fin || !credits_drained || self.deferred.is_some() {
             return Poll::Pending;
         }
         if shared.credits {
