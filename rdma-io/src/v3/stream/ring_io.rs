@@ -10,7 +10,7 @@ use std::task::{Context, Poll, ready};
 use futures::future::{BoxFuture, Either, select};
 use futures::task::AtomicWaker;
 
-use super::ring::{ReceiveRing, RingWrite};
+use super::ring::{ReceiveRing, RingWrite, TOKEN_SIZE};
 use crate::v3::{
     CloseReason, ExportedWords, PoolConfig, PostError, PreparedQueuePair, QueuePair, RecvEvent,
     RegisteredBuf, RegisteredBufPool, RemoteRegion, SharedExport, Submitted, op,
@@ -39,7 +39,6 @@ pub(super) fn flushed<T>(result: &Result<T>) -> bool {
 pub(super) fn prepost(
     prepared: &PreparedQueuePair,
     depth: usize,
-    token_size: usize,
 ) -> Result<(Receive, VecDeque<Receive>)> {
     let pd = prepared.pd();
     let slots = RegisteredBufPool::new(
@@ -49,7 +48,7 @@ pub(super) fn prepost(
             buffer_count: depth,
         },
     )?;
-    let token = RegisteredBuf::register(pd, vec![0; token_size])?;
+    let token = RegisteredBuf::register(pd, vec![0; TOKEN_SIZE])?;
     let token = prepared
         .try_submit(op::Recv::new(token))
         .map_err(post_error)?;
@@ -64,16 +63,21 @@ pub(super) fn prepost(
     Ok((token, receives))
 }
 
-pub(super) async fn exchange<const N: usize>(
+pub(super) async fn exchange(
     qp: &QueuePair,
     token: Receive,
-    bytes: [u8; N],
+    bytes: [u8; TOKEN_SIZE],
 ) -> Result<RegisteredBuf> {
     let send = RegisteredBuf::register(qp.pd(), bytes.to_vec())?;
     let exchange = async {
         qp.send(send).await.0?;
         let (event, token) = token.await;
-        if event? != (RecvEvent::Message { len: N, imm: None }) {
+        if event?
+            != (RecvEvent::Message {
+                len: TOKEN_SIZE,
+                imm: None,
+            })
+        {
             return Err(Error::ConnectionFault("expected plain ring token SEND"));
         }
         Ok(token)

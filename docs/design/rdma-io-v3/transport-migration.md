@@ -2,7 +2,7 @@
 
 [v3 overview](README.md) | [Operations](operations.md) | [Registered buffers](registered-buffers.md)
 
-**Preserve all three wire formats and the [read-ring algorithm](ring-streams.md#read-ring-fast-path).**
+**Preserve the data paths and the [read-ring algorithm](ring-streams.md#read-ring-fast-path).**
 Rewrite Send/Recv, credit ring and read ring directly on the v3 operation
 API. Do not wrap the old transports or
 require implementations of `Transport` or `TransportBuilder`. The v1 Rust
@@ -85,8 +85,9 @@ control for arbitrary streams.
 [`CreditRingStream`](../../../rdma-io/src/v3/stream/credit.rs) requires Linux
 (x86-64 or AArch64), InfiniBand/RoCE immediate data and
 [coherent registered memory](ring-streams.md#receive-copy-boundary).
-Tested on RXE and [Linux MANA RoCE](ring-streams.md#copy-out-boundary);
-the provider requirements still apply.
+The connector also requires outbound READ capacity for the
+[planned finish probe](stream-shutdown.md#ring-finish-barrier). Ordinary
+credit-ring traffic does not issue READs.
 The stream requires an independently driven
 protocol future **in addition to** the core driver. No hidden task is
 spawned. For example, on the connecting side with Tokio:
@@ -148,31 +149,30 @@ property; verbs cannot discover it. Use the credit ring if uncertain.
 
 ## Wire contract
 
-This section describes the implemented wire formats. The proposed
-[graceful shutdown protocol](stream-shutdown.md) introduces a
-[common 32-byte token and eight-byte control region](stream-shutdown.md#ring-control-region)
-for both rings without an extra setup exchange. SEND/RECV would own its
-receives instead of using a managed pool. Both peers must upgrade together.
-
-The Rust API version is not a protocol version. Do not add a v3 header,
-change the token versions or introduce negotiation messages.
+Both ring peers must upgrade together. The setup layout below is implemented;
+the [graceful shutdown handshake](stream-shutdown.md) is not. There is no
+version negotiation or fallback to the old credit (1) or read (2) formats.
 
 **Send/Recv** sends the payload as one RC SEND per message, without a
 transport header or ring token. Preserve message boundaries.
 
-**Both rings** exchange a token by SEND before data. Each token starts with
-a one-byte version and three zero bytes. Multi-byte token fields are
-little-endian. Byte ranges below are half-open; note that the capacity and
-ring key are in different positions.
+**Both rings** exchange one 32-byte plain SEND per direction before data.
+Multi-byte token fields are little-endian. Byte ranges are half-open.
 
-| Bytes | Credit ring (20 bytes, version 1) | Read ring (32 bytes, version 2) |
-|---|---|---|
-| `0..4` | `01 00 00 00` | `02 00 00 00` |
-| `4..12` | Ring address | Ring address |
-| `12..16` | Ring rkey | Ring capacity in bytes |
-| `16..20` | Ring capacity in bytes | Ring rkey |
-| `20..28` | Absent | Head address |
-| `28..32` | Absent | Head rkey |
+| Bytes | Field |
+|---|---|
+| `0..4` | Credit ring `03 00 00 00`; read ring `04 00 00 00` |
+| `4..12` | Ring address |
+| `12..16` | Ring capacity in bytes |
+| `16..20` | Ring rkey |
+| `20..28` | Control address |
+| `28..32` | Control rkey |
+
+The remote-write ring and remote-read control region must have distinct
+keys and disjoint ranges. The control region is four-byte aligned and
+contains two native-endian `u32` words initialized to zero. The first
+is the consumed head on read ring and reserved on credit ring. The second
+is reserved for shutdown on both rings and currently remains zero.
 
 Ring data uses `WRITE_WITH_IMM` into the advertised ring. The immediate
 word is `(offset << 16) | length`, with two 16-bit byte quantities. Preserve
@@ -184,7 +184,7 @@ message. The next data starts at offset zero.
   credits with a payload-free `SEND_WITH_IMM` carrying the cumulative count
   of released slots modulo 2^32, not a delta.
 - **Read ring:** publish the receive head as a native-endian `u32` byte
-  offset at the advertised head address. The sender refreshes it with a
+  offset at the advertised control address. The sender refreshes it with a
   four-byte RDMA READ, not a credit message. Keep payloads on the pipelined
   WRITE_WITH_IMM path. The receiver does not pull payloads with RDMA READ.
 

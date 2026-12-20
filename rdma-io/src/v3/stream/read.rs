@@ -1,4 +1,4 @@
-//! Version-2 read ring. Only the consumed head is fetched by RDMA READ.
+//! Read ring. Only the consumed head is fetched by RDMA READ during data transfer.
 #![forbid(unsafe_code)]
 
 use std::io::{self, IoSlice};
@@ -69,7 +69,7 @@ impl ReadRingConfig {
 
 struct Sender {
     window: ReadWindow,
-    remote_head: RemoteRegion,
+    remote_control: RemoteRegion,
     sample: Option<RegisteredBuf>,
     read: Option<Submitted<op::Read<RegisteredBuf>>>,
 }
@@ -85,7 +85,7 @@ impl Sender {
             .sample
             .take()
             .ok_or(Error::ConnectionFault("missing head READ buffer"))?;
-        match qp.try_submit(op::Read::new(sample, self.remote_head, 0)) {
+        match qp.try_submit(op::Read::new(sample, self.remote_control, 0)) {
             Ok(ticket) => {
                 self.read = Some(ticket);
                 self.window.head_read_posted()
@@ -169,9 +169,9 @@ impl ReadRingStream {
             ));
         }
         let memory = SharedRegisteredMemory::register(prepared.pd(), config.ring_capacity)?;
-        let head = RegisteredWords::register(prepared.pd(), &[0])?;
+        let control = RegisteredWords::register(prepared.pd(), &[0, 0])?;
         let sample = RegisteredBuf::register(prepared.pd(), vec![0; 4])?;
-        let (token, receives) = prepost(&prepared, config.recv_pipeline, 32)?;
+        let (token, receives) = prepost(&prepared, config.recv_pipeline)?;
         let qp = prepared.establish().await?;
         if qp.capabilities()?.read_capacity == 0 {
             return Err(Error::InvalidArg(
@@ -179,23 +179,23 @@ impl ReadRingStream {
             ));
         }
         let grant = qp.publish_shared(memory)?;
-        let head = qp.publish_words(head)?;
-        let bytes = encode_read_token(grant.descriptor(), head.descriptor())?;
+        let control = qp.publish_words(control)?;
+        let bytes = encode_read_token(grant.descriptor(), control.descriptor())?;
         let token = exchange(&qp, token, bytes).await?;
-        let (remote, remote_head) = decode_read_token(token.as_slice())?;
+        let (remote, remote_control) = decode_read_token(token.as_slice())?;
         let tx = Sender {
             window: ReadWindow::new(
                 remote.capacity(),
                 config.send_pipeline,
                 config.min_free_threshold,
             )?,
-            remote_head,
+            remote_control,
             sample: Some(sample),
             read: None,
         };
         let send_ring = RegisteredBufRanges::new(qp.pd(), remote.capacity())?;
         let notifications = Notifications::new(&qp, receives);
-        let shared = Shared::new(qp, grant, Some(head), tx, rx, config.send_pipeline);
+        let shared = Shared::new(qp, grant, Some(control), tx, rx, config.send_pipeline);
         let stream = Self {
             shared: shared.clone(),
             remote,

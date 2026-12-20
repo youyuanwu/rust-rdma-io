@@ -175,7 +175,7 @@ async fn doorbell_heartbeat_and_flushed_head_preserve_final_data() {
         {
             let mut state = progress.shared.state.lock().unwrap();
             let tx = state.tx.as_mut().unwrap();
-            let op = op::Read::new(tx.sample.take().unwrap(), tx.remote_head, 0);
+            let op = op::Read::new(tx.sample.take().unwrap(), tx.remote_control, 0);
             let posting = submitter
                 .registry
                 .try_register(op)

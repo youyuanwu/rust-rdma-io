@@ -2,7 +2,9 @@
 
 [v3 overview](README.md) | [Current streams](transport-migration.md) | [QP teardown](teardown.md)
 
-**Proposal for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99), not implemented.**
+**Proposal for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99).**
+The [ring setup layout](#ring-control-region) is implemented. Directional
+shutdown, the finish handshake and adapter handoff are not yet implemented.
 Upgrade both endpoints together. Keep `rdma_io::v3` and the three concrete
 streams. Implement shutdown in the streams using public QP operations.
 Use [read-only word publication](#ring-control-region) to cover two
@@ -124,8 +126,8 @@ per endpoint. This trades an unused connector word pair for identical
 setup, validation and finish offsets. Credit returns remain cumulative
 `SEND_WITH_IMM`; credit ring never polls a head.
 
-**Publication.** The current read ring registers only one word. Reading
-offset four with that key would be out of bounds. For both rings, use
+**Publication.** The old read ring registered only one word. Reading
+offset four with that key would be out of bounds. Both rings now use
 [`RegisteredWords::register(prepared.pd(), &[0, 0])`](../../../rdma-io/src/v3/remote.rs)
 and, after establishment, `qp.publish_words(memory)?`. The receipt gives a
 read-only descriptor, checked per-word release stores and the existing
@@ -136,9 +138,9 @@ on cancellation or failed setup. Word indices and the meaning of READY
 belong to the streams, not the core. Never update both words by rewriting
 an eight-byte snapshot: a late head update must not clear READY.
 
-**Setup token.** Use one 32-byte layout based on the
-[current read-ring token](transport-migration.md#wire-contract). Credit
-ring grows from 20 to 32 bytes and adopts the same field order. All
+**Setup token.** Both rings use the same
+[32-byte layout](transport-migration.md#wire-contract). Credit
+ring grew from 20 to 32 bytes and adopted the read ring's field order. All
 multi-byte token fields are little-endian. The new tags distinguish the
 formats from the old grants; they are not a negotiation.
 

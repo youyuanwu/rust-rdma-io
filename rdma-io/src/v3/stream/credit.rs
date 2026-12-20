@@ -1,4 +1,4 @@
-//! Version-1 credit-ring byte stream. Hardware progress stays in the v3 driver.
+//! Credit-ring byte stream. Hardware progress stays in the v3 driver.
 #![forbid(unsafe_code)]
 
 use std::io::{self, IoSlice};
@@ -13,12 +13,18 @@ use super::ring::{CreditWindow, ReceiveRing, decode_credit_token, encode_credit_
 use super::ring_io::{Notifications, Shared, Status, exchange, flushed, post_error, prepost};
 use crate::v3::{
     DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths, RdmaBuf,
-    RecvEvent, RegisteredBufPool, RemoteRegion, SharedRegisteredMemory, Submitted, op,
+    RecvEvent, RegisteredBufPool, RegisteredWords, RemoteRegion, SharedRegisteredMemory, Submitted,
+    op,
 };
 use crate::{Error, Result};
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests;
+
+enum Role {
+    Connector,
+    Acceptor,
+}
 
 /// The two windows count records (including padding), not bytes. Each
 /// send window must match the other endpoint's receive window out of band.
@@ -58,6 +64,7 @@ impl CreditRingConfig {
 /// and keep the core driver running. Close disconnects both directions.
 /// Requires immediate data and the coherent Linux DMA assumptions of
 /// [`SharedRegisteredMemory`]. A doorbell does not freeze the payload.
+/// The connector also requires negotiated outbound RDMA READ capacity.
 pub struct CreditRingStream {
     shared: Arc<Shared<CreditWindow>>,
     remote: RemoteRegion,
@@ -93,7 +100,7 @@ impl CreditRingStream {
     ) -> Result<(Self, CreditRingProgress)> {
         let rx = config.validate()?;
         let prepared = driver.prepare_connect(addr, QueueDepths::default()).await?;
-        Self::establish(prepared, config, rx).await
+        Self::establish(prepared, config, rx, Role::Connector).await
     }
 
     /// Accept and exchange ring tokens. A caller-supplied timeout around
@@ -104,13 +111,14 @@ impl CreditRingStream {
     ) -> Result<(Self, CreditRingProgress)> {
         let rx = config.validate()?;
         let prepared = listener.prepare_accept(QueueDepths::default()).await?;
-        Self::establish(prepared, config, rx).await
+        Self::establish(prepared, config, rx, Role::Acceptor).await
     }
 
     async fn establish(
         prepared: PreparedQueuePair,
         config: CreditRingConfig,
         rx: ReceiveRing,
+        role: Role,
     ) -> Result<(Self, CreditRingProgress)> {
         let caps = prepared.capabilities()?;
         let depth = config.send_window + config.recv_window;
@@ -124,6 +132,7 @@ impl CreditRingStream {
         }
         let pd = prepared.pd();
         let memory = SharedRegisteredMemory::register(pd, config.ring_capacity)?;
+        let control = RegisteredWords::register(pd, &[0, 0])?;
         let pool = RegisteredBufPool::new(
             pd,
             PoolConfig {
@@ -131,12 +140,19 @@ impl CreditRingStream {
                 buffer_count: config.send_window,
             },
         )?;
-        let (token, receives) = prepost(&prepared, depth, 20)?;
+        let (token, receives) = prepost(&prepared, depth)?;
         let qp = prepared.establish().await?;
+        if matches!(role, Role::Connector) && qp.capabilities()?.read_capacity == 0 {
+            return Err(Error::InvalidArg(
+                "credit-ring connector requires outbound READ capacity".into(),
+            ));
+        }
         let grant = qp.publish_shared(memory)?;
-        let bytes = encode_credit_token(grant.descriptor())?;
+        let control = qp.publish_words(control)?;
+        let bytes = encode_credit_token(grant.descriptor(), control.descriptor())?;
         let token = exchange(&qp, token, bytes).await?;
-        let remote = decode_credit_token(token.as_slice())?;
+        // Credit traffic uses neither word. The QP retains the grant through retirement.
+        let (remote, _) = decode_credit_token(token.as_slice())?;
         let tx = CreditWindow::new(remote.capacity(), config.send_window)?;
         let notifications = Notifications::new(&qp, receives);
         let shared = Shared::new(qp, grant, None, tx, rx, config.send_window);
