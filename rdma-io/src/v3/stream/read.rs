@@ -13,7 +13,8 @@ use super::ring::{ReadWindow, ReceiveRing, decode_read_token, encode_read_token}
 use super::ring_io::{Notifications, Shared, Status, exchange, flushed, post_error, prepost};
 use crate::v3::{
     DriverHandle, Listener, PostError, PreparedQueuePair, QueueDepths, QueuePair, RdmaBuf,
-    RegisteredBuf, RegisteredBufRanges, RemoteRegion, SharedRegisteredMemory, Submitted, op,
+    RegisteredBuf, RegisteredBufRanges, RegisteredWords, RemoteRegion, SharedRegisteredMemory,
+    Submitted, op,
 };
 use crate::{Error, Result};
 
@@ -168,6 +169,7 @@ impl ReadRingStream {
             ));
         }
         let memory = SharedRegisteredMemory::register(prepared.pd(), config.ring_capacity)?;
+        let head = RegisteredWords::register(prepared.pd(), &[0])?;
         let sample = RegisteredBuf::register(prepared.pd(), vec![0; 4])?;
         let (token, receives) = prepost(&prepared, config.recv_pipeline, 32)?;
         let qp = prepared.establish().await?;
@@ -177,7 +179,7 @@ impl ReadRingStream {
             ));
         }
         let grant = qp.publish_shared(memory)?;
-        let head = qp.publish_u32(0)?;
+        let head = qp.publish_words(head)?;
         let bytes = encode_read_token(grant.descriptor(), head.descriptor())?;
         let token = exchange(&qp, token, bytes).await?;
         let (remote, remote_head) = decode_read_token(token.as_slice())?;

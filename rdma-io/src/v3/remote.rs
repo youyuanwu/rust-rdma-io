@@ -5,6 +5,7 @@
 //! Verbs state queries alone cannot prove either property.
 
 use std::collections::HashMap;
+use std::mem::size_of_val;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -153,22 +154,27 @@ impl PreparedExport {
             .upgrade()
             .ok_or(Error::ConnectionFault("QP retired"))?;
         endpoint.check_export_open()?;
-        terminal_state(&endpoint.pd)?;
-        // TCP may retain pages of large READ responses for retransmission
-        // after QP teardown. Write-only grants never supply a READ response.
-        if self.access != RemoteAccess::Write
-            && endpoint.pd.context().transport_type() == Some(rdma_io_sys::IBV_TRANSPORT_IWARP)
-        {
-            // SAFETY: sysconf takes no pointers and reads a process-wide limit.
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if page_size <= 0 || self.bytes.len() >= page_size as usize {
-                return Err(Error::InvalidArg(
-                    "iWARP remote READ exports require a known, sub-page size".into(),
-                ));
-            }
-        }
+        check_export(&endpoint.pd, self.bytes.len(), self.access)?;
         endpoint.life.publish(&endpoint.pd, self.bytes, self.access)
     }
+}
+
+fn check_export(pd: &ProtectionDomain, bytes: usize, access: RemoteAccess) -> Result<()> {
+    terminal_state(pd)?;
+    // TCP may retain pages of large READ responses for retransmission
+    // after QP teardown. Write-only grants never supply a READ response.
+    if access != RemoteAccess::Write
+        && pd.context().transport_type() == Some(rdma_io_sys::IBV_TRANSPORT_IWARP)
+    {
+        // SAFETY: sysconf takes no pointers and reads a process-wide limit.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 || bytes >= page_size as usize {
+            return Err(Error::InvalidArg(
+                "iWARP remote READ exports require a known, sub-page size".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Local identifier for matching a protocol release to a particular grant.
@@ -176,52 +182,81 @@ impl PreparedExport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExportId(u64);
 
-struct RegisteredWord {
+/// Unpublished, aligned native-endian words registered for remote READ only.
+/// Pass ownership to [`super::QueuePair::publish_words`] to expose a descriptor.
+pub struct RegisteredWords {
     mr: *mut rdma_io_sys::ibv_mr,
     pd: Arc<ProtectionDomain>,
-    word: Arc<AtomicU32>,
+    words: Arc<[AtomicU32]>,
 }
 
 // SAFETY: only the exclusive registration owner can deregister the MR.
 // CPU accesses to its stable, remote-read-only allocation are atomic.
-unsafe impl Send for RegisteredWord {}
+unsafe impl Send for RegisteredWords {}
 
-impl RegisteredWord {
+impl RegisteredWords {
+    /// Copy a nonempty slice into one fixed-size registration. On iWARP the
+    /// total byte length must be smaller than one system page.
+    pub fn register(pd: &Arc<ProtectionDomain>, initial: &[u32]) -> Result<Self> {
+        if initial.is_empty() {
+            return Err(Error::InvalidArg("cannot register zero words".into()));
+        }
+        let bytes = size_of_val(initial);
+        check_export(pd, bytes, RemoteAccess::Read)?;
+        let words: Arc<[AtomicU32]> = initial.iter().copied().map(AtomicU32::new).collect();
+        // SAFETY: AtomicU32 has the size of u32. Register only the stable
+        // slice, not the Arc header, and retain it and the PD until deregistration.
+        let mr = crate::error::from_ptr(unsafe {
+            rdma_io_sys::ibv_reg_mr(
+                pd.as_raw(),
+                words.as_ptr().cast_mut().cast(),
+                bytes,
+                AccessFlags::REMOTE_READ.bits() as i32,
+            )
+        })?;
+        Ok(Self {
+            mr,
+            pd: pd.clone(),
+            words,
+        })
+    }
+
     fn deregister(&mut self) -> Result<()> {
         let mr = std::mem::replace(&mut self.mr, std::ptr::null_mut());
         // SAFETY: the registration and its owners are live, with no prior destroy.
         let ret = unsafe { rdma_io_sys::ibv_dereg_mr(mr) };
         if ret != 0 {
             std::mem::forget(self.pd.clone());
-            std::mem::forget(self.word.clone());
+            std::mem::forget(self.words.clone());
             return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
         }
         Ok(())
     }
 }
 
-impl Drop for RegisteredWord {
+impl Drop for RegisteredWords {
     fn drop(&mut self) {
         if !self.mr.is_null()
             && let Err(error) = self.deregister()
         {
-            tracing::error!(%error, "ibv_dereg_mr failed; retaining registered word and PD");
+            tracing::error!(%error, "ibv_dereg_mr failed; retaining registered words and PD");
         }
     }
 }
 
-/// An aligned, native-endian word readable by the peer. Atomic CPU stores
+/// Aligned, native-endian words readable by the peer. Atomic CPU stores
 /// do not guarantee untorn RDMA READs: that requires a coherent platform
-/// and a provider that samples an aligned four-byte word as a unit.
+/// and a provider that samples an aligned four-byte word as a unit. A
+/// multi-word READ is not an atomic snapshot.
 #[must_use = "retain the receipt for publication or record its ID for release"]
-pub struct ExportedU32 {
+pub struct ExportedWords {
     life: Arc<Lifecycle>,
     id: ExportId,
     descriptor: RemoteRegion,
-    word: Arc<AtomicU32>,
+    words: Arc<[AtomicU32]>,
 }
 
-impl ExportedU32 {
+impl ExportedWords {
     pub fn id(&self) -> ExportId {
         self.id
     }
@@ -230,14 +265,20 @@ impl ExportedU32 {
         self.descriptor
     }
 
-    /// Release-store locally. After reclamation this only updates private memory.
-    pub fn store(&self, value: u32) {
-        self.word.store(value, Ordering::Release);
+    /// Release-store one word by index, not byte offset. After reclamation
+    /// this only updates private memory.
+    pub fn store(&self, index: usize, value: u32) -> Result<()> {
+        let word = self
+            .words
+            .get(index)
+            .ok_or_else(|| Error::InvalidArg("published word index out of bounds".into()))?;
+        word.store(value, Ordering::Release);
+        Ok(())
     }
 
     /// Await retirement after close or abort, then deregister exactly once.
     pub async fn reclaim(&self) -> Result<()> {
-        self.life.reclaim_u32(self.id).await
+        self.life.reclaim_words(self.id).await
     }
 }
 
@@ -245,7 +286,7 @@ impl ExportedU32 {
 struct Grants {
     owned: HashMap<ExportId, OwnedMemoryRegion>,
     shared: HashMap<ExportId, Arc<SharedRegisteredMemory>>,
-    words: HashMap<ExportId, RegisteredWord>,
+    words: HashMap<ExportId, RegisteredWords>,
     sender: Option<oneshot::Sender<bool>>,
     retired: bool,
 }
@@ -269,43 +310,37 @@ impl Default for Exports {
 }
 
 impl Lifecycle {
-    pub(super) fn publish_u32(
+    pub(super) fn publish_words(
         self: &Arc<Self>,
         pd: &Arc<ProtectionDomain>,
-        initial: u32,
-    ) -> Result<ExportedU32> {
-        terminal_state(pd)?;
-        let word = Arc::new(AtomicU32::new(initial));
-        // SAFETY: register only the aligned word, not the Arc header. Both
-        // the allocation and PD remain owned until successful deregistration.
-        let mr = crate::error::from_ptr(unsafe {
-            rdma_io_sys::ibv_reg_mr(
-                pd.as_raw(),
-                word.as_ptr().cast(),
-                size_of::<u32>(),
-                AccessFlags::REMOTE_READ.bits() as i32,
-            )
-        })?;
-        let registration = RegisteredWord {
-            mr,
-            pd: pd.clone(),
-            word: word.clone(),
-        };
+        registration: RegisteredWords,
+    ) -> Result<ExportedWords> {
+        if !Arc::ptr_eq(pd, &registration.pd) {
+            return Err(Error::InvalidArg(
+                "word registration belongs to another PD".into(),
+            ));
+        }
+        let words = registration.words.clone();
         // SAFETY: registration owns this live MR.
-        let key = unsafe { (*mr).rkey };
-        let descriptor = RemoteRegion::new(word.as_ptr() as u64, key, 4, RemoteAccess::Read)?;
+        let key = unsafe { (*registration.mr).rkey };
+        let descriptor = RemoteRegion::new(
+            words.as_ptr() as u64,
+            key,
+            size_of_val(&*words),
+            RemoteAccess::Read,
+        )?;
         let id = self.insert(|grants, id| {
             grants.words.insert(id, registration);
         })?;
-        Ok(ExportedU32 {
+        Ok(ExportedWords {
             life: self.clone(),
             id,
             descriptor,
-            word,
+            words,
         })
     }
 
-    pub(super) async fn reclaim_u32(&self, id: ExportId) -> Result<()> {
+    pub(super) async fn reclaim_words(&self, id: ExportId) -> Result<()> {
         self.wait_for_drain(id, |grants| grants.words.contains_key(&id))
             .await?;
         let mut registration = self

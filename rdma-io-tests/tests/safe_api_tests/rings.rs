@@ -65,7 +65,7 @@ async fn safe_v3_read_ring_concurrent_writes_wrap_and_final_drain() {
 async fn safe_v3_read_ring_raw_peer_and_head_publication() {
     use futures_util::FutureExt;
     use rdma_io::v3::stream::ring::{decode_read_token, encode_read_token};
-    use rdma_io::v3::{RecvEvent, SharedRegisteredMemory, op};
+    use rdma_io::v3::{RecvEvent, RegisteredWords, SharedRegisteredMemory, op};
     use std::io::IoSlice;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -91,7 +91,9 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
             let grant = peer
                 .publish_shared(SharedRegisteredMemory::register(peer.pd(), 12).unwrap())
                 .unwrap();
-            let head = peer.publish_u32(0).unwrap();
+            let head = peer
+                .publish_words(RegisteredWords::register(peer.pd(), &[0]).unwrap())
+                .unwrap();
             assert!(head.reclaim().await.is_err());
             assert_eq!(peer.outstanding_exports(), 2);
             let payload = encode_read_token(grant.descriptor(), head.descriptor()).unwrap();
@@ -151,7 +153,7 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
 
         let pad = receive();
         let wrapped = receive();
-        head.store(8);
+        head.store(0, 8).unwrap();
         stream.write_all(b"12345").await.unwrap();
         assert_eq!(
             pad.await.0.unwrap(),
@@ -167,14 +169,14 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
         grant.read_into(0, &mut dst[..5]).unwrap();
         assert_eq!(&dst[..5], b"12345");
         // Offset 1 is inside a posted record, never a valid head.
-        head.store(1);
+        head.store(0, 1).unwrap();
         assert!(stream.write(b"wrong").await.is_err());
         assert!(protocol.await.unwrap().is_err());
         peer.closed().await;
         let id = head.id();
         drop(head);
-        peer.reclaim_u32(id).await.unwrap();
-        assert!(peer.reclaim_u32(id).await.is_err());
+        peer.reclaim_words(id).await.unwrap();
+        assert!(peer.reclaim_words(id).await.is_err());
         grant.reclaim().await.unwrap();
         assert_eq!(peer.outstanding_exports(), 0);
         handle.shutdown();

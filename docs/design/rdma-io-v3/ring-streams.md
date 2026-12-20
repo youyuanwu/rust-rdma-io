@@ -372,8 +372,10 @@ atomicity on other systems.
 
 ### Head publication and grant release
 
-**Head publication.** `qp.publish_u32(0)` registers a separate aligned
-`AtomicU32` for remote READ only. A release store orders local consumption
+**Head publication.** `RegisteredWords::register(prepared.pd(), &[0])`
+registers a separate aligned four-byte head. After establishment,
+`qp.publish_words(head)` grants remote READ only. A release store at
+word index zero orders local consumption
 before the update but does not establish a portable atomicity contract
 with an RNIC. Like the original read ring, selecting this protocol assumes
 coherent, untorn native-endian reads. There is no verbs capability bit for

@@ -5,7 +5,7 @@
 **Proposal for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99), not implemented.**
 Upgrade both endpoints together. Keep `rdma_io::v3` and the three concrete
 streams. Implement shutdown in the streams using public QP operations.
-Generalize [read-only word publication](#ring-control-region) to cover two
+Use [read-only word publication](#ring-control-region) to cover two
 words in one registration. No driver, operation registry, managed-pool or
 CM changes. No new executor, background thread or CQ reader.
 
@@ -124,13 +124,13 @@ per endpoint. This trades an unused connector word pair for identical
 setup, validation and finish offsets. Credit returns remain cumulative
 `SEND_WITH_IMM`; credit ring never polls a head.
 
-**Publication.** Today's [`qp.publish_u32`](../../../rdma-io/src/v3/remote.rs)
-registers exactly four bytes. Reading offset four with that key would be
-out of bounds. Extend the same safe publication mechanism to register a
-fixed-length array of aligned atomic words as one grant. For example,
-`qp.publish_words([0, 0])?` returns a receipt with a read-only descriptor,
-checked per-word release stores and the existing export ID and reclamation
-contract. Register only the word storage, never allocation metadata. Keep
+**Publication.** The current read ring registers only one word. Reading
+offset four with that key would be out of bounds. For both rings, use
+[`RegisteredWords::register(prepared.pd(), &[0, 0])`](../../../rdma-io/src/v3/remote.rs)
+and, after establishment, `qp.publish_words(memory)?`. The receipt gives a
+read-only descriptor, checked per-word release stores and the existing
+export ID and reclamation contract. `control.store(1, u32::MAX)?` sets
+READY at byte offset four without changing the first word. Keep
 the registration and backing allocation alive through retirement, including
 on cancellation or failed setup. Word indices and the meaning of READY
 belong to the streams, not the core. Never update both words by rewriting

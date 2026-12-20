@@ -74,7 +74,8 @@ pub use reactor::{FdNotifier, Reactor};
 #[cfg(feature = "tokio")]
 pub use reactor::{TokioFdNotifier, TokioReactor};
 pub use remote::{
-    ExportId, ExportedRegion, ExportedU32, PreparedExport, RemoteAccess, RemoteRegion, SharedExport,
+    ExportId, ExportedRegion, ExportedWords, PreparedExport, RegisteredWords, RemoteAccess,
+    RemoteRegion, SharedExport,
 };
 pub use shared::SharedRegisteredMemory;
 pub use submitted::Submitted;

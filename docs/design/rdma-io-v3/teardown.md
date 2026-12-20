@@ -217,13 +217,25 @@ outlive the registration. This gate protects local copies only. The registry
 waits for QP retirement before closing a published buffer. Unread bytes can still be copied after
 disconnect until the application requests release.
 
-`qp.publish_u32(initial)` registers just the four bytes of an aligned
-`Arc<AtomicU32>` for remote READ. The registry retains its own allocation
-reference and the PD through deregistration, including when the receipt
-is dropped. `ExportedU32::store` updates the same word without borrowing
-the registration. After reclamation it only updates private memory.
-See [head publication](ring-streams.md#head-publication-and-grant-release)
-for the additional coherence assumption.
+`RegisteredWords::register(pd, initial)` copies a nonempty `&[u32]` into
+aligned `Arc<[AtomicU32]>` storage. One remote-read-only MR covers exactly
+the words, not the allocation header. The length is fixed at registration;
+on iWARP the **total bytes** must be smaller than one system page.
+`qp.publish_words(memory)` requires the same PD and transfers the
+registration to the QP registry before exposing the descriptor.
+
+```rust
+let memory = RegisteredWords::register(qp.pd(), &[0, 0])?;
+let grant = qp.publish_words(memory)?;
+grant.store(1, 42)?; // Word index 1; remote READ byte offset 4.
+```
+
+`ExportedWords::store` checks the index and release-stores one native-endian
+word without borrowing the registration. The registry retains the allocation
+and PD through deregistration even if the receipt is dropped. After reclamation
+stores only update private memory. Multiple words do not form an atomic
+snapshot. See [head publication](ring-streams.md#head-publication-and-grant-release)
+for the coherence assumption even for a single word.
 
 The opaque `ExportId` is local, process-unique and distinct from an rkey.
 Match a protocol acknowledgement to that ID; never infer it from a recycled
@@ -301,8 +313,8 @@ Software-provider examples:
 
 All [receipts](../../../rdma-io/src/v3/remote.rs) support `reclaim().await`.
 After dropping one, use `qp.reclaim_export(id).await` for a vector,
-`qp.reclaim_shared(id).await` for a copy-only buffer or `qp.reclaim_u32(id).await`
-for a word. A shared notification persists
+`qp.reclaim_shared(id).await` for a copy-only buffer or `qp.reclaim_words(id).await`
+for a word array. A shared notification persists
 across waiter cancellation, even after driver exit. Only after retirement
 does a waiter remove the matching entry. No await or registry lock
 spans local copy drain or [MR deregistration](https://man7.org/linux/man-pages/man3/ibv_reg_mr.3.html).

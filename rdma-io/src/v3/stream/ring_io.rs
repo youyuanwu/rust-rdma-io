@@ -12,7 +12,7 @@ use futures::task::AtomicWaker;
 
 use super::ring::{ReceiveRing, RingWrite};
 use crate::v3::{
-    CloseReason, ExportedU32, PoolConfig, PostError, PreparedQueuePair, QueuePair, RecvEvent,
+    CloseReason, ExportedWords, PoolConfig, PostError, PreparedQueuePair, QueuePair, RecvEvent,
     RegisteredBuf, RegisteredBufPool, RemoteRegion, SharedExport, Submitted, op,
 };
 use crate::{Error, Result};
@@ -106,7 +106,7 @@ pub(super) struct State<T> {
 pub(super) struct Shared<T> {
     pub qp: QueuePair,
     grant: SharedExport,
-    head: Option<ExportedU32>,
+    head: Option<ExportedWords>,
     pub state: Mutex<State<T>>,
     reader: AtomicWaker,
     pub writer: AtomicWaker,
@@ -117,7 +117,7 @@ impl<T> Shared<T> {
     pub fn new(
         qp: QueuePair,
         grant: SharedExport,
-        head: Option<ExportedU32>,
+        head: Option<ExportedWords>,
         tx: T,
         rx: ReceiveRing,
         depth: usize,
@@ -229,7 +229,8 @@ impl<T> Shared<T> {
     // publisher cannot overwrite a newer head with an older sample.
     fn publish_head(&self, rx: &ReceiveRing) {
         if let Some(head) = &self.head {
-            head.store(u32::from_ne_bytes(rx.head_bytes()));
+            head.store(0, u32::from_ne_bytes(rx.head_bytes()))
+                .expect("word registrations are nonempty");
         }
     }
 
