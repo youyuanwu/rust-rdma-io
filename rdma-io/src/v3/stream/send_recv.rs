@@ -943,6 +943,8 @@ impl tokio::io::AsyncWrite for SendRecvStream {
 mod tests {
     use super::*;
     #[cfg(feature = "tokio")]
+    use crate::test_retry::retry_addr_in_use;
+    #[cfg(feature = "tokio")]
     use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(feature = "tokio")]
     use std::task::{Wake, Waker};
@@ -956,6 +958,24 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    fn registry(stream: &SendRecvStream) -> crate::v3::registry::Registry {
+        let endpoint = stream.control.qp.test_endpoint();
+        endpoint.submitter.upgrade().unwrap().registry.clone()
+    }
+
+    #[cfg(feature = "tokio")]
+    async fn connect_stream(
+        handle: &DriverHandle,
+        addr: SocketAddr,
+        config: SendRecvConfig,
+    ) -> Result<(SendRecvStream, SendRecvDriver)> {
+        retry_addr_in_use("v3 stream connect", || {
+            SendRecvStream::connect(handle, addr, config)
+        })
+        .await
     }
 
     #[cfg(feature = "tokio")]
@@ -975,13 +995,13 @@ mod tests {
                     .build(ctx.clone())
                     .unwrap();
                 let driver = tokio::spawn(driver.run());
-                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let listener = handle.listen_ephemeral(addr.ip()).await;
                 for config in [
                     SendRecvConfig::default(),
                     SendRecvConfig::for_depth(1).unwrap(),
                 ] {
                     let ((mut client, mut connection), (peer, other)) = tokio::try_join!(
-                        SendRecvStream::connect(&handle, listener.local_addr(), config),
+                        connect_stream(&handle, listener.local_addr(), config),
                         SendRecvStream::accept(&listener, config)
                     )
                     .unwrap();
@@ -1045,22 +1065,17 @@ mod tests {
                     .build(ctx.clone())
                     .unwrap();
                 let driver = tokio::spawn(driver.run());
-                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let listener = handle.listen_ephemeral(addr.ip()).await;
                 for (data_slots, release) in [(1, false), (1, true), (8, true)] {
                     let mut config = SendRecvConfig::default();
                     config.recv.buffer_count = data_slots;
-                    let role = StreamRole::Connector;
-                    let depths = config.queue_depths(role).unwrap();
-                    let prepared = handle
-                        .prepare_connect(listener.local_addr(), depths)
-                        .await
-                        .unwrap();
-                    let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
+                    let depths = config.queue_depths(StreamRole::Connector).unwrap();
                     let ((mut client, connection), (mut peer, other)) = tokio::try_join!(
-                        SendRecvStream::establish(prepared, config, depths, role),
+                        connect_stream(&handle, listener.local_addr(), config),
                         SendRecvStream::accept(&listener, config),
                     )
                     .unwrap();
+                    let registry = registry(&client);
                     let other = tokio::spawn(other);
                     let payload: Vec<_> = (0..depths.recv as u8 - 1).collect();
                     for byte in &payload {
@@ -1117,10 +1132,9 @@ mod tests {
                 };
                 let (handle, driver) = build();
                 let driver = tokio::spawn(driver.run());
-                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let listener = handle.listen_ephemeral(addr.ip()).await;
                 let config = SendRecvConfig::default();
-                let role = StreamRole::Connector;
-                let depths = config.queue_depths(role).unwrap();
+                let depths = config.queue_depths(StreamRole::Connector).unwrap();
                 #[derive(Clone, Copy, PartialEq)]
                 enum Dispatch {
                     Ready,
@@ -1135,17 +1149,14 @@ mod tests {
                     let (local, progress) = build();
                     let mut progress = std::pin::pin!(progress.run());
                     let setup = async {
-                        let prepared = local
-                            .prepare_connect(listener.local_addr(), depths)
-                            .await
-                            .unwrap();
-                        let submitter = prepared.0.submitter.upgrade().unwrap();
-                        let life = prepared.0.life.clone();
                         let ((stream, connection), peer) = tokio::try_join!(
-                            SendRecvStream::establish(prepared, config, depths, role),
+                            connect_stream(&local, listener.local_addr(), config),
                             listener.accept()
                         )
                         .unwrap();
+                        let endpoint = stream.control.qp.test_endpoint();
+                        let submitter = endpoint.submitter.upgrade().unwrap();
+                        let life = endpoint.life.clone();
                         (stream, connection, peer, submitter, life)
                     };
                     let (mut stream, mut connection, peer, submitter, life) = tokio::select! {
@@ -1272,23 +1283,18 @@ mod tests {
                 .unwrap();
             let mut progress = std::pin::pin!(driver.run());
             let setup = async {
-                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let listener = handle.listen_ephemeral(addr.ip()).await;
                 let mut config = SendRecvConfig::default();
                 config.recv.buffer_count = BUDGET;
                 config.recv.buffer_size = 1;
-                let role = StreamRole::Connector;
-                let depths = config.queue_depths(role).unwrap();
-                let prepared = handle
-                    .prepare_connect(listener.local_addr(), depths)
-                    .await
-                    .unwrap();
-                let life = prepared.0.life.clone();
-                let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
+                let depths = config.queue_depths(StreamRole::Connector).unwrap();
                 let ((stream, connection), peer) = tokio::try_join!(
-                    SendRecvStream::establish(prepared, config, depths, role),
+                    connect_stream(&handle, listener.local_addr(), config),
                     listener.accept()
                 )
                 .unwrap();
+                let life = stream.control.qp.test_endpoint().life.clone();
+                let registry = registry(&stream);
                 let mut buf = RegisteredBuf::register(peer.pd(), vec![7]).unwrap();
                 for _ in 0..=BUDGET {
                     let (result, returned) = peer.send(buf).await;
@@ -1340,22 +1346,16 @@ mod tests {
                     .build(ctx.clone())
                     .unwrap();
                 let driver = tokio::spawn(driver.run());
-                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let listener = handle.listen_ephemeral(addr.ip()).await;
                 let mut config = SendRecvConfig::default();
                 config.recv.buffer_count = BUDGET;
                 config.recv.buffer_size = 1;
-                let role = StreamRole::Connector;
-                let depths = config.queue_depths(role).unwrap();
-                let prepared = handle
-                    .prepare_connect(listener.local_addr(), depths)
-                    .await
-                    .unwrap();
-                let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
                 let ((mut stream, connection), peer) = tokio::try_join!(
-                    SendRecvStream::establish(prepared, config, depths, role),
+                    connect_stream(&handle, listener.local_addr(), config),
                     listener.accept()
                 )
                 .unwrap();
+                let registry = registry(&stream);
                 let mut slot = RegisteredBuf::register(peer.pd(), vec![7]).unwrap();
                 for _ in 0..BUDGET {
                     let (result, buf) = peer.send(slot).await;
@@ -1436,10 +1436,10 @@ mod tests {
                 .unwrap();
             let local = tokio::spawn(local.run());
             let remote = tokio::spawn(remote.run());
-            let listener = server.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+            let listener = server.listen_ephemeral(addr.ip()).await;
             let addr = listener.local_addr();
             let ((mut stream, mut connection), (mut peer, other)) = tokio::try_join!(
-                SendRecvStream::connect(&client, addr, config),
+                connect_stream(&client, addr, config),
                 SendRecvStream::accept(&listener, config),
             )
             .unwrap();
@@ -1456,10 +1456,12 @@ mod tests {
             drop(stream);
             let at = released.await;
             assert_eq!(connection.released().await, at);
-            assert!(matches!(
-                client.prepare_connect(addr, depths).await,
-                Err(Error::WouldBlock)
-            ));
+            let prepare = || {
+                retry_addr_in_use("v3 prepare connect", || {
+                    client.prepare_connect(addr, depths)
+                })
+            };
+            assert!(matches!(prepare().await, Err(Error::WouldBlock)));
             let deadline = tokio::time::Instant::from_std(at) + Duration::from_millis(10);
             assert!(
                 tokio::time::timeout_at(deadline, &mut connection)
@@ -1471,7 +1473,7 @@ mod tests {
             assert!(!abort.abort());
             qp.retired().await.unwrap();
             assert!(other.await.unwrap().is_err());
-            drop(client.prepare_connect(addr, depths).await.unwrap());
+            drop(prepare().await.unwrap());
             client.shutdown();
             server.shutdown();
             local.await.unwrap().unwrap();
@@ -1499,21 +1501,16 @@ mod tests {
                     .build(ctx.clone())
                     .unwrap();
                 let driver = tokio::spawn(driver.run());
-                let listener = handle.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let listener = handle.listen_ephemeral(addr.ip()).await;
                 let config = SendRecvConfig::default();
-                let role = StreamRole::Connector;
-                let depths = config.queue_depths(role).unwrap();
-                let prepared = handle
-                    .prepare_connect(listener.local_addr(), depths)
-                    .await
-                    .unwrap();
-                // As in the export retirement test, hold the last verbs QP owner.
-                let last = prepared.0.submitter.upgrade().unwrap();
                 let ((mut client, mut finish), (mut server, server_driver)) = tokio::try_join!(
-                    SendRecvStream::establish(prepared, config, depths, role),
+                    connect_stream(&handle, listener.local_addr(), config),
                     SendRecvStream::accept(&listener, config)
                 )
                 .unwrap();
+                // As in the export retirement test, hold the last verbs QP owner.
+                let endpoint = client.control.qp.test_endpoint();
+                let last = endpoint.submitter.upgrade().unwrap();
                 assert!(client.close().now_or_never().is_none());
                 assert!(server.close().now_or_never().is_none());
                 let abort = client.abort_handle();
@@ -1569,7 +1566,7 @@ mod tests {
                 };
                 let (client, cp) = build();
                 let (server, sp) = build();
-                let listener = server.listen(SocketAddr::new(addr.ip(), 0)).await.unwrap();
+                let listener = server.listen_ephemeral(addr.ip()).await;
                 let pool = PoolConfig {
                     buffer_size: 2,
                     buffer_count: 1,
@@ -1580,33 +1577,16 @@ mod tests {
                 };
                 for role in [StreamRole::Connector, StreamRole::Acceptor] {
                     let depths = config.queue_depths(role).unwrap();
-                    let receiver = async {
-                        let prepared = match role {
-                            StreamRole::Connector => {
-                                client
-                                    .prepare_connect(listener.local_addr(), depths)
-                                    .await?
-                            }
-                            StreamRole::Acceptor => listener.prepare_accept(depths).await?,
-                        };
-                        let registry = prepared.0.submitter.upgrade().unwrap().registry.clone();
-                        let stream =
-                            SendRecvStream::establish(prepared, config, depths, role).await?;
-                        Ok((stream, registry))
+                    let (connector, acceptor) = tokio::try_join!(
+                        connect_stream(&client, listener.local_addr(), config),
+                        SendRecvStream::accept(&listener, config),
+                    )
+                    .unwrap();
+                    let ((mut receiver, mut inbound), (mut sender, outbound)) = match role {
+                        StreamRole::Connector => (connector, acceptor),
+                        StreamRole::Acceptor => (acceptor, connector),
                     };
-                    let sender = async {
-                        match role {
-                            StreamRole::Connector => {
-                                SendRecvStream::accept(&listener, config).await
-                            }
-                            StreamRole::Acceptor => {
-                                SendRecvStream::connect(&client, listener.local_addr(), config)
-                                    .await
-                            }
-                        }
-                    };
-                    let (((mut receiver, mut inbound), registry), (mut sender, outbound)) =
-                        tokio::try_join!(receiver, sender).unwrap();
+                    let registry = registry(&receiver);
                     let outbound = tokio::spawn(outbound);
                     tokio::select! {
                         result = receiver.close() => result.unwrap(),

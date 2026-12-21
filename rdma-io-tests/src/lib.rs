@@ -1,10 +1,15 @@
 // This crate's tests live in the `tests/` directory as integration tests.
 // The build.rs generates protobuf code used by tonic_tests.rs.
 
+// Share the unit-test policy without exposing it in the production library.
+use rdma_io::{Error, Result};
+#[path = "../../rdma-io/src/test_retry.rs"]
+mod test_retry;
+
 /// Shared test helpers for RDMA integration tests.
 pub mod test_helpers {
+    pub use crate::test_retry::{retry_addr_in_use, retry_addr_in_use_sync};
     use std::net::SocketAddr;
-    use std::time::Duration;
 
     /// Returns `true` if a software RDMA device (siw or rxe) is present.
     ///
@@ -115,43 +120,6 @@ pub mod test_helpers {
     pub fn connect_addr_for(listener_addr: Option<SocketAddr>) -> SocketAddr {
         let port = listener_addr.expect("listener has no local address").port();
         format!("{}:{port}", local_ip()).parse().unwrap()
-    }
-
-    // Share the loop without requiring a Tokio runtime in blocking CM tests.
-    macro_rules! retry_port {
-        ($operation:expr, $setup:expr, $delay:ident => $wait:expr) => {{
-            let mut attempt = 1;
-            loop {
-                match $setup {
-                    Err(rdma_io::Error::Verbs(error))
-                        if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 5 =>
-                    {
-                        tracing::warn!(operation = $operation, attempt, %error, "CM port in use, retrying");
-                        let $delay = Duration::from_millis(100 * attempt);
-                        $wait;
-                        attempt += 1;
-                    }
-                    result => break result,
-                }
-            }
-        }};
-    }
-
-    /// RDMA CM may select a port that SIW cannot subsequently bind in TCP.
-    /// Start fresh so CM can select another port; never retry application I/O.
-    pub async fn retry_addr_in_use<T, F: Future<Output = rdma_io::Result<T>>>(
-        operation: &str,
-        mut setup: impl FnMut() -> F,
-    ) -> rdma_io::Result<T> {
-        retry_port!(operation, setup().await, delay => tokio::time::sleep(delay).await)
-    }
-
-    /// Blocking counterpart of [`retry_addr_in_use`] for synchronous CM tests.
-    pub fn retry_addr_in_use_sync<T>(
-        operation: &str,
-        mut setup: impl FnMut() -> rdma_io::Result<T>,
-    ) -> rdma_io::Result<T> {
-        retry_port!(operation, setup(), delay => std::thread::sleep(delay))
     }
 }
 

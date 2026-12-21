@@ -1,19 +1,22 @@
 # SIW: TCP port collisions during RDMA connection setup
 
-**Reproduced on Linux `7.0.0-1024-azure`. Mitigated in integration tests.**
+**Reproduced on Linux `7.0.0-1024-azure`. Mitigated in unit and integration tests.**
 RDMA CM can select a local port that is free for RDMA but already in use
 by TCP. Soft-iWARP (SIW) discovers the conflict when it binds a TCP socket.
 The tests retry **setup with a fresh CM ID**, not the whole test.
 
 ## Symptoms
 
-Two x86 SIW jobs on `main` reported `EADDRINUSE` (Linux errno 98):
+The following x86 SIW jobs reported `EADDRINUSE` (Linux errno 98):
 
 - [cm_loopback_send_recv](https://github.com/youyuanwu/rust-rdma-io/actions/runs/48716929462/job/149753634631)
   failed at `rdma_connect` after address and route resolution succeeded.
 - [safe_v3_stream_setup_and_abort](https://github.com/youyuanwu/rust-rdma-io/actions/runs/50707707617/job/156470933578)
   passed four times, then failed during connection setup on the fifth
   repetition. [The same commit passed all five on the next run](https://github.com/youyuanwu/rust-rdma-io/actions/runs/50717796178/job/156502846329).
+- [send_collection_wakes_only_a_blocked_writer](https://github.com/youyuanwu/rust-rdma-io/actions/runs/50731072188/job/156544853742)
+  failed at listener creation in a library unit test, before exercising
+  writer wakeups. Retrying only in the integration crate missed this path.
 
 The CI logs did not record which socket held the port. The experiments below
 reproduced the failure mechanism, not the exact socket history of either job.
@@ -77,7 +80,7 @@ and reached the **same** SIW listener on `54410`.
   `TIME_WAIT` to expire. Probing for a free TCP port and closing the probe
   would leave a race before SIW binds it. Serializing tests cannot exclude
   unrelated TCP traffic.
-- **Keep failures visible.** The [blocking and async helpers](../../rdma-io-tests/src/lib.rs)
+- **Keep failures visible.** The [blocking and async helpers](../../rdma-io/src/test_retry.rs)
   retry only `Error::Verbs` with `ErrorKind::AddrInUse`. They log each retry
   and wait 100, 200, 300, then 400 ms. The fifth failure is returned, as is
   any other error immediately. The one-second total backoff limits repeated
