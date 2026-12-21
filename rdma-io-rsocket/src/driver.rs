@@ -55,6 +55,7 @@ pub struct RSocketHandle(Arc<Shared>);
 
 struct Shared {
     control: Option<File>,
+    signalled: AtomicBool,
     changed: Notify,
     stopped: AtomicBool,
     sources: Mutex<HashMap<i32, Arc<Source>>>,
@@ -153,6 +154,11 @@ impl Shared {
 
     fn signal(&self) {
         if let Some(mut fd) = self.control.as_ref() {
+            // Multiple sockets can register before the polling thread runs.
+            // One event is enough to make it rebuild the entire snapshot.
+            if self.signalled.swap(true, Ordering::AcqRel) {
+                return;
+            }
             // A full eventfd already has a wakeup pending.
             if let Err(error) = fd.write_all(&1u64.to_ne_bytes())
                 && error.kind() != io::ErrorKind::WouldBlock
@@ -194,6 +200,7 @@ impl RSocketDriver {
         };
         let shared = Arc::new(Shared {
             control,
+            signalled: AtomicBool::new(false),
             changed: Notify::new(),
             stopped: AtomicBool::new(false),
             sources: Mutex::new(HashMap::new()),
@@ -283,6 +290,9 @@ impl Batch {
             }
             if flags & libc::POLLIN != 0 {
                 control.read_exact(&mut [0; size_of::<u64>()])?;
+                // Consume all changes published before this point. Anything
+                // arriving after this exchange writes another wakeup.
+                shared.signalled.swap(false, Ordering::AcqRel);
             }
         }
         for (source, poll) in self.sources.drain(..).zip(&self.fds) {
@@ -303,6 +313,21 @@ impl Batch {
             _ => Ok(true),
         }
     }
+}
+
+#[test]
+fn blocking_control_coalesces_a_burst_and_rearms_after_drain() {
+    let (handle, _driver) = RSocketDriver::new().unwrap();
+    let shared = &handle.0;
+    let mut control = shared.control.as_ref().unwrap();
+    shared.signal();
+    Batch::default().poll(shared).unwrap();
+
+    shared.signal();
+    shared.signal();
+    let mut count = [0; size_of::<u64>()];
+    control.read_exact(&mut count).unwrap();
+    assert_eq!(u64::from_ne_bytes(count), 1);
 }
 
 struct Registration {
