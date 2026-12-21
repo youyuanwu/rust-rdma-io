@@ -430,9 +430,53 @@ Compared with blocking `rpoll`, busy `rpoll` reduced mean RTT by **51% at
 64 B** and **20% at 4 KiB**, but occupied a CPU even while waiting for data.
 The bulk results overlapped across runs. Direct retries and busy `rpoll`
 had similar single-connection latency. This test had no separate reactor
-thread, Tokio scheduling or v3 baseline. Measure those costs and how scan
-time grows with the number of waiting sockets before recommending busy mode
-for a service.
+thread, Tokio scheduling or v3 baseline. The comparison below includes
+those costs for one connection. Scaling with many waiting sockets remains
+unmeasured.
+
+## Tokio stream echo vs v3
+
+**On local RXE, busy polling made rsocket competitive for small echoes.
+Blocking rsocket used more client CPU per request than native v3 FD at
+every tested load.** These results are not hardware RDMA measurements.
+
+On 2026-12-21, revision `2a90be2`, the [local runner](../../../tests/benchv3/README.md#local-rxe-stream-comparison)
+used the same release `stream-echo` workload for all four transports on
+the [RXE host](#compatibility-results) (AMD EPYC 7763). Each endpoint ran
+one Tokio worker on the multithread runtime. The server process was pinned
+to CPU 4 and client to CPU 6, on different physical cores. There was one
+connection, no TLS and no rate limit. Depth is requests in flight.
+
+Each cell is **requests/s; p50/p99 latency in microseconds; client CPU
+microseconds/request**. Values are independent medians of three consecutive
+runs, each with one second of warmup and two seconds of measurement. CPU
+includes all client threads, including the blocking poller. All 72 samples
+completed with zero workload errors and no increments in RXE RNR, retry
+or out-of-sequence counters.
+
+| Transport | Completion | 64 B, depth 1 | 64 B, depth 4 | 8 KiB, depth 4 |
+|---|---|---:|---:|---:|
+| v3 SEND/RECV | fd | 18,223.5; 47/84; 28.927 | 76,337; 48/88; 10.087 | 25,311; 151/235; 23.705 |
+| v3 read-ring | fd | 15,390; 56/91; 33.439 | 64,969.5; 57/100; 10.508 | 24,609; 153/236; 25.220 |
+| v3 credit-ring | fd | 17,944; 48/89; 31.833 | 79,344; 44/92; 11.280 | 23,768.5; 162/239; 26.996 |
+| rsocket | blocking | 11,287; 81/117; 51.830 | 42,589.5; 92/130; 16.521 | 27,407; 138/199; 35.940 |
+| v3 SEND/RECV | busy-poll | 35,849; 21/38; 27.788 | 136,096; 25/47; 7.384 | 28,086; 138/183; 35.783 |
+| v3 read-ring | busy-poll | 37,437; 20/39; 26.712 | 120,196; 28/51; 8.278 | 28,130; 134/183; 35.385 |
+| v3 credit-ring | busy-poll | 28,469; 29/50; 35.126 | 115,929.5; 30/54; 8.626 | 27,604; 140/186; 36.227 |
+| rsocket | busy-poll | 36,663.5; 22/42; 27.275 | 142,823.5; 24/47; 6.967 | 27,703; 138/180; 36.097 |
+
+At depth four, busy-poll rsocket delivered 4.9% more 64 B echoes than
+busy-poll SEND/RECV with the same 47 us p99. At 8 KiB it delivered 1.4%
+fewer. Both used about one client core. Blocking rsocket delivered 44.2%
+fewer 64 B echoes than SEND/RECV FD, but 8.3% more at 8 KiB at the cost
+of 51.6% more CPU per request. These short, fixed-order runs do not isolate
+the cost of waking the blocking thread from protocol or scheduling costs.
+
+```sh
+cargo build --release -p rdma-io-bench
+python3 tests/benchv3/local.py device=rxe0 transport=send-recv,read-ring,credit-ring,rsocket completion_mode=default,busy-poll payload=64 in_flight=1,4 connections=1 repeats=3 warmup=1 duration=2
+python3 tests/benchv3/local.py device=rxe0 transport=send-recv,read-ring,credit-ring,rsocket completion_mode=default,busy-poll payload=8192 in_flight=4 connections=1 repeats=3 warmup=1 duration=2
+```
 
 ## Validation and adoption
 
