@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use rdma_io_bench::common::ClientOpts;
-use rdma_io_bench::streams::{self, FdMode};
+use rdma_io_bench::streams::{self, PollMode};
 use rdma_io_bench::{echo, grpc, h1};
 
 #[derive(Parser)]
@@ -15,11 +15,11 @@ struct Args {
     #[arg(long, default_value = "rh2")]
     mode: String,
 
-    /// V3 completion queues: per connection (fd, default) or per driver (shared-fd).
+    /// V3: fd (default), shared-fd. Rsocket: blocking (default). Stream echo also supports busy-poll.
     #[arg(long, value_enum)]
-    completion_mode: Option<FdMode>,
+    completion_mode: Option<PollMode>,
 
-    /// RDMA transport: send-recv, read-ring, or credit-ring.
+    /// RDMA transport: send-recv, read-ring, credit-ring, or rsocket (stream-echo only).
     #[arg(long, default_value = "send-recv")]
     transport: String,
 
@@ -81,7 +81,7 @@ impl Args {
     /// runners (`grpc`, `h1`).
     fn client_opts(&self) -> ClientOpts {
         ClientOpts {
-            completion_mode: self.completion_mode.unwrap_or_default(),
+            completion_mode: PollMode::resolve(&self.transport, self.completion_mode),
             connect: self.connect,
             connections: self.connections,
             threads: self.threads,
@@ -147,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let opts = args.client_opts();
     if matches!(args.mode.as_str(), "rh1" | "rh2" | "stream-echo") {
-        return streams::v3_client(
+        return streams::run_stream_client(
             &opts,
             &args.mode,
             &args.transport,

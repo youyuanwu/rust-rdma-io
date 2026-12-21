@@ -97,6 +97,9 @@ _PATH_BY_MODE_TRANSPORT: Dict[Tuple[str, str], Path] = {
     (p.mode, p.transport): p for p in _ALL_PATHS
 }
 assert len(_PATH_BY_MODE_TRANSPORT) == len(_ALL_PATHS), "ambiguous (mode,transport) mapping"
+# Opt-in for the local runner only; do not expand the fixed two-host grid.
+RSOCKET = Path("echo", "rsocket", "stream-echo", "rsocket")
+_PATH_BY_MODE_TRANSPORT[RSOCKET.mode, RSOCKET.transport] = RSOCKET
 # Archived v1 RDMA echo used the same labels but different message semantics.
 for path in PATHS:
     if path.mode == "stream-echo":

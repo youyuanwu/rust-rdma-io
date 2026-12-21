@@ -61,7 +61,7 @@ def options(args):
     return overrides
 
 
-def settings(overrides):
+def settings(overrides, *, local=False):
     profile = overrides.get("profile", "standard")
     if not isinstance(profile, str) or profile not in PROFILES:
         raise ValueError(f"unknown profile {profile!r}")
@@ -74,6 +74,8 @@ def settings(overrides):
         raise ValueError(f"unknown options: {unknown}")
     cfg = {**defaults, **overrides}
     choices = {"scenarios": grid.SCENARIOS, "transports": PROFILES["standard"]["transports"]}
+    if local:
+        choices["transports"] = [*choices["transports"], grid.RSOCKET.transport]
     for key in (*choices, *axes):
         if key not in cfg:
             continue
@@ -142,7 +144,10 @@ def plan(cfg, hosts):
     logical = min(h["vcpus"] for h in hosts.values())
     for scenario in cfg["scenarios"]:
         for payload in cfg["payload"]:
-            for path in grid.paths_for(scenario):
+            paths = grid.paths_for(scenario)
+            if scenario == "echo" and "rsocket" in cfg["transports"]:
+                paths.append(grid.RSOCKET)
+            for path in paths:
                 if path.transport not in cfg["transports"]:
                     continue
                 for threads in cfg.get("threads", [logical]):
@@ -157,7 +162,7 @@ def plan(cfg, hosts):
                                 if size > 16384:
                                     raise ValueError(f"unsafe ring size {size} for {scenario} payload {payload}")
                                 point.update(ring_max_msg=size, ring_queue_depth=cfg["ring_queue_depth"])
-                            if point["mode"] in grid.STREAM_MODES:
+                            if point["mode"] in grid.STREAM_MODES and path != grid.RSOCKET:
                                 point["api_version"] = "v3"
                                 if path.transport == "credit-ring":
                                     point["ring_queue_depth"] = cfg["ring_queue_depth"] or 7

@@ -1251,6 +1251,7 @@ dependencies = [
  "openssl",
  "prost",
  "rdma-io",
+ "rdma-io-rsocket",
  "rdma-io-tonic",
  "serde",
  "serde_json",

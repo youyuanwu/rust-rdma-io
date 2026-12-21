@@ -14,12 +14,16 @@ def read_sample(path, point):
     data = json.loads(path.read_text())
     expected = {k: point[k] for k in ("mode", "transport", "connections", "threads", "in_flight")}
     expected.update(payload_bytes=point["payload"], duration_secs=point["duration"], errors=0)
+    if "completion_mode" in point:
+        expected["completion_mode"] = point["completion_mode"]
     if "api_version" in point:
         expected["api_version"] = point["api_version"]
     elif isinstance(data, dict) and data.get("api_version") == "v3":
         raise ValueError(f"{path}: unexpected v3 result in a legacy sweep")
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected a benchmark result")
+    if point["transport"] == "rsocket" and "api_version" in data:
+        raise ValueError(f"{path}: rsocket is not a versioned native API")
     for key, value in expected.items():
         if data.get(key) != value:
             raise ValueError(f"{path}: expected {key}={value}, got {data.get(key)}")
@@ -103,18 +107,24 @@ def board(title, rows, characterization=False):
 def api_comparison(rows):
     """Only compare repeats at the same workload and queue settings."""
     matched = defaultdict(lambda: defaultdict(list))
+    completion = "completion_mode" in rows[0]
     for r in rows:
         key = (r["scenario"], r["payload_bytes"], r["threads"], r["connections"],
                r["in_flight"], r["transport"])
+        if completion:
+            key += (r["completion_mode"],)
         matched[key][r["api_version"]].append(r)
     paired = any("v1" in versions and "v3" in versions for versions in matched.values())
     comparison = "Change = v3 vs v1 throughput at the same load. " if paired else ""
+    reference = "TCP is a single unversioned reference. " if any(r["transport"] == "tcp" for r in rows) else ""
     lines = ["## Matched stream results", "",
              f"Median of each metric across clean repeats. {comparison}"
-             "TCP is a single unversioned reference. CPU and RSS are client-side.", "",
-             "| scenario | bytes | threads | conns | depth | transport | API | runs | req/s |"
+             f"{reference}CPU and RSS are client-side.", "",
+             "| scenario | bytes | threads | conns | depth | transport |"
+             + (" completion |" if completion else "") + " API | runs | req/s |"
              + (" change |" if paired else "") + " CPU/op us | p50 us | p99 us | RSS MiB |",
-             "|---|---:|---:|---:|---:|---|---|" + "---:|" * (7 if paired else 6)]
+             "|---|---:|---:|---:|---:|---|---|" + ("---|" if completion else "")
+             + "---:|" * (7 if paired else 6)]
     local = "rcvd_rnr_err" in rows[0]
     if local:
         lines[-2] += " worst us | RNR | retries | out of seq |"
@@ -186,6 +196,8 @@ def report(directory: Path):
                        peak_rss_kb=r.get("peak_rss_kb"), gbps=r["throughput_rps"] * r["payload_bytes"] * 8e-9)
             if versioned or per_load:
                 row["api_version"] = r.get("api_version", "-")
+            if "completion_mode" in point:
+                row["completion_mode"] = r["completion_mode"]
             if "rxe" in r:
                 row.update(max_us=r["latency_us"]["max"], **r["rxe"])
                 if not cpu:
@@ -204,6 +216,8 @@ def report(directory: Path):
     title = "RDMA vs TCP"
     if per_load:
         title = "RDMA stream API comparison" if "v1" in archived_versions else "RDMA v3 streams"
+        if any(r["transport"] == "rsocket" for r in rows):
+            title = "RDMA stream echo comparison"
     lines = [f"# {title}", "", f"- **Date:** {config['date']}",
              f"- **Environment:** [{directory.parent.name}](environment.json)",
              f"- **Commit:** `{config['commit']}`", f"- **Command:** `{config['command']}`",

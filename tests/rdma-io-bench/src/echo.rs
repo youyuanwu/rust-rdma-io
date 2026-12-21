@@ -1,4 +1,4 @@
-//! Fixed-size byte echo over v3 RDMA streams and a raw TCP baseline.
+//! Fixed-size byte echo over v3 streams, rsocket and a raw TCP baseline.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -358,19 +358,22 @@ async fn stream_client_conn(
 }
 
 /// Reads can split or coalesce writes; count only complete replies.
-pub(crate) async fn run_stream_client(
-    connector: impl tonic_tls::Transport<Error = rdma_io::Error>,
+pub(crate) async fn run_stream_client<S, E>(
+    connect: impl AsyncFn() -> Result<S, E>,
     opts: &ClientOpts,
     transport: &str,
     protocols: &crate::streams::Protocols,
-) -> Result<BenchResult, Box<dyn std::error::Error>> {
+) -> Result<BenchResult, Box<dyn std::error::Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: std::error::Error + 'static,
+{
     if opts.payload == 0 || opts.in_flight == 0 || opts.connections == 0 {
         return Err("stream-echo requires nonzero payload, in-flight and connections".into());
     }
-    let uri = format!("http://{}", opts.connect).parse()?;
     let mut streams = Vec::with_capacity(opts.connections);
     for _ in 0..opts.connections {
-        streams.push(connector.connect(&uri).await?);
+        streams.push(connect().await?);
     }
     protocols.measuring(opts)?;
     let payload: Arc<[u8]> = vec![b'x'; opts.payload].into();

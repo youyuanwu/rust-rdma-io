@@ -36,6 +36,37 @@ class CollectionTests(unittest.TestCase):
         self.root = Path(temp.name)
         (self.root / "results").mkdir()
 
+    def test_local_echo_separates_rsocket_and_native_poll_modes(self):
+        cfg, points = local.plan(dict(transport="send-recv,rsocket", repeats=1,
+                                     completion_mode="default,busy-poll"))
+        self.assertEqual([(p["transport"], p["completion_mode"], p.get("api_version"))
+                          for p in points],
+                         [("send-recv", "fd", "v3"), ("send-recv", "busy-poll", "v3"),
+                          ("rsocket", "blocking", None), ("rsocket", "busy-poll", None)])
+        for options in (dict(transport="rsocket", completion_mode="fd"),
+                        dict(transport="send-recv", completion_mode="blocking")):
+            with self.assertRaisesRegex(ValueError, "completion_mode"):
+                local.plan(options)
+        with self.assertRaisesRegex(ValueError, "transports"):
+            collect.settings(dict(transports="rsocket"))
+
+        collect.save(self.root / "config.json", dict(settings=cfg, points=points,
+                     commit="test", command="local", date="2026-12-21"))
+        collect.save(self.root / "status.json", {"skipped": []})
+        for i, point in enumerate(points):
+            sample = dict(point, payload_bytes=point["payload"], duration_secs=point["duration"],
+                          errors=0, total_requests=10, throughput_rps=10, latency_us=dict(p50=1, p99=2))
+            path = self.root / "results" / f"{i:05d}-1.json"
+            collect.save(path, sample)
+        collect.report(self.root)
+        text = (self.root / "report.md").read_text()
+        self.assertIn("| rsocket | blocking | - | 1 |", text)
+        self.assertIn("| rsocket | busy-poll | - | 1 |", text)
+        self.assertIn("| send-recv | busy-poll | v3 | 1 |", text)
+        collect.save(path, dict(sample, completion_mode="blocking"))
+        with self.assertRaisesRegex(ValueError, "completion_mode=busy-poll"):
+            collect.report(self.root)
+
     def test_local_v3_repeats_and_previous_run_comparison(self):
         env = dict(link="rxe0/1", ip="192.0.2.1", server_cpu=2, client_cpu=4)
         order = []
