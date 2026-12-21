@@ -317,15 +317,20 @@ The [core operation](../../../rdma-io/src/v3/shared.rs) is
 `SharedRegisteredMemory::read_into(&self, offset: usize, dst: &mut [u8]) -> Result<()>`.
 It knows nothing about doorbells, credits or stream ordering.
 
-1. The stream takes the next validated record and selects at most the
-   smaller of its remaining length and the caller's available space.
-   A pending read consumes nothing and retains no destination pointer.
+1. The read ring selects a contiguous prefix of up to 16 already validated
+   data records, stopping at the destination limit, padding or physical
+   wrap. It never waits for another record to fill a batch. The bound
+   limits time under the stream lock. The credit ring still selects at most
+   one record. A pending read consumes nothing and retains no destination
+   pointer.
 2. The core holds the registration against reclamation, checks
    `offset + dst.len()` for overflow and bounds before pointer arithmetic,
    and copies directly into disjoint, non-exported storage. It retains no
    pointer after returning. Success means the entire requested range was
    copied. On failure report the error, not a successful read or release.
-3. Advance the cursor only by bytes successfully delivered. Only the
+3. Advance the cursor only after the entire copy succeeds. Account for
+   each consumed record separately, retaining any partially read suffix.
+   Publish the read-ring head once for the newly released prefix. Only the
    private copy is ordinary Rust data. It may be inconsistent if the peer
    overwrites the source, but any byte pattern is valid for `u8`. Parse and
    validate that copy, never validate shared payload bytes and reread them

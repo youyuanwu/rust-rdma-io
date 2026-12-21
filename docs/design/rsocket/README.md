@@ -540,6 +540,64 @@ cargo build --release -p rdma-io-bench
 LD_LIBRARY_PATH="$CM_DIR" python3 tests/benchv3/local.py device=rxe0 transport=send-recv,rsocket completion_mode=default,busy-poll payload=64 in_flight=4 connections=1,4,16 repeats=3 warmup=1 duration=2
 ```
 
+### Read-ring receive coalescing vs rsocket
+
+On 2026-12-21, the same local RXE host and private librdmacm 66.0 setup
+above ran three builds/transport combinations: read-ring at `de7603c`,
+read-ring with [contiguous receive coalescing](../rdma-io-v3/ring-streams.md#receive-copy-boundary),
+and rsocket at `de7603c`. This change combines already available data
+records, not eventfd wakeups. It does not change the wire protocol.
+
+Median **echoes/s** across three repeats (one second warmup, two seconds
+measured). Both endpoints used the same implementation and one pinned Tokio
+worker each. The three combinations rotated order each repeat. Depth is per
+connection. Default means FD for read-ring and blocking for rsocket. Change
+is new read-ring relative to old read-ring. All 126 runs completed without
+workload errors or RXE RNR, retry or out-of-sequence counter increments.
+
+| Mode | Connections | Bytes | Depth | Old read-ring | New read-ring | Change | rsocket |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Busy | 1 | 64 | 4 | 120,515 | 120,962 | +0.4% | 146,835.5 |
+| Busy | 4 | 64 | 4 | 215,078.5 | 241,100 | +12.1% | 297,956 |
+| Busy | 16 | 64 | 4 | 233,394 | 267,503.5 | +14.6% | 322,863.5 |
+| Busy | 16 | 64 | 1 | 145,813.5 | 146,520.5 | +0.5% | 184,448.5 |
+| Busy | 16 | 1,024 | 4 | 215,038.5 | 219,595 | +2.1% | 295,150.5 |
+| Busy | 16 | 8,192 | 4 | 68,625 | 68,903.5 | +0.4% | 60,014.5 |
+| Busy | 1 | 8,192 | 4 | 28,258.5 | 28,350.5 | +0.3% | 27,424.5 |
+| Default | 1 | 64 | 4 | 66,254 | 62,153 | -6.2% | 41,786.5 |
+| Default | 4 | 64 | 4 | 150,585 | 168,207.5 | +11.7% | 120,729 |
+| Default | 16 | 64 | 4 | 176,931.5 | 216,455 | +22.3% | 151,725 |
+| Default | 16 | 64 | 1 | 72,585 | 71,441.5 | -1.6% | 69,229 |
+| Default | 16 | 1,024 | 4 | 166,139 | 177,426 | +6.8% | 142,487.5 |
+| Default | 16 | 8,192 | 4 | 67,559 | 67,252 | -0.5% | 60,721 |
+| Default | 1 | 8,192 | 4 | 25,072.5 | 25,057 | -0.1% | 27,540 |
+
+At 16 connections, 64 B and depth four, read-ring client CPU fell from
+4.285 to 3.720 us/request in busy mode and 5.591 to 4.597 in FD mode.
+Busy read-ring remained 17.1% behind rsocket in throughput, but p99 was
+429 vs 616 us. FD read-ring delivered 42.7% more than blocking rsocket,
+but p99 was 794 vs 630 us. At 8 KiB and 16 connections both read-ring
+modes already led rsocket before coalescing.
+
+The single-connection 64 B FD slowdown persisted in a separate six-repeat
+check alternating the two read-ring builds (two seconds warmup, five
+measured). Median throughput fell 4.5%, from 66,613 to 63,592 echoes/s,
+while CPU fell from 10.60 to 10.23 us/request. Treat small differences in
+the short runs as inconclusive. These results do not predict hardware RDMA.
+
+To repeat the workloads, build the benchmark at each revision as above
+and run the following with `CM_DIR` set to the private library directory.
+The local runner groups repeats by point; rotate individual attempts for
+the same ordering as this experiment.
+
+```sh
+export LD_LIBRARY_PATH="$CM_DIR"
+python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=64 in_flight=4 connections=1,4,16 repeats=3 warmup=1 duration=2
+python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=64 in_flight=1 connections=16 repeats=3 warmup=1 duration=2
+python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=1024 in_flight=4 connections=16 repeats=3 warmup=1 duration=2
+python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=8192 in_flight=4 connections=1,16 repeats=3 warmup=1 duration=2
+```
+
 ## Validation and adoption
 
 ### Test ownership
