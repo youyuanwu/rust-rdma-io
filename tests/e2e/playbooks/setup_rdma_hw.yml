@@ -53,6 +53,40 @@
         group: root
         mode: '0644'
 
+    - name: Check the benchmark login's locked-memory allowance
+      become: false
+      ansible.builtin.shell: |
+        set -e
+        id -un
+        ulimit -l
+        ulimit -Hl
+        awk '/^MemTotal:/ {print int($2 / 8)}' /proc/meminfo
+      register: memlock
+      changed_when: false
+      check_mode: false
+
+    - name: Allow the benchmark login to register up to one eighth of RAM
+      # The Ubuntu 26.04 default of 8 MiB can exhaust memlock during QP setup.
+      vars:
+        login: "{{ memlock.stdout_lines[0] }}"
+        soft_kib: "{{ memlock.stdout_lines[1] }}"
+        hard_kib: "{{ memlock.stdout_lines[2] }}"
+        target_kib: "{{ memlock.stdout_lines[3] | int }}"
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/99-rdma-memlock.conf
+        content: |
+          {{ login }} soft memlock {{ target_kib }}
+          {% if hard_kib != 'unlimited' and hard_kib | int < target_kib %}
+          {{ login }} hard memlock {{ target_kib }}
+          {% endif %}
+        owner: root
+        group: root
+        mode: '0644'
+      when: soft_kib != 'unlimited' and soft_kib | int < target_kib
+
+    - name: Reconnect so PAM applies the new limits
+      ansible.builtin.meta: reset_connection
+
     - name: Verify RDMA devices are visible
       ansible.builtin.command:
         cmd: ibv_devices

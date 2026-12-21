@@ -21,6 +21,8 @@ Compare against the kernel baseline here, not the absolute rates of the
 
 ## Workloads
 
+- [Ubuntu 26.04 follow-up](ubuntu-26-04.md): same-binary comparisons with
+  Ubuntu 24.04 and selected v3 loads against the historical scoreboard.
 - [v1 vs v3 streams](stream-apis.md): dedicated vs shared FD at 1 to 64
   connections, plus single-connection comparisons for SEND/RECV, read-ring
   and credit-ring, separate from the peak scoreboard.
