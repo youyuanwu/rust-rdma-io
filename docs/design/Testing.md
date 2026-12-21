@@ -456,6 +456,7 @@ tests/
 ### Findings from Implementation
 
 - **siw loopback quirk**: siw on loopback (127.0.0.1/siw_lo) fails `rdma_listen` with `EADDRINUSE`. Tests must bind to `0.0.0.0` and connect via the eth0 IP (e.g. `10.0.0.4`).
+- **[SIW port collisions](../bugs/siw-port-collisions.md)**: TCP can reject a port already selected by RDMA CM. On `EADDRINUSE`, retry setup with a fresh CM ID, never application I/O or teardown.
 - **Error model difference**: rdma_cm functions return -1 + set errno (use `last_os_error()`), while ibverbs functions return negative errno directly. This caused a subtle EPERM misinterpretation bug during development.
 - **CmEvent ownership**: `rdma_ack_cm_event` invalidates the event — save `event_type()` before calling `ack()`. Drop impl also acks to prevent leaks.
 - **siw does not support extended ibverbs API**: `ibv_create_cq_ex` and `ibv_qp_to_qp_ex` both return `EOPNOTSUPP`. Phase 3 (new ibverbs API) was skipped.

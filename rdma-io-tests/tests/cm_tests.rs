@@ -3,15 +3,18 @@
 //! siw on loopback (127.0.0.1) doesn't support rdma_listen, so these tests
 //! bind to 0.0.0.0 and connect via the eth0 IP using the siw0 device.
 
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::thread;
 
-use rdma_io::cm::{CmEventType, CmId, ConnParam, EventChannel, PortSpace};
+use rdma_io::cm::{CmEventType, CmId, CmQueuePair, ConnParam, EventChannel, PortSpace};
 use rdma_io::mr::AccessFlags;
+use rdma_io::pd::ProtectionDomain;
 use rdma_io::qp::QpInitAttr;
 use rdma_io::wc::WorkCompletion;
 use rdma_io::wr::QpType;
 
-use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
+use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for, retry_addr_in_use_sync};
 
 fn default_qp_attr() -> QpInitAttr {
     QpInitAttr {
@@ -24,6 +27,51 @@ fn default_qp_attr() -> QpInitAttr {
     }
 }
 
+fn listen(ch: &EventChannel) -> CmId {
+    retry_addr_in_use_sync("CM listen", || {
+        let listener = CmId::new(ch, PortSpace::Tcp)?;
+        listener.listen(&bind_addr(), 1)?;
+        Ok(listener)
+    })
+    .expect("listen")
+}
+
+// Drop the QP before its CM ID, and the ID before its event channel.
+struct Client {
+    qp: CmQueuePair,
+    pd: Arc<ProtectionDomain>,
+    id: CmId,
+    ch: EventChannel,
+}
+
+fn connect(addr: &SocketAddr) -> Client {
+    // SIW can report a port collision at rdma_connect, after address resolution.
+    let client = retry_addr_in_use_sync("CM connect", || {
+        let ch = EventChannel::new()?;
+        let id = CmId::new(&ch, PortSpace::Tcp)?;
+        id.resolve_addr(None, addr, 2000)?;
+        let ev = ch.get_event()?;
+        assert_eq!(ev.event_type(), CmEventType::AddrResolved);
+        ev.ack();
+
+        id.resolve_route(2000)?;
+        let ev = ch.get_event()?;
+        assert_eq!(ev.event_type(), CmEventType::RouteResolved);
+        ev.ack();
+
+        let pd = id.alloc_pd()?;
+        let qp = id.create_qp(&pd, &default_qp_attr())?;
+        id.connect(&ConnParam::default())?;
+        Ok(Client { qp, pd, id, ch })
+    })
+    .expect("connect");
+
+    let ev = client.ch.get_event().expect("client ESTABLISHED");
+    assert_eq!(ev.event_type(), CmEventType::Established);
+    ev.ack();
+    client
+}
+
 #[test_log::test]
 fn cm_loopback_connect_disconnect() {
     let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
@@ -31,8 +79,7 @@ fn cm_loopback_connect_disconnect() {
     // --- Server thread ---
     let server = thread::spawn(move || {
         let ch = EventChannel::new().expect("server EventChannel");
-        let listener = CmId::new(&ch, PortSpace::Tcp).expect("server CmId");
-        listener.listen(&bind_addr(), 1).expect("listen");
+        let listener = listen(&ch);
         let port = listener.local_addr().expect("local_addr").port();
         port_tx.send(port).expect("send port");
 
@@ -71,38 +118,14 @@ fn cm_loopback_connect_disconnect() {
         port,
     )));
 
-    let ch = EventChannel::new().expect("client EventChannel");
-    let client_id =
-        rdma_io_tests::test_helpers::connect_client_cm_id_with_retry(&ch, &connect_addr);
-    let ev = ch.get_event().expect("client ADDR_RESOLVED");
-    assert_eq!(ev.event_type(), CmEventType::AddrResolved);
-    ev.ack();
+    let client = connect(&connect_addr);
+    println!("Client: connected, qp_num={}", client.id.qp_num().unwrap());
 
-    client_id.resolve_route(2000).expect("resolve_route");
-    let ev = ch.get_event().expect("client ROUTE_RESOLVED");
-    assert_eq!(ev.event_type(), CmEventType::RouteResolved);
-    ev.ack();
+    client.id.disconnect().expect("client disconnect");
 
-    let pd = client_id.alloc_pd().expect("client alloc_pd");
-    let _cmqp = client_id
-        .create_qp(&pd, &default_qp_attr())
-        .expect("client create_qp");
-
-    client_id.connect(&ConnParam::default()).expect("connect");
-
-    let ev = ch.get_event().expect("client ESTABLISHED");
-    assert_eq!(ev.event_type(), CmEventType::Established);
-    ev.ack();
-
-    println!("Client: connected, qp_num={}", client_id.qp_num().unwrap());
-
-    client_id.disconnect().expect("client disconnect");
-
-    let ev = ch.get_event().expect("client DISCONNECTED");
+    let ev = client.ch.get_event().expect("client DISCONNECTED");
     assert_eq!(ev.event_type(), CmEventType::Disconnected);
     ev.ack();
-
-    // _cmqp drops → rdma_destroy_qp before PD/CmId/EventChannel
 
     server.join().expect("server thread panicked");
     println!("Connect/disconnect test passed!");
@@ -115,8 +138,7 @@ fn cm_loopback_send_recv() {
     // --- Server thread ---
     let server = thread::spawn(move || {
         let ch = EventChannel::new().unwrap();
-        let listener = CmId::new(&ch, PortSpace::Tcp).unwrap();
-        listener.listen(&bind_addr(), 1).unwrap();
+        let listener = listen(&ch);
         let port = listener.local_addr().expect("local_addr").port();
         port_tx.send(port).expect("send port");
 
@@ -194,29 +216,17 @@ fn cm_loopback_send_recv() {
         port,
     )));
 
-    let ch = EventChannel::new().unwrap();
-    let client_id =
-        rdma_io_tests::test_helpers::connect_client_cm_id_with_retry(&ch, &connect_addr);
-    ch.get_event().unwrap().ack();
-    client_id.resolve_route(2000).unwrap();
-    ch.get_event().unwrap().ack();
-
-    let pd = client_id.alloc_pd().unwrap();
-    let cmqp = client_id.create_qp(&pd, &default_qp_attr()).unwrap();
-
-    client_id.connect(&ConnParam::default()).unwrap();
-    let ev = ch.get_event().unwrap();
-    assert_eq!(ev.event_type(), CmEventType::Established);
-    ev.ack();
+    let client = connect(&connect_addr);
 
     // --- Send data ---
     let mut send_data = vec![0u8; 64];
     send_data[..11].copy_from_slice(b"hello rdma!");
-    let send_mr = pd
+    let send_mr = client
+        .pd
         .reg_mr_owned(send_data, AccessFlags::LOCAL_WRITE)
         .unwrap();
 
-    let client_qp = cmqp.as_raw();
+    let client_qp = client.qp.as_raw();
     let client_send_cq = unsafe { (*client_qp).send_cq };
     {
         let mut sge = rdma_io_sys::ibv_sge {
@@ -254,13 +264,12 @@ fn cm_loopback_send_recv() {
 
     // Cleanup
     drop(send_mr);
-    client_id.disconnect().unwrap();
-    let ev = ch.get_event().unwrap();
+    client.id.disconnect().unwrap();
+    let ev = client.ch.get_event().unwrap();
     assert_eq!(ev.event_type(), CmEventType::Disconnected);
     ev.ack();
 
-    // cmqp drops → rdma_destroy_qp before PD/CmId/EventChannel
-    drop(cmqp);
+    drop(client);
 
     server.join().expect("server thread panicked");
     println!("Send/recv test passed!");
