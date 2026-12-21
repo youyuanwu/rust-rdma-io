@@ -25,6 +25,8 @@ def emit(args, rate=100, errors=0, version="v3"):
                   latency_us={"p50": 10, "p99": 20}, cpu_seconds=1, cpu_us_per_op=2, peak_rss_kb=4096)
     if result["transport"] != "tcp":
         result["api_version"] = version
+    if "bench_completion_mode" in vars:
+        result["completion_mode"] = vars["bench_completion_mode"]
     (Path(vars["bench_out_dir"]) / "bench-test.json").write_text(json.dumps(result))
     return 0
 
@@ -41,7 +43,7 @@ class CollectionTests(unittest.TestCase):
                                      completion_mode="default,busy-poll"))
         self.assertEqual([(p["transport"], p["completion_mode"], p.get("api_version"))
                           for p in points],
-                         [("send-recv", "fd", "v3"), ("send-recv", "busy-poll", "v3"),
+                         [("send-recv", "shared-fd", "v3"), ("send-recv", "busy-poll", "v3"),
                           ("rsocket", "blocking", None), ("rsocket", "busy-poll", None)])
         for options in (dict(transport="rsocket", completion_mode="fd"),
                         dict(transport="send-recv", completion_mode="blocking")):
@@ -94,10 +96,11 @@ class CollectionTests(unittest.TestCase):
             second = next(p for p in first.parent.iterdir() if p != first)
             text = (second / "report.md").read_text()
             self.assertNotIn("v1", text)
+            self.assertIn("| credit-ring | shared-fd | v3 |", text)
             self.assertIn("700000 | 4 | 4 | 2 | +20.0% | +0.0%", text)
-            args.options.append("in_flight=8")
-            with self.assertRaisesRegex(ValueError, "same environment and points"):
-                local.run(args)
+            for change in ("in_flight=8", "completion_mode=fd"):
+                with self.assertRaisesRegex(ValueError, "same environment and points"):
+                    local.run(Mock(output=self.root, options=[*args.options, change]))
 
     def test_local_failed_shutdown_preserves_logs_not_results(self):
         (self.root / "logs").mkdir()
@@ -108,8 +111,9 @@ class CollectionTests(unittest.TestCase):
 
         def start(command, **kwargs):
             self.assertNotIn("--api-version", command)
+            self.assertEqual(command[command.index("--completion-mode") + 1], "shared-fd")
             self.assertEqual(command[command.index("--payload") + 1], "8192")
-            kwargs["stderr"].write("v3 server listening on 192.0.2.1:45678 (stream-echo/send-recv, Fd)\n")
+            kwargs["stderr"].write("v3 server listening on 192.0.2.1:45678 (stream-echo/send-recv, SharedFd)\n")
             kwargs["stderr"].flush()
             return server
 
@@ -121,6 +125,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn("192.0.2.1:45678", client.call_args.args[0])
         command = client.call_args.args[0]
         self.assertNotIn("--api-version", command)
+        self.assertEqual(command[command.index("--completion-mode") + 1], "shared-fd")
         self.assertEqual(command[command.index("--payload") + 1], "8192")
         server.terminate.assert_called_once()
         self.assertTrue((self.root / "logs/00000-1-server.log").exists())
@@ -142,6 +147,14 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual({p["mode"] for p in points if p["transport"] == "read-ring"},
                          {"stream-echo", "rh2", "rh1"})
 
+    def test_ring_write_limits_allow_smaller_explicit_overrides(self):
+        opts = dict(transport="read-ring,credit-ring", payload=1024)
+        _, points = local.plan(opts.copy())
+        self.assertEqual({p["transport"]: p["ring_max_msg"] for p in points},
+                         {"read-ring": 4096, "credit-ring": 4096})
+        _, points = local.plan(dict(opts, ring_max_msg=1024))
+        self.assertEqual([p["ring_max_msg"] for p in points], [1024, 1024])
+
     def test_only_v3_streams_and_single_tcp_reference(self):
         cfg = collect.settings(dict(per_load=True, connections=2, in_flight=4,
                                     payload=64, transports="credit-ring,tcp"))
@@ -152,17 +165,51 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual((v3["mode"], v3["api_version"], v3["ring_queue_depth"]), (mode, "v3", 7))
             launcher = Mock()
             collect.launch(launcher, v3, self.root)
-            self.assertNotIn("bench_api_version", json.loads(launcher.call_args.args[0][0]))
+            params = json.loads(launcher.call_args.args[0][0])
+            self.assertNotIn("bench_api_version", params)
+            self.assertEqual(params["bench_completion_mode"], "shared-fd")
             self.assertNotIn("api_version", tcp)
+            self.assertNotIn("completion_mode", tcp)
             self.assertEqual(tcp["transport"], "tcp")
         for invalid in ({"api_versions": "v3"}, {"api_versions": "v1,v3"}, {"completion": True},
-                        {"ring_queue_depth": 8}):
+                        {"ring_queue_depth": 8}, {"completion_mode": "fd,shared-fd"},
+                        {"completion_mode": "busy-poll"}):
             with self.assertRaises(ValueError):
                 collect.settings(invalid)
+
+    def test_explicit_collection_mode_is_checked_and_tcp_is_unversioned(self):
+        for mode in ("fd", "busy-poll"):
+            cfg = collect.settings(dict(profile="smoke", scenarios="echo", completion_mode=mode))
+            native, tcp = collect.plan(cfg, HOSTS)
+            self.assertEqual(native["completion_mode"], mode)
+            self.assertNotIn("completion_mode", tcp)
+            collect.launch(emit, dict(native, completion_mode="shared-fd"), self.root)
+            with self.assertRaisesRegex(ValueError, f"expected completion_mode={mode}"):
+                collect.read_sample(self.root / "bench-test.json", native)
+
+    def test_mixed_completion_modes_only_compare_in_separate_per_load_rows(self):
+        cfg = collect.settings(dict(profile="smoke", scenarios="echo"))
+        native, tcp = collect.plan(cfg, HOSTS)
+        points = [tcp, native, dict(native, completion_mode="fd")]
+        config = dict(settings=cfg, points=points, commit="test", command="test", date="2026-12-21")
+        collect.run(points, cfg, self.root, emit, Mock())
+        collect.save(self.root / "status.json", {"skipped": []})
+        collect.save(self.root / "config.json", config)
+        with self.assertRaisesRegex(ValueError, "cannot mix completion modes"):
+            collect.report(self.root)
+        cfg["per_load"] = True
+        collect.save(self.root / "config.json", config)
+        collect.report(self.root)
+        text = (self.root / "report.md").read_text()
+        self.assertIn("| tcp | - | - | 1 |", text)
+        self.assertIn("| read-ring | shared-fd | v3 | 1 |", text)
+        self.assertIn("| read-ring | fd | v3 | 1 |", text)
 
     def test_archived_versioned_results_are_checked_and_compared_per_load(self):
         directory = self.root
         _, current = local.plan(dict(transport="send-recv", connections="1,2"))
+        for point in current:
+            del point["completion_mode"]  # Before completion modes were recorded.
         points = [dict(p, api_version=v) for p in current for v in ("v1", "v3")]
         settings = dict(api_versions=["v1", "v3"], repeats=3)
         collect.save(directory / "config.json", dict(settings=settings, points=points,
@@ -264,4 +311,6 @@ class CollectionTests(unittest.TestCase):
             rows = list(csv.DictReader(stream))
         self.assertEqual(len({r["sample"] for r in rows}), 8)
         self.assertEqual({r["payload_bytes"] for r in rows}, {"64", "8192"})
+        self.assertEqual({r["completion_mode"] for r in rows}, {"shared-fd", "-"})
+        self.assertIn("RDMA completion mode: `shared-fd`", (directory / "report.md").read_text())
         self.assertIn("1.0x | 1.0x | 100%", (directory / "report.md").read_text())

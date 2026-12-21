@@ -107,7 +107,7 @@ def board(title, rows, characterization=False):
 def api_comparison(rows):
     """Only compare repeats at the same workload and queue settings."""
     matched = defaultdict(lambda: defaultdict(list))
-    completion = "completion_mode" in rows[0]
+    completion = any(r["completion_mode"] != "-" for r in rows)
     for r in rows:
         key = (r["scenario"], r["payload_bytes"], r["threads"], r["connections"],
                r["in_flight"], r["transport"])
@@ -196,8 +196,7 @@ def report(directory: Path):
                        peak_rss_kb=r.get("peak_rss_kb"), gbps=r["throughput_rps"] * r["payload_bytes"] * 8e-9)
             if versioned or per_load:
                 row["api_version"] = r.get("api_version", "-")
-            if "completion_mode" in point:
-                row["completion_mode"] = r["completion_mode"]
+            row["completion_mode"] = r.get("completion_mode", "-")
             if "rxe" in r:
                 row.update(max_us=r["latency_us"]["max"], **r["rxe"])
                 if not cpu:
@@ -209,6 +208,9 @@ def report(directory: Path):
             rows.append(row)
     if not rows:
         raise ValueError("no completed samples")
+    modes = {r["completion_mode"] for r in rows if r["transport"] != "tcp"}
+    if not per_load and len(modes) > 1:
+        raise ValueError("cannot mix completion modes in a peak report; use separate collections")
     with (directory / "summary.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -226,6 +228,8 @@ def report(directory: Path):
         (directory / "report.md").write_text("\n".join(lines + api_comparison(rows)) + "\n")
         print(f"Report: {directory / 'report.md'}")
         return
+    if modes and modes != {"-"}:
+        lines += [f"RDMA completion mode: `{next(iter(modes))}`", ""]
     lines += [
              "Peak = fastest recorded sample; CPU/op and latency in us, rates in req/s. "
              "CPU and p99 ratios use the same threads, connections and depth. "

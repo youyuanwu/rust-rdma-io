@@ -55,7 +55,7 @@ def counters(link):
 
 def plan(options):
     transport = options.pop("transport", "read-ring")
-    modes = options.pop("completion_mode", None)
+    modes = options.pop("completion_mode", "default")
     unknown = options.keys() - {"duration", "warmup", "payload", "repeats", "connections",
                                 "in_flight", "ring_max_msg", "ring_queue_depth"}
     if unknown:
@@ -66,11 +66,7 @@ def plan(options):
     if "tcp" in cfg["transports"]:
         raise ValueError("bench-local requires an RDMA transport")
     points = list(collect.plan(cfg, {"local": dict(vcpus=1, cores=1)}))
-    if modes is None and "rsocket" not in cfg["transports"]:
-        return cfg, points  # Preserve compatibility with previous v3 baseline plans.
-    if modes is None:
-        modes = ["default"]
-    elif not isinstance(modes, list):
+    if not isinstance(modes, list):
         modes = str(modes).split(",")
     if not modes:
         raise ValueError("empty completion_mode")
@@ -79,7 +75,8 @@ def plan(options):
     for point in points:
         supported = ("blocking", "busy-poll") if point["transport"] == "rsocket" else (
             "fd", "shared-fd", "busy-poll")
-        selected = [supported[0] if m == "default" else m for m in modes]
+        default = "blocking" if point["transport"] == "rsocket" else point["completion_mode"]
+        selected = [default if m == "default" else m for m in modes]
         if not all(m in supported for m in selected):
             raise ValueError(f"invalid completion_mode for {point['transport']}: {modes}")
         expanded.extend(dict(point, completion_mode=m) for m in dict.fromkeys(selected))

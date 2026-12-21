@@ -204,10 +204,10 @@ fn coalesced_copy_stops_at_padding_or_exact_wrap() {
 }
 
 #[test]
-fn read_batch_is_bounded_and_credit_reads_remain_single_record() {
-    for (mut rx, expected) in [
-        (ReceiveRing::read(32).unwrap(), 16),
-        (ReceiveRing::credit(32, 20).unwrap(), 1),
+fn read_batch_is_bounded_for_both_rings() {
+    for mut rx in [
+        ReceiveRing::read(32).unwrap(),
+        ReceiveRing::credit(32, 20).unwrap(),
     ] {
         for offset in 0..20 {
             let id = rx.on_write(doorbell((offset << 16) | 1)).unwrap();
@@ -219,9 +219,33 @@ fn read_batch_is_bounded_and_credit_reads_remain_single_record() {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(n, expected);
-        assert_eq!(rx.credits(), expected as u32);
+        assert_eq!(n, 16);
+        assert_eq!(rx.credits(), 16);
     }
+}
+
+#[test]
+fn coalesced_read_returns_only_complete_contiguous_credits() {
+    let mut rx = ReceiveRing::credit(16, 3).unwrap();
+    let first = rx.on_write(doorbell(3)).unwrap();
+    let second = rx.on_write(doorbell(0x0003_0004)).unwrap();
+    let third = rx.on_write(doorbell(0x0007_0005)).unwrap();
+    rx.reposted(second).unwrap();
+    rx.reposted(third).unwrap();
+    rx.read_prefix(9, |offset, n| {
+        assert_eq!((offset, n), (0, 9));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rx.credits(), 0);
+    rx.reposted(first).unwrap();
+    assert_eq!(rx.credits(), 2);
+    rx.read_prefix(16, |offset, n| {
+        assert_eq!((offset, n), (9, 3));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rx.credits(), 3);
 }
 
 #[test]

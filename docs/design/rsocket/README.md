@@ -439,6 +439,12 @@ those costs for [one connection](#tokio-stream-echo-vs-v3) and
 
 ## Tokio stream echo vs v3
 
+The `default` in the historical commands below meant dedicated `fd` for
+native v3 and `blocking` for rsocket. Current native benchmarks default to
+`shared-fd`. To repeat the original modes on current binaries, run the
+native transports with `completion_mode=fd,busy-poll` and rsocket separately
+with `completion_mode=blocking,busy-poll`.
+
 **On local RXE, busy polling made rsocket competitive for small echoes.
 Blocking rsocket used more client CPU per request than native v3 FD at
 every tested load.** These results are not hardware RDMA measurements.
@@ -594,7 +600,7 @@ the same ordering as this experiment.
 export LD_LIBRARY_PATH="$CM_DIR"
 python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=64 in_flight=4 connections=1,4,16 repeats=3 warmup=1 duration=2
 python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=64 in_flight=1 connections=16 repeats=3 warmup=1 duration=2
-python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=1024 in_flight=4 connections=16 repeats=3 warmup=1 duration=2
+python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=1024 ring_max_msg=1500 in_flight=4 connections=16 repeats=3 warmup=1 duration=2
 python3 tests/benchv3/local.py device=rxe0 transport=read-ring,rsocket completion_mode=default,busy-poll payload=8192 in_flight=4 connections=1,16 repeats=3 warmup=1 duration=2
 ```
 

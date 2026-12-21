@@ -97,7 +97,7 @@ async fn safe_v3_cm_send_recv_echo() {
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_shared_close_delivers_receives_beyond_one_batch() {
     let ctx = require_v3_device!();
-    for mode in [SHARED_FD, CompletionMode::BusyPoll] {
+    for mode in [CompletionMode::SharedFd, CompletionMode::BusyPoll] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let (tx, sender) = RdmaDriver::builder()
                 .reactor(TokioReactor)

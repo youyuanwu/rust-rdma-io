@@ -67,6 +67,7 @@ def settings(overrides, *, local=False):
         raise ValueError(f"unknown profile {profile!r}")
     defaults = dict(profile=profile, scenarios=list(grid.SCENARIOS), adaptive=True, patience=2, gain_pct=3,
                     reboot="never", settle=0, min_available_mb=256, ring_queue_depth=0,
+                    completion_mode=grid.DEFAULT_COMPLETION_MODE,
                     **PROFILES[profile])
     axes = ("threads", "connections", "in_flight", "payload")
     unknown = overrides.keys() - defaults.keys() - set(axes) - {"ring_max_msg", "per_load"}
@@ -98,6 +99,10 @@ def settings(overrides, *, local=False):
         cfg["per_load"] = boolean(cfg["per_load"], "per_load")
     if "credit-ring" in cfg["transports"] and cfg["ring_queue_depth"] > 7:
         raise ValueError("v3 credit-ring supports ring_queue_depth <= 7")
+    if cfg["completion_mode"] not in ("shared-fd", "fd", "busy-poll"):
+        raise ValueError("completion_mode must be shared-fd, fd or busy-poll")
+    if cfg["completion_mode"] == "busy-poll" and cfg["scenarios"] != ["echo"]:
+        raise ValueError("busy-poll requires scenarios=echo")
     if cfg["reboot"] not in ("never", "sweep", "each"):
         raise ValueError("reboot must be never, sweep or each")
     return cfg
@@ -158,12 +163,13 @@ def plan(cfg, hosts):
                                          duration=cfg["duration"], warmup=cfg["warmup"])
                             if path.transport in grid.RING_TRANSPORTS:
                                 size = payload + (1024 if scenario in grid.FRAMED_SCENARIOS else 0)
-                                size = cfg.get("ring_max_msg", max(1500, size))
+                                size = cfg.get("ring_max_msg", max(4096, size))
                                 if size > 16384:
                                     raise ValueError(f"unsafe ring size {size} for {scenario} payload {payload}")
                                 point.update(ring_max_msg=size, ring_queue_depth=cfg["ring_queue_depth"])
                             if point["mode"] in grid.STREAM_MODES and path != grid.RSOCKET:
                                 point["api_version"] = "v3"
+                                point["completion_mode"] = cfg["completion_mode"]
                                 if path.transport == "credit-ring":
                                     point["ring_queue_depth"] = cfg["ring_queue_depth"] or 7
                             yield point

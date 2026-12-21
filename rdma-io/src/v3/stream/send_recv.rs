@@ -1446,7 +1446,7 @@ mod tests {
             let depths = config.queue_depths(StreamRole::Connector).unwrap();
             let (client, local) = RdmaDriver::builder()
                 .reactor(TokioReactor)
-                .completion_mode(CompletionMode::SharedFd(depths))
+                .completion_mode(CompletionMode::SharedFdSized(depths))
                 .build(ctx.clone())
                 .unwrap();
             let (server, remote) = RdmaDriver::builder()

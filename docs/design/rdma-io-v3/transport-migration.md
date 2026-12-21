@@ -128,7 +128,7 @@ deadline. Use the caller's runtime to bound the wait for the peer token.
 A terminal connection event interrupts token exchange even if a SEND or
 RECV completion cannot be delivered.
 A timeout around `accept` also includes idle listener time.
-The default ring is 65,536 bytes with a 1,500-byte outbound message limit
+The default ring is 65,536 bytes with a [4,096-byte outbound WRITE limit](ring-streams.md#credit-ring-write-size-and-coalescing)
 and four records in each direction. Match each `send_window` to the peer's
 `recv_window`. Capacities may differ; writes use the peer's token.
 The [notification budgets](ring-streams.md#setup-and-receive-budgets)
@@ -152,10 +152,10 @@ application reads must eventually return byte and record capacity.
 connect/accept, caller timeout and shutdown pattern as the credit ring.
 Use `ReadRingConfig` and drive the returned `ReadRingDriver` separately
 from the RDMA driver and application reads. The default ring holds 65,536
-bytes, with a 1,500-byte message limit, a one-byte gap and a 128-byte
-reserve. Match `send_pipeline` to the peer's `recv_pipeline` (default
-43, minimum three). The default matches the original 65,536 / 1,500
-pipeline. Each connection [requests queue depths](execution.md#connection-management)
+bytes, with a [4,096-byte outbound WRITE limit](ring-streams.md#read-ring-write-size),
+a one-byte gap and a 128-byte reserve. Match `send_pipeline` to the peer's
+`recv_pipeline` (default 43, minimum three). Pipeline depths are independent
+of the WRITE limit. Each connection [requests queue depths](execution.md#connection-management)
 of `send_pipeline + 1` and `recv_pipeline + 2` for the additional head READ,
 token RECV and FIN. Setup fails rather than silently shrinking the agreed
 pipeline. The threshold must leave at least one usable byte in the **peer's** ring.

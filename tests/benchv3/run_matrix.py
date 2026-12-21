@@ -181,13 +181,14 @@ def plan_coordinates(args: argparse.Namespace) -> List[grid.Coordinate]:
 
 
 def format_coordinate(c: grid.Coordinate) -> str:
+    completion = f" completion_mode={grid.DEFAULT_COMPLETION_MODE}" if c.mode in grid.STREAM_MODES else ""
     ring = f" ring_max_msg={c.ring_max_msg}" if c.ring_max_msg is not None else ""
     rps = f" target_rps={c.target_rps}" if c.target_rps is not None else ""
     return (
         f"{c.scenario:5s}  {c.path_label:34s}  "
         f"mode={c.mode:9s} transport={c.transport:11s} "
         f"conn={c.connections:<6d} thr={c.threads:<4d} "
-        f"if={c.in_flight:<4d} payload={c.payload}B{ring}{rps}"
+        f"if={c.in_flight:<4d} payload={c.payload}B{completion}{ring}{rps}"
     )
 
 
@@ -332,14 +333,15 @@ def _find_result_json(out_dir: str, coord: grid.Coordinate) -> Optional[str]:
     """Locate the playbook's result JSON in bench_out_dir.
 
     Prefer the exact expected basename the playbook writes
-    (bench-<mode>-<transport>-<conns>conn-<threads>thr-<inflight>if.json); fall
+    (including the native stream completion suffix); fall
     back to any single bench-*.json so a future filename tweak still collects.
     """
     if not os.path.isdir(out_dir):
         return None
+    suffix = f"-{grid.DEFAULT_COMPLETION_MODE}" if coord.mode in grid.STREAM_MODES else ""
     expected = (
         f"bench-{coord.mode}-{coord.transport}-{coord.connections}conn-"
-        f"{coord.threads}thr-{coord.in_flight}if.json"
+        f"{coord.threads}thr-{coord.in_flight}if{suffix}.json"
     )
     exact = os.path.join(out_dir, expected)
     if os.path.exists(exact):
@@ -349,7 +351,7 @@ def _find_result_json(out_dir: str, coord: grid.Coordinate) -> Optional[str]:
         for f in os.listdir(out_dir)
         if f.startswith("bench-") and f.endswith(".json")
     ]
-    return hits[0] if hits else None
+    return hits[0] if len(hits) == 1 else None
 
 
 def _write_meta(

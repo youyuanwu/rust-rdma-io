@@ -25,13 +25,13 @@ def _out_dir_from_extra_vars(extra_vars):
 
 
 def fake_launcher_ok(extra_vars):
-    """Simulate a successful playbook: drop the exact bench-*.json the real
-    playbook writes (bench-<mode>-<transport>-<conns>conn-<threads>thr-<if>if.json)."""
+    """Simulate a successful playbook, including the native completion suffix."""
     out = _out_dir_from_extra_vars(extra_vars)
     os.makedirs(out, exist_ok=True)
     kv = {k: v for k, v in (x.split("=", 1) for x in extra_vars)}
+    suffix = "-" + kv["bench_completion_mode"] if "bench_completion_mode" in kv else ""
     name = (f"bench-{kv['bench_mode']}-{kv['bench_transport']}-{kv['bench_connections']}conn-"
-            f"{kv['bench_threads']}thr-{kv['bench_in_flight']}if.json")
+            f"{kv['bench_threads']}thr-{kv['bench_in_flight']}if{suffix}.json")
     with open(os.path.join(out, name), "w") as fh:
         json.dump({"throughput_rps": 1.0, "vars": kv}, fh)
     return 0
@@ -197,6 +197,9 @@ class TestRunSweep(unittest.TestCase):
         coords = run_matrix.plan_coordinates(args)
         self.assertTrue(all(c.target_rps is None for c in coords))
         self.assertNotIn("bench_target_rps", coords[0].bench_vars(10, 3))
+        for c in coords:
+            expected = None if c.transport == "tcp" else "shared-fd"
+            self.assertEqual(c.bench_vars(10, 3).get("bench_completion_mode"), expected)
 
     def test_loaded_latency_forwards_in_flight_capacity(self):
         args = run_matrix.build_parser().parse_args([

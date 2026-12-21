@@ -23,7 +23,6 @@ pub struct ReceiveRing {
     capacity: usize,
     limit: usize,
     window: usize,
-    max_read_records: usize,
     head: usize,
     used: usize,
     released: u64,
@@ -36,29 +35,21 @@ impl ReceiveRing {
     /// `window` is the agreed inbound credit count, not the total RQ depth.
     pub fn credit(capacity: usize, window: usize) -> Result<Self> {
         check_credit_window(capacity, window)?;
-        Ok(Self::new(capacity, capacity, window, 1))
+        Ok(Self::new(capacity, capacity, window))
     }
 
     /// The read ring leaves a one-byte gap. Doorbell depth limits the
     /// posting pipeline, not the number of unread records.
     pub fn read(capacity: usize) -> Result<Self> {
         check_capacity(capacity, 1)?;
-        // Bound the work under the stream lock even for a ring full of tiny writes.
-        const MAX_READ_RECORDS: usize = 16;
-        Ok(Self::new(
-            capacity,
-            capacity - 1,
-            capacity - 1,
-            MAX_READ_RECORDS,
-        ))
+        Ok(Self::new(capacity, capacity - 1, capacity - 1))
     }
 
-    fn new(capacity: usize, limit: usize, window: usize, max_read_records: usize) -> Self {
+    fn new(capacity: usize, limit: usize, window: usize) -> Self {
         Self {
             capacity,
             limit,
             window,
-            max_read_records,
             head: 0,
             used: 0,
             released: 0,
@@ -118,8 +109,8 @@ impl ReceiveRing {
     }
 
     /// Copy one validated prefix directly into the caller's private buffer.
-    /// Read rings can combine adjacent records in one copy. Credit rings
-    /// deliver at most one record per call.
+    /// Both rings can combine contiguous records in one copy. Each record
+    /// returns capacity only after its last byte is consumed and its RECV reposted.
     /// `copy` must fill the entire destination on success. An error leaves
     /// the cursor and returned capacity unchanged. No data is `WouldBlock`,
     /// not EOF; connection termination is observed separately.
@@ -140,14 +131,12 @@ impl ReceiveRing {
         if capacity == 0 {
             return Ok(0);
         }
+        // Bound the work under the stream lock even for a ring full of tiny writes.
+        const MAX_READ_RECORDS: usize = 16;
         // Padding and an exact wrap both end the contiguous source range.
         let limit = capacity.min(self.capacity - self.cursor);
         let mut n = 0;
-        for record in self
-            .records
-            .range(self.next_read..)
-            .take(self.max_read_records)
-        {
+        for record in self.records.range(self.next_read..).take(MAX_READ_RECORDS) {
             if record.remaining == 0 {
                 break;
             }

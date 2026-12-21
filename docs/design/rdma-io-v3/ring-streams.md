@@ -229,6 +229,62 @@ current posted records, not just those present when the READ was issued:
 later writes can overlap the refresh. Defer classification if the sample
 covers a provisional post. Never use an uncompleted READ destination.
 
+### Read-ring WRITE size
+
+`ReadRingConfig::max_message_size` defaults to 4,096 bytes. This is a
+per-WR limit, not an MTU. It lets one WRITE carry four coalesced 1 KiB
+echoes without changing the 64 KiB ring, 43-entry default pipelines or
+head refresh rules. Set it to 1,500 to reproduce the previous limit.
+
+On local RXE (2026-12-21, `bb43408`, [private librdmacm 66.0](../rsocket/README.md#connection-scaling-and-blocking-overhead)),
+the following are median echoes/s with explicit limits on both endpoints.
+One pinned Tokio worker per endpoint, 16 connections, depth four per
+connection, 1 s warmup, 2 s measured, three repeats rotating limit order.
+
+| Mode | Payload | 1,500 B | 2 KiB | 4 KiB | 8 KiB |
+|---|---:|---:|---:|---:|---:|
+| Busy | 64 B | 270,571 | 268,692 | 273,488 | 270,565.5 |
+| Busy | 1 KiB | 218,429 | 238,154.5 | 242,747 | 243,008 |
+| FD | 1 KiB | 176,469 | 191,352 | 204,483.5 | 202,874 |
+| Busy | 4 KiB | 71,752 | 100,500 | 120,192 | 123,610 |
+| Busy | 8 KiB | 15,946.5 | 52,677.5 | 62,235.5 | 67,313 |
+
+At 1 KiB, 4 KiB gained 11.1% busy and 15.9% FD over 1,500 bytes;
+doubling the limit again gave no clear improvement. For 4 KiB busy,
+throughput rose 67.5% but p99 increased from 3,581 to 4,147 us. Only
+the forced 1,500-byte limit with 8 KiB payloads recorded RXE RNR, retry
+and out-of-sequence increments (230 each). The [collector](../../../tests/e2e/README.md#v3-stream-benchmarks)
+already uses at least 8 KiB for that payload. These are software-provider
+results, not hardware predictions.
+
+### Credit-ring WRITE size and coalescing
+
+Credit-ring also defaults to 4,096 bytes per WRITE. It allocates one
+registered send slot of that size per outbound credit: 16 KiB per endpoint
+with the default four-record window, up from 6,000 bytes. The receive ring
+remains 64 KiB. One read can copy several adjacent records, but each
+completed, reposted record still returns one credit, not one per read.
+
+Using the same RXE setup, compare the old single-record reader at both
+limits with the coalesced reader at 4 KiB. The benchmark used a seven-record
+window, 16 connections and depth four. Values are median echoes/s over
+three repeats rotating the three configurations.
+
+| Mode | Payload | Single, 1,500 B | Single, 4 KiB | Coalesced, 4 KiB |
+|---|---:|---:|---:|---:|
+| Busy | 64 B | 181,386 | 184,833 | 215,046 |
+| Busy | 1 KiB | 179,178.5 | 175,985.5 | 202,813 |
+| Busy | 4 KiB | 58,265.5 | 109,464.5 | 110,504.5 |
+| FD | 64 B | 153,696.5 | 153,128 | 187,006.5 |
+| FD | 1 KiB | 149,822 | 150,876 | 177,968.5 |
+| FD | 4 KiB | 55,696 | 113,768.5 | 115,654 |
+
+Coalescing accounts for most of the benefit at 64 B and 1 KiB, while
+avoiding fragmentation dominates at 4 KiB. Busy 4 KiB p99 rose from
+2,905 to 4,363 us despite higher throughput. With the library's four-record
+window, busy 1 KiB and 4 KiB throughput rose 13.1% and 98.0% respectively
+relative to the previous defaults.
+
 ## Protocol progress
 
 The [credit implementation](../../../rdma-io/src/v3/stream/credit.rs)
@@ -317,12 +373,11 @@ The [core operation](../../../rdma-io/src/v3/shared.rs) is
 `SharedRegisteredMemory::read_into(&self, offset: usize, dst: &mut [u8]) -> Result<()>`.
 It knows nothing about doorbells, credits or stream ordering.
 
-1. The read ring selects a contiguous prefix of up to 16 already validated
+1. Both rings select a contiguous prefix of up to 16 already validated
    data records, stopping at the destination limit, padding or physical
-   wrap. It never waits for another record to fill a batch. The bound
-   limits time under the stream lock. The credit ring still selects at most
-   one record. A pending read consumes nothing and retains no destination
-   pointer.
+   wrap. Neither waits for another record to fill a batch. The bound
+   limits time under the stream lock. A pending read consumes nothing
+   and retains no destination pointer.
 2. The core holds the registration against reclamation, checks
    `offset + dst.len()` for overflow and bounds before pointer arithmetic,
    and copies directly into disjoint, non-exported storage. It retains no

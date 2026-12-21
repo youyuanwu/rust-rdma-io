@@ -35,21 +35,31 @@ pub enum CompletionMode {
     #[default]
     Fd,
     /// One notification channel and CQ pair per driver. Park when idle.
-    /// Supply the aggregate send and receive budgets for all live QPs.
+    /// Each direction reserves up to 4096 entries, capped at the device's `max_cqe`.
     /// Setup returns [`Error::WouldBlock`] if either budget is exhausted.
     /// A CQ failure affects every QP on this driver.
-    SharedFd(QueueDepths),
+    SharedFd,
+    /// Like [`Self::SharedFd`], with explicit aggregate send and receive
+    /// budgets for all live QPs instead of the device-capped preset.
+    SharedFdSized(QueueDepths),
     /// Shared queues. Poll one bounded batch per direction and yield.
     BusyPoll,
 }
 
 #[cfg(test)]
 impl CompletionMode {
-    pub(super) const SHARED_FD: Self = Self::SharedFd(QueueDepths {
+    pub(super) const SHARED_FD: Self = Self::SharedFdSized(QueueDepths {
         send: 128,
         recv: 128,
     });
     pub(super) const TEST_MODES: [Self; 3] = [Self::Fd, Self::SHARED_FD, Self::BusyPoll];
+}
+
+fn shared_fd_depth(max_cqe: i32) -> Result<i32> {
+    if max_cqe <= 0 {
+        return Err(Error::InvalidArg("invalid device max_cqe".into()));
+    }
+    Ok(max_cqe.min(4096))
 }
 
 /// The application must spawn or otherwise drive [`Self::run`] independently
@@ -129,16 +139,19 @@ impl<R: Reactor + 'static> DriverBuilder<R> {
 
     fn build_progress(self, ctx: Arc<device::Context>) -> Result<(DriverHandle, Progress<R>)> {
         let events = DeviceEvents::new(&ctx);
+        let shared_fd = |send, recv| {
+            FdCompletion::new(ctx.clone(), send, recv, &self.reactor)
+                .map(|fd| Queues::SharedFd(Box::new(fd)))
+        };
         let mut queues = match self.mode {
             CompletionMode::Fd => Queues::Dedicated,
-            CompletionMode::SharedFd(depths) => {
+            CompletionMode::SharedFd => {
+                let depth = shared_fd_depth(ctx.query_device()?.max_cqe)?;
+                shared_fd(depth, depth)?
+            }
+            CompletionMode::SharedFdSized(depths) => {
                 let (send, recv) = depths.cq_depths()?;
-                Queues::SharedFd(Box::new(FdCompletion::new(
-                    ctx.clone(),
-                    send,
-                    recv,
-                    &self.reactor,
-                )?))
+                shared_fd(send, recv)?
             }
             CompletionMode::BusyPoll => {
                 let depth = ctx.query_device()?.max_cqe.min(1024);
@@ -180,7 +193,7 @@ const GRACEFUL: u8 = 1;
 pub(super) const ABORT: u8 = 2;
 const SETUP_BUDGET: usize = 32;
 
-/// Per-QP work queue depths, or aggregate CQ budgets for [`CompletionMode::SharedFd`].
+/// Per-QP work queue depths, or aggregate CQ budgets for [`CompletionMode::SharedFdSized`].
 /// Each QP reserves its full depths until retirement. Both values must be
 /// positive and fit in an `i32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1482,6 +1495,14 @@ pub(super) mod tests {
         assert_eq!(Arc::strong_count(&input), 1);
     }
 
+    #[test]
+    fn shared_fd_preset_respects_device_capacity() {
+        assert_eq!(shared_fd_depth(512).unwrap(), 512);
+        assert_eq!(shared_fd_depth(32767).unwrap(), 4096);
+        assert!(shared_fd_depth(0).is_err());
+        assert!(shared_fd_depth(-1).is_err());
+    }
+
     #[test_log::test]
     fn shared_fd_rejects_invalid_budgets() {
         let ctx = require_rdma_device!();
@@ -1495,7 +1516,7 @@ pub(super) mod tests {
             assert!(matches!(
                 RdmaDriver::builder()
                     .reactor(TestReactor)
-                    .completion_mode(CompletionMode::SharedFd(depths))
+                    .completion_mode(CompletionMode::SharedFdSized(depths))
                     .build(ctx.clone()),
                 Err(Error::InvalidArg(_))
             ));
@@ -1507,7 +1528,10 @@ pub(super) mod tests {
         let ctx = require_rdma_device!(rxe);
         let (handle, mut state) = RdmaDriver::builder()
             .reactor(TestReactor)
-            .completion_mode(CompletionMode::SharedFd(QueueDepths { send: 5, recv: 9 }))
+            .completion_mode(CompletionMode::SharedFdSized(QueueDepths {
+                send: 5,
+                recv: 9,
+            }))
             .build_progress(ctx.clone())
             .unwrap();
         let pd = ctx.alloc_pd().unwrap();

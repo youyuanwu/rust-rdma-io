@@ -570,6 +570,49 @@ async fn safe_v3_credit_ring_bidirectional_wrap_and_final_drain() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_credit_ring_default_window_recovers_after_partial_read() {
+    use futures_util::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let config = CreditRingConfig::default();
+        let ((mut client, cp), (mut server, sp)) = tokio::try_join!(
+            CreditRingStream::connect(&handle, addr, config),
+            CreditRingStream::accept(&listener, config),
+        )
+        .unwrap();
+        let cp = tokio::spawn(cp);
+        let sp = tokio::spawn(sp);
+        let payload = [0xab; 4097];
+        assert_eq!(client.write(&payload).await.unwrap(), 4096);
+        for byte in b"abc" {
+            client.write_all(&[*byte]).await.unwrap();
+        }
+        client.flush().await.unwrap();
+        let mut first = [0; 4095];
+        server.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, payload[..4095]);
+        assert!(client.write(b"d").now_or_never().is_none());
+        let mut tail = [0; 4];
+        server.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"\xababc");
+        client.write_all(b"d").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"d");
+        server.shutdown().await.unwrap();
+        cp.await.unwrap().unwrap();
+        sp.await.unwrap().unwrap();
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_credit_ring_raw_peer_and_cancellation() {
     use futures_util::FutureExt;
     use rdma_io::v3::stream::ring::{decode_credit_token, encode_credit_token};
@@ -878,14 +921,10 @@ async fn safe_v3_ring_wire_and_credit_return() {
         }
         assert_eq!(rx.credits(), 0);
         let mut output = [0; 11];
-        let mut filled = 0;
-        while filled < output.len() {
-            filled += rx
-                .read_into(&mut output[filled..], |offset, dst| {
-                    grant.read_into(offset, dst)
-                })
-                .unwrap();
-        }
+        let filled = rx
+            .read_into(&mut output, |offset, dst| grant.read_into(offset, dst))
+            .unwrap();
+        assert_eq!(filled, output.len());
         assert_eq!(&output, b"firstsecond");
         let ack = writer.try_submit(op::Recv::new(token)).unwrap();
         owner.send_with_imm((), rx.credits()).await.0.unwrap();

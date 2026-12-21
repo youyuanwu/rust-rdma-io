@@ -27,6 +27,7 @@ mod tests;
 #[derive(Clone, Copy, Debug)]
 pub struct CreditRingConfig {
     pub ring_capacity: usize,
+    /// Maximum payload per WRITE and size of each registered send slot (default 4 KiB).
     pub max_message_size: usize,
     pub send_window: usize,
     pub recv_window: usize,
@@ -36,7 +37,7 @@ impl Default for CreditRingConfig {
     fn default() -> Self {
         Self {
             ring_capacity: 65536,
-            max_message_size: 1500,
+            max_message_size: super::DEFAULT_RING_MAX_MESSAGE_SIZE,
             send_window: 4,
             recv_window: 4,
         }
