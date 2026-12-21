@@ -80,7 +80,8 @@ and reached the **same** SIW listener on `54410`.
   `TIME_WAIT` to expire. Probing for a free TCP port and closing the probe
   would leave a race before SIW binds it. Serializing tests cannot exclude
   unrelated TCP traffic.
-- **Keep failures visible.** The [blocking and async helpers](../../rdma-io/src/test_retry.rs)
+- **Keep failures visible.** The [shared retry loop](../../rdma-io/tests/support/port_retry.rs)
+  and [blocking wrapper](../../rdma-io-tests/src/lib.rs)
   retry only `Error::Verbs` with `ErrorKind::AddrInUse`. They log each retry
   and wait 100, 200, 300, then 400 ms. The fifth failure is returned, as is
   any other error immediately. The one-second total backoff limits repeated

@@ -1,15 +1,20 @@
 // This crate's tests live in the `tests/` directory as integration tests.
 // The build.rs generates protobuf code used by tonic_tests.rs.
 
-// Share the unit-test policy without exposing it in the production library.
-use rdma_io::{Error, Result};
-#[path = "../../rdma-io/src/test_retry.rs"]
-mod test_retry;
-
 /// Shared test helpers for RDMA integration tests.
 pub mod test_helpers {
-    pub use crate::test_retry::{retry_addr_in_use, retry_addr_in_use_sync};
+    use rdma_io::{Error, Result};
     use std::net::SocketAddr;
+
+    include!("../../rdma-io/tests/support/port_retry.rs");
+
+    /// Blocking counterpart of [`retry_addr_in_use`] for synchronous CM tests.
+    pub fn retry_addr_in_use_sync<T>(
+        operation: &str,
+        mut setup: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        retry_port!(operation, setup(), delay => std::thread::sleep(delay))
+    }
 
     /// Returns `true` if a software RDMA device (siw or rxe) is present.
     ///

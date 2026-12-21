@@ -14,8 +14,6 @@ pub mod mr;
 pub mod mw;
 pub mod pd;
 pub mod qp;
-#[cfg(all(test, feature = "tokio"))]
-pub mod test_retry;
 pub mod v3;
 pub mod wc;
 pub mod wr;

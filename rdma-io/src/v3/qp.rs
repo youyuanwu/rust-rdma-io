@@ -200,11 +200,6 @@ impl Endpoint {
 }
 
 impl QueuePair {
-    #[cfg(all(test, feature = "tokio"))]
-    pub(super) fn test_endpoint(&self) -> &Endpoint {
-        &self.0
-    }
-
     /// Remote address supplied by RDMA CM during connection setup.
     pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.0.peer_addr
