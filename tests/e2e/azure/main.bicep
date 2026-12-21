@@ -40,10 +40,10 @@ param vnetAddressPrefix string = '10.0.0.0/16'
 @description('Address prefix for the subnet hosting the VMs.')
 param subnetAddressPrefix string = '10.0.1.0/24'
 
-@description('Ubuntu Server 24.04 LTS image reference.')
+@description('Ubuntu Server 26.04 LTS image reference.')
 param imageReference object = {
   publisher: 'Canonical'
-  offer: 'ubuntu-24_04-lts'
+  offer: 'ubuntu-26_04-lts'
   sku: 'server'
   version: 'latest'
 }

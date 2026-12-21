@@ -1,7 +1,7 @@
 # Azure Boost Guest RDMA tests
 
 Run these commands from the repository root. The [Bicep template](main.bicep)
-creates two Ubuntu 24.04 VMs on one subnet. Both Ethernet NICs use API
+creates two Ubuntu 26.04 LTS VMs on one subnet. Both Ethernet NICs use API
 `2026-07-01` with Guest RDMA and Accelerated Networking enabled. Each VM has
 a static public IP for SSH. The network security group allows inbound SSH
 from any address and all traffic within the subnet. Placement is not pinned.
@@ -42,6 +42,13 @@ The recipes read the corresponding `.pub` file into `AZURE_SSH_PUBLIC_KEY`
 for Bicep. No private key is sent to Azure. Older Bicep type catalogs may
 report `BCP081` for the NIC API; check the provider validation result.
 
+Changing `imageReference` does not upgrade existing VMs. To switch images,
+back up any data and recreate the VMs, retaining the NICs and public IPs.
+Detached OS disks remain billable. Reapply the template's NIC settings and
+verify `enableGuestRdma` is `true` on both NICs: an active link in the guest
+alone does not confirm cross-VM RDMA. Verify the new SSH host keys before
+reconnecting, then rerun `just prepare-rdma` and `just deploy-bench`.
+
 ## Connect and test
 
 If the VMs already exist, skip deployment and run `just inventory-refresh`.
@@ -62,7 +69,17 @@ On each VM check `uname -r`, `dpkg-query -W rdma-core`, `ibv_devices`, and
 `rdma link show`. Guest RDMA requires kernel `6.8.0-1044-azure` or later
 and `rdma-core` `50.0-2ubuntu0.2` or later.
 
+Ubuntu 26.04 can default to an 8 MiB locked-memory limit. This can cause
+`ibverbs` to report `Cannot allocate memory` during connection setup even
+with free RAM. `just prepare-rdma` raises the benchmark login's allowance
+to one eighth of guest RAM if lower. Check `ulimit -l` in a fresh SSH session
+(the value is in KiB).
+
 ## Benchmark
+
+`just deploy-bench` builds locally. The x86-64 release binaries built on
+Ubuntu 24.04 work on the Ubuntu 26.04 x86-64 guests after `just prepare-rdma`;
+the VMs do not need a Rust toolchain.
 
 ```sh
 just deploy-bench
