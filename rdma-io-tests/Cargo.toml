@@ -20,6 +20,7 @@ futures-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rdma-io-rsocket.workspace = true
 rdma-io-tonic = { workspace = true, features = ["tls"] }
 tonic-tls.workspace = true
 openssl.workspace = true
@@ -28,4 +29,5 @@ test-log.workspace = true
 tracing-subscriber.workspace = true
 
 [build-dependencies]
+cc.workspace = true
 tonic-prost-build.workspace = true

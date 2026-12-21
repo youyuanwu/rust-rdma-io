@@ -125,10 +125,10 @@ initiator                                target
                                            recv completion: imm (virtual idx/len)
 ```
 
-- **Best of both:** zero-copy on the receive side (no `recv_mr→app` copy — the
-  bytes are already in the ring) plus a wakeup. This is how **msquic** and
-  **rsocket** move bytes (see [msquic-rdma.md](msquic-rdma.md),
-  [Rsocket.md](Rsocket.md)).
+- **Direct placement plus a wakeup:** the bytes arrive in the ring.
+  Whether another copy is needed depends on the API. For example,
+  [rsocket](../design/rsocket/README.md#how-the-stream-works) copies them
+  out in `rrecv`. See also [msquic-rdma.md](msquic-rdma.md).
 - **Still needs pre-posted "doorbell" Recv WRs** to catch the immediates, so it
   is subject to the same RNR rule as Send/Recv if you run out of them.
 - **Not on iWARP/siw** — Write+Imm is unsupported there.
@@ -411,7 +411,7 @@ avoids the `recv_mr→app` copy that Send/Recv pays.
 - [rdma-read-ring-transport.md](../design/rdma-read-ring-transport.md) /
   [rdma-credit-ring-transport.md](../design/rdma-credit-ring-transport.md) — the
   ring designs in depth.
-- [Rsocket.md](Rsocket.md), [msquic-rdma.md](msquic-rdma.md) — prior art for
+- [rsocket](../design/rsocket/README.md), [msquic-rdma.md](msquic-rdma.md) — prior art for
   Write+Ring byte streams.
 - [read-ring-concurrent-stream-deadlock.md](../bugs/read-ring-concurrent-stream-deadlock.md)
   — how the silent pull-based flow control bit us and how it was fixed.

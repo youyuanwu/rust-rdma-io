@@ -1251,6 +1251,7 @@ dependencies = [
  "openssl",
  "prost",
  "rdma-io",
+ "rdma-io-rsocket",
  "rdma-io-tonic",
  "serde",
  "serde_json",
@@ -1266,6 +1267,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdma-io-rsocket"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "rdma-io-sys",
+ "socket2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rdma-io-sys"
 version = "0.0.1"
 dependencies = [
@@ -1278,11 +1290,13 @@ dependencies = [
 name = "rdma-io-tests"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "futures-util",
  "openssl",
  "prost",
  "rcgen",
  "rdma-io",
+ "rdma-io-rsocket",
  "rdma-io-sys",
  "rdma-io-tonic",
  "test-log",

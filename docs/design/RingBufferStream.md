@@ -243,7 +243,7 @@ rxe emulates InfiniBand (RoCE v2) and supports all operations required by this d
 
 rxe device flags: `0x01223c76` — includes `MEM_WINDOW_TYPE_2A`, `RC_RNR_NAK_GEN`, `SRQ_RESIZE`.
 
-**Note:** rsocket failed on rxe, but that was a bug in rsocket's protocol layer, not in RDMA verbs. Our design uses raw ibverbs directly — Write, Write+Imm, Send, and Recv all work individually on rxe (verified via rping, ucmatose, and our `async_qp_rdma_write_read` test).
+**Note:** The [rsocket RXE retest](rsocket/README.md#compatibility-results) passed. The cause of the earlier failure is unknown. Our design uses raw ibverbs directly.
 
 ### siw (iWARP) — Requires Fallback
 
@@ -308,5 +308,5 @@ The default path remains Send/Recv for maximum portability and simplicity. Ring 
 ## References
 
 - [msquic RDMA transport](msquic-rdma.md) — Microsoft's ring buffer implementation over NDSPI (~6000 lines)
-- [rsocket analysis](../design/Rsocket.md) — librdmacm ring buffer implementation, siw/rxe compatibility testing
+- [rsocket design](rsocket/README.md) — librdmacm ring buffer implementation and compatibility testing
 - [RDMA operations analysis](../design/RdmaOperations.md) — Send/Recv vs Write trade-offs, academic references

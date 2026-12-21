@@ -6,7 +6,7 @@ pub struct BenchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_version: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub completion_mode: Option<crate::streams::FdMode>,
+    pub completion_mode: Option<crate::streams::PollMode>,
     /// A successful RDMA drain cannot attest to the TLS peer's close_notify.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_shutdown: Option<&'static str>,

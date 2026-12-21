@@ -1,4 +1,4 @@
-//! Shared stream server and FD-driven v3 adapters. Only setup is dynamic;
+//! Shared stream server with v3 and rsocket adapters. Only setup is dynamic;
 //! the workload runs on each concrete Tokio stream.
 
 use std::net::SocketAddr;
@@ -11,6 +11,7 @@ use rdma_io::v3::stream::{
     SendRecvStream, StreamAbort, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
+use rdma_io_rsocket::{RSocketDriver, RSocketDriverMode, RSocketHandle};
 use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -26,10 +27,12 @@ type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum FdMode {
+pub enum PollMode {
     #[default]
     Fd,
     SharedFd,
+    Blocking,
+    BusyPoll,
 }
 
 pub fn validate(
@@ -37,8 +40,21 @@ pub fn validate(
     transport: &str,
     size: usize,
     queue: usize,
-    completion: Option<FdMode>,
+    completion: Option<PollMode>,
 ) -> BenchResult {
+    if transport == "rsocket" {
+        if mode != "stream-echo" {
+            return Err("rsocket supports --mode stream-echo only".into());
+        }
+        PollMode::resolve(transport, completion).rsocket_mode()?;
+        return Ok(());
+    }
+    if completion == Some(PollMode::Blocking) {
+        return Err("blocking requires --transport rsocket".into());
+    }
+    if completion == Some(PollMode::BusyPoll) && mode != "stream-echo" {
+        return Err("busy-poll requires --mode stream-echo".into());
+    }
     if !matches!(mode, "rh1" | "rh2" | "stream-echo") {
         if mode == "echo" && transport != "tcp" {
             return Err("raw RDMA echo was retired; use --mode stream-echo".into());
@@ -112,7 +128,23 @@ fn credit_config(size: usize, queue: usize) -> rdma_io::Result<CreditRingConfig>
     })
 }
 
-impl FdMode {
+impl PollMode {
+    pub fn resolve(transport: &str, requested: Option<Self>) -> Self {
+        requested.unwrap_or(if transport == "rsocket" {
+            Self::Blocking
+        } else {
+            Self::Fd
+        })
+    }
+
+    fn rsocket_mode(self) -> BenchResult<RSocketDriverMode> {
+        match self {
+            Self::Blocking => Ok(RSocketDriverMode::Blocking),
+            Self::BusyPoll => Ok(RSocketDriverMode::BusyPoll),
+            _ => Err("rsocket requires blocking or busy-poll".into()),
+        }
+    }
+
     fn driver_mode(
         self,
         role: StreamRole,
@@ -121,8 +153,11 @@ impl FdMode {
         depth: usize,
         queue: usize,
     ) -> BenchResult<CompletionMode> {
-        if self == Self::Fd {
-            return Ok(CompletionMode::Fd);
+        match self {
+            Self::Fd => return Ok(CompletionMode::Fd),
+            Self::BusyPoll => return Ok(CompletionMode::BusyPoll),
+            Self::Blocking => return Err("blocking requires --transport rsocket".into()),
+            Self::SharedFd => {}
         }
         if depth > i32::MAX as usize / 2 {
             return Err("--in-flight exceeds the CQ depth limit".into());
@@ -180,7 +215,7 @@ impl Protocols {
     pub(crate) fn measuring(&self, opts: &ClientOpts) -> BenchResult {
         let now = Instant::now();
         if self.deadline.borrow().is_some_and(|at| now >= at) {
-            return Err("v3 connection setup timed out".into());
+            return Err("stream connection setup timed out".into());
         }
         let end = now
             .checked_add(Duration::from_secs(opts.warmup))
@@ -395,12 +430,56 @@ where
     match mode {
         "rh1" => h1::run_stream_client(connector, opts, transport, protocols).await,
         "rh2" => grpc::run_stream_client(connector, opts, transport, protocols).await,
-        "stream-echo" => echo::run_stream_client(connector, opts, transport, protocols).await,
+        "stream-echo" => {
+            use tonic_tls::Transport;
+            let uri = format!("http://{}", opts.connect).parse()?;
+            echo::run_stream_client(
+                async || connector.connect(&uri).await,
+                opts,
+                transport,
+                protocols,
+            )
+            .await
+        }
         _ => Err(format!("unsupported stream mode: {mode}").into()),
     }
 }
 
-pub async fn v3_client(
+async fn with_rsocket<T>(
+    mode: PollMode,
+    connections: usize,
+    work: impl AsyncFnOnce(RSocketHandle, &Protocols) -> BenchResult<T>,
+) -> BenchResult<T> {
+    if connections == 0 {
+        return Err("rsocket requires at least one connection".into());
+    }
+    let (handle, driver) = RSocketDriver::with_mode(mode.rsocket_mode()?)?;
+    let supervisor = Protocols::new(connections);
+    let mut progress = tokio::spawn(driver.run());
+    let result = tokio::select! {
+        biased;
+        stopped = &mut progress => {
+            stopped??;
+            return Err("rsocket driver stopped during benchmark".into());
+        }
+        _ = supervisor.expired() => Err("rsocket benchmark deadline exceeded".into()),
+        result = work(handle.clone(), &supervisor) => result,
+    };
+    handle.shutdown();
+    let stopped = tokio::time::timeout(GRACE, progress)
+        .await
+        .map_err(|_| "rsocket driver shutdown timed out")?;
+    stopped??;
+    result
+}
+
+fn setup_deadline(opts: &ClientOpts) -> BenchResult<Instant> {
+    (Instant::now() + Duration::from_secs(15))
+        .checked_add(Duration::from_secs(opts.connections as u64))
+        .ok_or_else(|| "stream setup deadline overflow".into())
+}
+
+pub async fn run_stream_client(
     opts: &ClientOpts,
     mode: &str,
     transport: &str,
@@ -408,6 +487,31 @@ pub async fn v3_client(
     queue: usize,
 ) -> BenchResult {
     let addr = opts.connect;
+    if transport == "rsocket" {
+        let report = with_rsocket(
+            opts.completion_mode,
+            opts.connections,
+            async |handle, supervisor| {
+                supervisor
+                    .deadline
+                    .send_replace(Some(setup_deadline(opts)?));
+                echo::run_stream_client(
+                    async || {
+                        crate::common::retry_connect("rsocket", Duration::from_secs(15), || {
+                            handle.connect(addr)
+                        })
+                        .await
+                    },
+                    opts,
+                    transport,
+                    supervisor,
+                )
+                .await
+            },
+        )
+        .await?;
+        return print_result(report, opts);
+    }
     let completion = opts.completion_mode.driver_mode(
         StreamRole::Connector,
         transport,
@@ -420,10 +524,7 @@ pub async fn v3_client(
         completion,
         opts.connections,
         async |handle, protocols| {
-            let setup = (Instant::now() + Duration::from_secs(15))
-                .checked_add(Duration::from_secs(opts.connections as u64))
-                .ok_or("v3 setup deadline overflow")?;
-            protocols.deadline.send_replace(Some(setup));
+            protocols.deadline.send_replace(Some(setup_deadline(opts)?));
             let supervisor = protocols.clone();
             match transport {
                 "send-recv" => {
@@ -474,6 +575,13 @@ pub async fn v3_client(
     )
     .await?;
     report.api_version = Some("v3");
+    if matches!(mode, "rh1" | "rh2") {
+        report.tls_shutdown = Some("unobserved");
+    }
+    print_result(report, opts)
+}
+
+fn print_result(mut report: crate::report::BenchResult, opts: &ClientOpts) -> BenchResult {
     report.completion_mode = Some(opts.completion_mode);
     if report.errors != 0 || report.total_requests == 0 {
         return Err(format!(
@@ -481,9 +589,6 @@ pub async fn v3_client(
             report.total_requests, report.errors
         )
         .into());
-    }
-    if matches!(mode, "rh1" | "rh2") {
-        report.tls_shutdown = Some("unobserved");
     }
     report.print(&opts.report);
     Ok(())
@@ -523,13 +628,12 @@ where
     }
 }
 
-pub(crate) async fn serve_connections<I, F>(
-    mut incoming: I,
+pub(crate) async fn serve_connections<S, F>(
+    mut incoming: impl futures_util::Stream<Item = std::io::Result<S>> + Unpin,
     shutdown: impl Future<Output = ()>,
-    handler: impl Fn(I::Io) -> F,
+    handler: impl Fn(S) -> F,
 ) -> BenchResult
 where
-    I: tonic_tls::Incoming<Error = std::io::Error> + Unpin,
     F: Future<Output = std::io::Result<()>> + Send + 'static,
 {
     let mut handlers = JoinSet::new();
@@ -552,7 +656,7 @@ where
     Ok(())
 }
 
-pub async fn v3_server(
+pub async fn run_stream_server(
     opts: &ServerOpts,
     mode: &str,
     transport: &str,
@@ -561,6 +665,33 @@ pub async fn v3_server(
     queue: usize,
     shutdown: impl Future<Output = ()>,
 ) -> BenchResult {
+    if transport == "rsocket" {
+        return with_rsocket(
+            opts.completion_mode,
+            opts.connections,
+            async |handle, supervisor| {
+                let listener = handle.bind(opts.bind).await?;
+                eprintln!(
+                    "rsocket server listening on {} ({mode}/{transport}, {:?})",
+                    listener.local_addr(),
+                    opts.completion_mode
+                );
+                let incoming =
+                    futures_util::stream::try_unfold(listener, |mut listener| async move {
+                        let (stream, _) = listener.accept().await?;
+                        Ok(Some((stream, listener)))
+                    });
+                let stop = async {
+                    shutdown.await;
+                    supervisor
+                        .deadline
+                        .send_replace(Some(Instant::now() + GRACE));
+                };
+                serve_connections(Box::pin(incoming), stop, echo::stream_echo_conn).await
+            },
+        )
+        .await;
+    }
     let completion = opts.completion_mode.driver_mode(
         StreamRole::Acceptor,
         transport,
@@ -637,6 +768,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn echo_wait_modes_are_transport_specific() {
+        use PollMode::*;
+        assert_eq!(PollMode::resolve("rsocket", None), Blocking);
+        assert_eq!(PollMode::resolve("read-ring", None), Fd);
+        for transport in ["rsocket", "send-recv", "read-ring", "credit-ring"] {
+            validate("stream-echo", transport, 1500, 0, Some(BusyPoll)).unwrap();
+        }
+        for mode in [Fd, SharedFd] {
+            assert!(validate("stream-echo", "rsocket", 1500, 0, Some(mode)).is_err());
+        }
+        assert!(validate("stream-echo", "send-recv", 1500, 0, Some(Blocking)).is_err());
+        assert!(validate("rh2", "rsocket", 1500, 0, None).is_err());
+        assert!(validate("rh1", "send-recv", 1500, 0, Some(BusyPoll)).is_err());
+    }
+
+    #[test]
     fn echo_pool_budget_scales_with_payload_without_changing_queue_depths() {
         let echo = send_recv_config("stream-echo", 512, 64).unwrap();
         let bytes = |pool: rdma_io::v3::PoolConfig| pool.buffer_count * pool.buffer_size;
@@ -665,7 +812,7 @@ mod tests {
             (StreamRole::Acceptor, "credit-ring", 1, 2, 64, 28),
         ] {
             assert_eq!(
-                FdMode::SharedFd
+                PollMode::SharedFd
                     .driver_mode(role, transport, 4, depth, queue)
                     .unwrap(),
                 CompletionMode::SharedFd(QueueDepths { send, recv })
@@ -675,10 +822,10 @@ mod tests {
 
     #[test]
     fn reject_inapplicable_or_invalid_fd_budgets() {
-        assert!(validate("echo", "tcp", 1500, 0, Some(FdMode::SharedFd)).is_err());
+        assert!(validate("echo", "tcp", 1500, 0, Some(PollMode::SharedFd)).is_err());
         for n in [0, i32::MAX as usize / 8 + 1, usize::MAX] {
             assert!(
-                FdMode::SharedFd
+                PollMode::SharedFd
                     .driver_mode(StreamRole::Connector, "send-recv", n, 1, 0)
                     .is_err()
             );

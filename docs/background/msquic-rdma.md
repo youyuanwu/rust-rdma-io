@@ -168,7 +168,7 @@ Both msquic-RDMA and rsocket use RDMA Write into remote ring buffers for data tr
 | **Connection setup** | 7+ state machine phases | Transparent (mirrors TCP `connect`/`accept`) |
 | **Reconnection** | Not implemented | `rconnect` (partially supported) |
 | **Code complexity** | ~6000 lines (new code) | ~4000 lines (in librdmacm) |
-| **Transport compat** | MANA hardware only | IB + RoCE (broken on rxe, partial on siw) |
+| **Transport compat** | MANA hardware only | IB + RoCE, iWARP fallback ([RXE tested](../design/rsocket/README.md#compatibility-results)) |
 | **Integration target** | QUIC protocol (structured packets) | Generic byte stream (POSIX socket drop-in) |
 
 **Key differences:**

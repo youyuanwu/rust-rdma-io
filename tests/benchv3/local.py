@@ -1,4 +1,4 @@
-"""Run v3 stream echo on one Linux host using RXE."""
+"""Run v3 and rsocket stream echo on one Linux host using RXE."""
 
 import argparse
 import json
@@ -55,23 +55,42 @@ def counters(link):
 
 def plan(options):
     transport = options.pop("transport", "read-ring")
+    modes = options.pop("completion_mode", None)
     unknown = options.keys() - {"duration", "warmup", "payload", "repeats", "connections",
                                 "in_flight", "ring_max_msg", "ring_queue_depth"}
     if unknown:
         raise ValueError(f"unknown local options: {unknown}")
     defaults = dict(profile="smoke", scenarios="echo", transports=transport, per_load=True,
                     threads=1, connections=1, in_flight=4, repeats=3, duration=5, warmup=2)
-    cfg = collect.settings({**defaults, **options})
+    cfg = collect.settings({**defaults, **options}, local=True)
     if "tcp" in cfg["transports"]:
         raise ValueError("bench-local requires an RDMA transport")
-    return cfg, list(collect.plan(cfg, {"local": dict(vcpus=1, cores=1)}))
+    points = list(collect.plan(cfg, {"local": dict(vcpus=1, cores=1)}))
+    if modes is None and "rsocket" not in cfg["transports"]:
+        return cfg, points  # Preserve compatibility with previous v3 baseline plans.
+    if modes is None:
+        modes = ["default"]
+    elif not isinstance(modes, list):
+        modes = str(modes).split(",")
+    if not modes:
+        raise ValueError("empty completion_mode")
+    cfg["completion_mode"] = modes
+    expanded = []
+    for point in points:
+        supported = ("blocking", "busy-poll") if point["transport"] == "rsocket" else (
+            "fd", "shared-fd", "busy-poll")
+        selected = [supported[0] if m == "default" else m for m in modes]
+        if not all(m in supported for m in selected):
+            raise ValueError(f"invalid completion_mode for {point['transport']}: {modes}")
+        expanded.extend(dict(point, completion_mode=m) for m in dict.fromkeys(selected))
+    return cfg, expanded
 
 
 def listening(server, log, ip):
     # Let RDMA CM allocate the port.
     deadline = time.monotonic() + 10
     while server.poll() is None:
-        match = re.search(r"v3 server listening on (" + re.escape(ip) + r":\d+) ",
+        match = re.search(r"(?:v3|rsocket) server listening on (" + re.escape(ip) + r":\d+) ",
                           log.read_text())
         if match:
             return match[1]
@@ -83,7 +102,7 @@ def listening(server, log, ip):
 
 def attempt(binaries, env, point, directory, name):
     common = []
-    for key in ("mode", "transport", "threads", "connections", "in_flight", "payload",
+    for key in ("mode", "transport", "completion_mode", "threads", "connections", "in_flight", "payload",
                 "ring_max_msg", "ring_queue_depth"):
         if key in point:
             common.extend(["--" + key.replace("_", "-"), str(point[key])])

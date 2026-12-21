@@ -2,7 +2,7 @@
 
 **Status:** Design  
 **Date:** 2026-03-14  
-**Context:** Learnings from rsocket internal analysis ([Rsocket.md](../background/Rsocket.md))
+**Context:** Learnings from [rsocket stream internals](../design/rsocket/README.md#how-the-stream-works)
 
 ## Current Design Summary
 
@@ -241,11 +241,11 @@ if self.next_send_size < MAX_SEND_SIZE {
 | Idea | Why Not |
 |------|---------|
 | **Ring buffer (rsocket-style)** | Adds pointer management, SGL exchange, credit protocol — significant complexity for modest memory savings (576 → 256 KiB). Our discrete buffers are simpler and the memory cost is acceptable. |
-| **RDMA Write + Immediate Data** | Broken on both siw and rxe (see [Rsocket.md](../background/Rsocket.md)). Requires iWARP fallback (2 WRs/msg). Incompatible with our CI testing. Send/Recv is universally supported. |
+| **RDMA Write + Immediate Data** | [rsocket passed on RXE](../design/rsocket/README.md#compatibility-results). iWARP requires a fallback (Write + inline Send). |
 | **Single shared CQ** | rsocket's approach requires two locks and careful serialization. Our dual CQ is simpler and avoids read/write contention entirely. |
 
 ## References
 
-- [rsocket internals](../background/Rsocket.md#internal-implementation-analysis) — Full RDMA API analysis
+- [rsocket design](../design/rsocket/README.md) — stream internals and proposed Rust bindings
 - [async_stream.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_stream.rs) — Current implementation
 - [async_cq.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs) — CQ polling / drain-after-arm pattern

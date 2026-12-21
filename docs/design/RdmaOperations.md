@@ -48,7 +48,7 @@ Client write(buf)                    Server read(buf)
 
 ## Alternative: RDMA Write-Based Stream (rsocket)
 
-The **rsocket** library (part of librdmacm) implements a byte stream using RDMA Write internally. It saves one memory copy on the receive side but introduces protocol complexity and has limited transport support. See **[Rsocket.md](Rsocket.md)** for full architecture, benchmarks, and compatibility testing.
+The [rsocket API](rsocket/README.md) in librdmacm uses RDMA Write to place data in a remote ring. `rrecv` still copies bytes into the caller's buffer. The library manages the protocol internally and uses `rpoll` for readiness.
 
 ## Other Approaches in the Wild
 
@@ -98,4 +98,4 @@ If profiling shows Send/Recv is the bottleneck:
 - [FaSST: Fast, Scalable Distributed Transactions](https://www.usenix.org/conference/osdi16/technical-sessions/presentation/kalia) — Two-sided RDMA at scale
 - [Design Guidelines for High Performance RDMA Systems](https://www.usenix.org/conference/atc16/technical-sessions/presentation/kalia) — USENIX ATC'16
 - [Demikernel SOSP'21](https://irenezhang.net/papers/demikernel-sosp21.pdf) — Datapath OS with RDMA LibOS
-- [rsocket analysis](Rsocket.md) — Detailed rsocket architecture, benchmarks, and compatibility
+- [rsocket compatibility results](rsocket/README.md#compatibility-results) — Loopback tests and reproduction steps

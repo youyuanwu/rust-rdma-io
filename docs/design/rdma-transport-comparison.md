@@ -53,28 +53,29 @@ The HCA matches them — sender's data lands in the next available recv buffer.
 
 ```
 Sender:                          Receiver:
-  memcpy data → send ring          (nothing — passive)
+  memcpy data → send ring          Pre-post notification recv WRs
   ibv_post_send(WRITE_WITH_IMM)    HCA writes directly into recv ring
   HCA DMAs from send ring ──────── Data lands at remote ring[offset]
   SendCQ completion                RecvCQ fires (doorbell from Immediate Data)
-                                   Application reads recv ring[offset]
+                                   Consume bytes and repost notification WRs
 ```
 
-**How it works:** Only the sender is active. Sender knows the remote ring buffer's virtual address
-and rkey (exchanged during connection setup). The HCA writes directly into remote memory.
-The receiver is notified via Immediate Data in the RecvCQ.
+**How it works:** The sender uses the remote ring's address and rkey to
+place the payload. WRITE with immediate data consumes a posted receive WR
+for the notification, not for payload placement. A plain WRITE alone has
+no such notification. See [rsocket stream internals](rsocket/README.md#how-the-stream-works).
 
 ### Comparison
 
 | Aspect | Send/Recv (ours) | RDMA Write + Ring (ours / msquic / rsocket) |
 |--------|------------------|------------------------------------|
-| **Copies** | 2 (sender → send MR, HCA → recv buf) | 1 (sender → send ring, HCA → remote ring in-place) |
-| **Receiver CPU** | HCA must match send to posted recv | Zero — data lands directly in app memory |
-| **Pre-posted buffers** | Required (N recv WQEs) | Doorbell WRs only (4 bytes each) |
-| **Flow control** | Hardware RNR retry (automatic) | Application-level credit tracking |
+| **Copies** | 2 (sender → send MR, HCA → recv buf) | Direct placement in the remote ring; `rrecv` copies out to the caller |
+| **Receiver CPU** | HCA must match send to posted recv | No CPU needed for placement; notification and consumption still require work |
+| **Pre-posted buffers** | Required (N recv WQEs) | Notification WRs; rsocket uses no payload SGE for immediate data and a 4-byte buffer for its iWARP SEND |
+| **Flow control** | Hardware RNR retry on IB/RoCE | Software tracks ring space; notifications still need receive queue capacity |
 | **Notification** | Implicit (recv completion = data) | Explicit doorbell (Immediate Data) |
 | **Setup** | None beyond QP creation | Token exchange (VA + rkey + capacity) |
-| **Memory exposure** | None | Remote peer can write to MW-scoped recv ring region only |
+| **Memory exposure** | No remote write key required | Remote writes scoped by the advertised registration or memory window; rsocket uses MRs |
 
 ## Ring Buffer Protocol Comparison
 
@@ -136,7 +137,7 @@ All three ring implementations (ours, msquic, rsocket) differ in details.
 - **Token exchange:** Embedded in CM private data during connect (`rs_conn_data` struct)
 - **No Memory Windows:** Uses MR-level protection only — entire registered region exposed
 - **Overlapped send sizing:** Starts at 2KB, doubles per iteration up to 64KB (RS_MAX_TRANSFER)
-- **iWARP adaptation:** Detects `IBV_TRANSPORT_IWARP`, uses Send + Write (2 WRs per message) instead of Write-With-Immediate
+- **iWARP adaptation:** Detects `IBV_TRANSPORT_IWARP`, uses Write followed by inline Send (2 WRs per message) instead of Write-With-Immediate
 
 ### Send/Recv (`SendRecvTransport`) — No Ring
 
@@ -231,7 +232,7 @@ On credit exhaustion:
 | **MR registration** | ✓ | ✓ | ✓ | ✓ |
 | **MW bind** | — | ✅ (recv ring scoped) | ✓ (RecvMW + OffsetMW) | — |
 | **Token exchange** | — | ✓ (20B Send/Recv) | ✓ (24B Send/Recv) | ✓ (CM private data) |
-| **Pre-post recv WRs** | ✓ (data bufs) | ✓ (doorbell bufs) | ✓ (doorbells) | — |
+| **Pre-post recv WRs** | ✓ (data bufs) | ✓ (doorbell bufs) | ✓ (doorbells) | ✓ (librdmacm posts and replenishes notification WRs) |
 | **Credit initialization** | — | ✓ (max_outstanding) | — | ✓ (sseq/rseq init) |
 | **iWARP detection** | — | ✓ (reject) | — | ✓ (adapt) |
 | **Connection states** | 2 | 3 (setup→token→ready) | 13 | ~8 |
@@ -240,12 +241,9 @@ On credit exhaustion:
 
 | Advantage | Detail |
 |-----------|--------|
-| **One fewer copy** | Data lands directly in remote app memory — receiver reads in-place |
-| **No recv buffer management** | No pre-posting, tracking, or reposting recv WQEs on the data path |
-| **Larger capacity** | Ring can be 64KB-4GB vs RQ depth limit (128-4096 entries) |
-| **No RNR risk** | Ring is always "ready" — no missing recv buffers |
-| **Batched notification** | One doorbell (Write-With-Immediate) can signal a large transfer |
-| **CPU efficiency on receiver** | HCA writes directly to final location — no recv WQE matching |
+| **Direct placement** | The HCA places bytes at the selected ring offset. A stream API such as `rrecv` still copies them to the caller. |
+| **Separate payload and notification capacity** | Size the ring in bytes without allocating a full payload buffer for every notification WR. |
+| **Batched notification** | One doorbell (Write-With-Immediate) can signal a large transfer. |
 
 ## Disadvantages of Ring Buffer (Write-Based)
 
@@ -255,7 +253,8 @@ On credit exhaustion:
 | **Security exposure** | Remote peer has write access to your memory via rkey |
 | **Token exchange** | Post-connect handshake adds latency and protocol states |
 | **Ring protocol complexity** | Head/tail, wrap-around, credit tracking, offset encoding |
-| **No iWARP** | Write-With-Immediate not supported on iWARP/siw |
+| **iWARP adaptation** | Write-With-Immediate is unavailable on iWARP/siw; rsocket uses a separate SEND. |
+| **Notification queue exhaustion** | WRITE with immediate data can encounter RNR on IB/RoCE if notification WRs run out, even with free ring space. |
 | **Memory pinned upfront** | Entire ring registered for connection lifetime, even if mostly idle |
 | **No hardware flow control** | Must track ring space/credits in software |
 | **Debugging difficulty** | Data appears in remote memory "magically" — harder to trace |
@@ -264,14 +263,14 @@ On credit exhaustion:
 
 | Workload | Best Design | Why |
 |----------|------------|-----|
-| **Small packets (QUIC, RPC)** | `SendRecvConfig` (Send/Recv) | Minimal overhead; extra copy negligible at 1.2KB |
-| **Bulk streaming (large files)** | `CreditRingConfig` (Write+Ring) | One fewer copy matters at high throughput; ring absorbs bursts |
+| **Small packets (QUIC, RPC)** | `SendRecvConfig` (Send/Recv) | No ring-space protocol required |
+| **Bulk streaming (large files)** | `CreditRingConfig` (Write+Ring) | Ring capacity absorbs bursts; measure copy costs at the stream API |
 | **Many peers (microservices)** | `SendRecvConfig` (Send/Recv) | No per-peer ring memory; simpler teardown |
 | **iWARP / siw / all hardware** | `SendRecvConfig` (Send/Recv) | Works on IB, RoCE, iWARP, siw, rxe without adaptation |
 | **Latency-sensitive** | `SendRecvConfig` (Send/Recv) | Fewer protocol states; no token exchange latency |
 | **InfiniBand/RoCE bulk** | `CreditRingConfig` (Write+Ring) | Credit flow + ring buffer maximizes NIC pipeline |
 | **Memory-constrained** | `SendRecvConfig` (Send/Recv) | Per-connection buffers scale with actual recv count |
-| **Drop-in legacy (POSIX)** | rsocket | Socket API compatibility; transparent to applications |
+| **Existing rsocket peers** | rsocket | Socket-style API; [listener shutdown remains experimental](rsocket/README.md#listener-shutdown) |
 
 ## Summary
 
@@ -285,7 +284,6 @@ On credit exhaustion:
   │ 2 states     │  │ 3 states     │  │ ~8 states  │  │ 13 states        │
   │ No ring      │  │ Credit flow  │  │ Credit flow│  │ Ring + MW + hash │
   │ No HOL (app) │  │ HOL (ring)   │  │ HOL (ring) │  │ HOL (ring)       │
-  │ 2 copies     │  │ 1 copy       │  │ 1 copy     │  │ 1 copy           │
   │ HW flow ctrl │  │ SW credits   │  │ SW credits │  │ SW ring check    │
   │ All HW       │  │ IB+RoCE      │  │ IB+RoCE+siw│  │ MANA only       │
   └──────────────┘  └──────────────┘  └────────────┘  └──────────────────┘
@@ -303,4 +301,4 @@ test bodies with `_default` and `_ring` variants.
 - [docs/design/rdma-credit-ring-transport.md](rdma-credit-ring-transport.md) — Ring transport design
 - [docs/design/quinn-rdma.md](quinn-rdma.md) — Quinn RDMA integration design
 - [docs/background/msquic-rdma.md](../background/msquic-rdma.md) — msquic RDMA transport analysis
-- [docs/background/Rsocket.md](../background/Rsocket.md) — rsocket internal implementation analysis
+- [rsocket design](rsocket/README.md) — stream internals, compatibility results and proposed Rust bindings
