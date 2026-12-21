@@ -26,6 +26,7 @@ without default features; enable `tokio` for Tokio integration.
 | Crate | Description |
 |---|---|
 | `rdma-io` | Core RDMA networking and transport APIs |
+| [`rdma-io-rsocket`](docs/design/rsocket/README.md) | Experimental synchronous byte streams for librdmacm rsocket peers, independent of v3 |
 | `rdma-io-tonic` | tonic gRPC over RDMA |
 
 ## Quick Start

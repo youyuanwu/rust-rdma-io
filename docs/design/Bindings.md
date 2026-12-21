@@ -2,7 +2,7 @@
 
 `rdma-io-sys` generates Rust FFI bindings during its Cargo build using
 [bindgen](https://rust-lang.github.io/rust-bindgen/). It parses the installed
-`infiniband/verbs.h`, `rdma/rdma_cma.h`, and the local
+`infiniband/verbs.h`, `rdma/rdma_cma.h`, `rdma/rsocket.h`, and the local
 `rdma-io-sys/wrapper/wrapper.h` in one translation unit, so all declarations
 share the same RDMA types.
 
@@ -38,7 +38,7 @@ All bindings are exported directly at the `rdma_io_sys` crate root. C enum
 values retain their original names, such as `IBV_QPT_RC`, and bindgen derives
 `Default` for zero-initialized attributes and work requests.
 
-System socket, pthread, and timespec types use `libc`, rather than private
+System socket, poll, iovec, pthread, and timespec types use `libc`, rather than private
 copies generated from system headers. This keeps CM address pointers
 compatible with `libc::sockaddr` and preserves target-specific layouts.
 Bindgen's generated layout assertions remain enabled.

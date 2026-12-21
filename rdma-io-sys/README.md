@@ -17,7 +17,7 @@ outside the default search paths.
 
 ## Binding generation
 
-The build script parses the installed verbs and RDMA CM headers together with
+The build script parses the installed verbs, RDMA CM and rsocket headers together with
 `wrapper/wrapper.h`, writes bindings into Cargo's `OUT_DIR`, and compiles
 `wrapper/wrapper.c` using `cc`. Included headers and wrapper sources are tracked
 for rebuilds. No generated Rust or metadata files need to be checked in.
@@ -27,7 +27,7 @@ symbols. The C wrapper exports them as `rdma_wrap_*` functions. The crate
 links this wrapper statically and `libibverbs`/`librdmacm` dynamically.
 
 All bindings, including wrappers, are available at the crate root without
-feature selection. Socket, pthread, and timespec types use `libc`. See the
+feature selection. Socket, poll, iovec, pthread, and timespec types use `libc`. See the
 [binding design](../docs/design/Bindings.md) for cross-compilation and
 migration notes.
 

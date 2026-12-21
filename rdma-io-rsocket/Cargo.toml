@@ -1,0 +1,14 @@
+[package]
+name = "rdma-io-rsocket"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Experimental RDMA byte streams over librdmacm rsockets"
+
+[dependencies]
+rdma-io-sys.workspace = true
+libc.workspace = true
+socket2.workspace = true
+tracing.workspace = true

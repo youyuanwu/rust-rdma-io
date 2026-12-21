@@ -16,6 +16,23 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 mod tests {
     use super::*;
     use std::ffi::CStr;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn rpoll_reports_pipe_readiness() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let count: libc::nfds_t = 1;
+        assert_eq!(unsafe { rpoll(&mut poll, count, 0) }, 0);
+        writer.write_all(b"x").unwrap();
+        assert_eq!(unsafe { rpoll(&mut poll, count, 0) }, 1);
+        assert_eq!(poll.revents, libc::POLLIN);
+    }
 
     #[test]
     fn generated_declarations_link_all_native_libraries() {
