@@ -11,7 +11,7 @@ use rdma_io::v3::stream::{
 use rdma_io::v3::{RdmaDriver, TokioReactor};
 use rdma_io_tests::greeter_service::{GreeterClient, GreeterServer, MyGreeter};
 use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for, retry_addr_in_use};
-use rdma_io_tonic::{Handoff, RdmaConnector, RdmaIncoming, TokioRdmaStream};
+use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 use tonic::transport::{Channel, Endpoint, Server};
@@ -52,8 +52,7 @@ pub async fn run(
                 let listener = listener.clone();
                 let tasks = server_tasks.clone();
                 async move {
-                    let (stream, progress) =
-                        Handoff::<$stream>::new(<$stream>::accept(&listener, $config).await?);
+                    let (stream, progress) = <$stream>::accept(&listener, $config).await?;
                     tasks.lock().unwrap().spawn(progress);
                     Ok(stream)
                 }
@@ -63,11 +62,10 @@ pub async fn run(
                 let driver = driver.clone();
                 let tasks = client_tasks.clone();
                 async move {
-                    let connection = retry_addr_in_use("tonic connect", || {
+                    let (stream, progress) = retry_addr_in_use("tonic connect", || {
                         <$stream>::connect(&driver, addr, $config)
                     })
                     .await?;
-                    let (stream, progress) = Handoff::<$stream>::new(connection);
                     tasks.lock().unwrap().spawn(progress);
                     Ok(stream)
                 }

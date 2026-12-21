@@ -3,15 +3,23 @@
 [v3 overview](README.md) | [Current streams](transport-migration.md) | [QP teardown](teardown.md)
 
 **Design for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99).**
-All three direct streams implement directional shutdown. The tonic
-[handoff](../../../rdma-io-tonic/README.md#supervised-shutdown) drains
-released streams. The benchmarks supervise owners, transport shutdown and
+All three streams implement directional shutdown. Their caller-driven
+connection drivers drain released streams, including those used by
+[tonic](../../../rdma-io-tonic/README.md#supervised-shutdown).
+The benchmarks supervise owners, transport shutdown and
 driver lifetime. Provider and fault-injection validation remain rollout work.
 Upgrade both endpoints together. Keep `rdma_io::v3` and the three concrete
 streams. Implement shutdown in the streams using public QP operations.
 Use [read-only word publication](#ring-control-region) to cover two
 words in one registration. No driver, operation registry, managed-pool or
 CM changes. No new executor, background thread or CQ reader.
+
+The [connection driver contract](managed-streams.md#what-changes-from-the-current-shutdown-contract)
+replaces `finish()` and adapter handoff for all three protocols.
+The wire barriers, capacity calculations
+and retirement requirements remain the same.
+See [SEND/RECV review fixes](#sendrecv-review-fixes) for the two
+shutdown failures reproduced on `fb398ac` and their regression tests.
 
 Disconnecting the QP after draining local writes can interrupt the peer's final reply,
 TLS `close_notify` or credit SEND. Picking a different endpoint to close
@@ -35,41 +43,38 @@ tell the reader where EOF falls in the ordered receive queue.
 | `flush()` | All data and padding accepted before the flush completed locally. Both directions remain open. | Peer consumption, a returned credit or EOF |
 | Tokio `shutdown()` / futures `close()` | The write side is sealed, accepted data drained and one ordered FIN completed locally. Reads still work. | Peer FIN, a final reply or disconnect |
 | Read with nonempty destination | Return bytes in order. Return zero only after peer FIN and all preceding bytes, including a partial record, have been delivered. | Local shutdown or QP retirement |
-| `stream.finish(&mut self)` | [Local success](#what-counts-as-success): after reading EOF, complete write shutdown if needed, the stream barrier and QP retirement. | The peer's final outcome or an acknowledgement of application consumption |
+| Connection driver | [Local success](#what-counts-as-success): complete the stream barrier and QP retirement. Poll from establishment alongside the stream. | Application EOF or stream drop if both FINs were exchanged |
 | `stream.abort(&self)` | Request forced QP teardown and wake pending I/O with failure. | A handshake or proof that DMA stopped |
 
-`finish` requires observed read EOF; otherwise return `InvalidInput` without
-consuming data or changing either direction. It processes trailing controls,
-not application bytes. **Both endpoints must keep making progress.** On
-SEND/RECV, a reply and FIN can both complete at the sender while the
-receiver still holds a partial reply. Until the reader reaches FIN in its
-receive FIFO and drives `finish`, the sender's `finish` can remain pending.
-This is not an application-level delivery guarantee.
+**Both endpoints must keep making progress.** A connection driver can
+complete while the reader still holds a partial reply. This is not an
+application-level delivery guarantee.
 
-For a request delimited by EOF, the intended usage is:
+For a SEND/RECV request delimited by EOF, the intended usage is:
 
 ```rust
-// Client and server run concurrently. Their drivers and any ring progress
-// futures are independently polled. The caller bounds the whole exchange.
+// Client and server run concurrently with their RDMA drivers.
+// The caller bounds the whole exchange.
 // Client:
+let transport = tokio::spawn(client_driver);
 client.write_all(request).await?;
 client.shutdown().await?;                // does not wait for the reply
 client.read_to_end(&mut reply).await?;
-client.finish().await?;
+transport.await??;
 
 // Server:
+let transport = tokio::spawn(server_driver);
 server.read_to_end(&mut request_bytes).await?;
 server.write_all(response).await?;       // legal after receiving FIN
-server.finish().await?;                  // includes its own FIN
+server.shutdown().await?;
+transport.await??;
 ```
 
 The first poll of write shutdown seals admission, even if it returns
 `Pending`. Later nonempty writes fail with `BrokenPipe`. Empty writes post
-nothing; zero-capacity reads do not observe EOF. Repeated shutdown and
-finish calls join the same transitions. Store the phase, tickets and result
-on the stream or its shared progress state, not the waiting future.
-Cancelling a wait neither reopens writes nor reposts a marker. SEND/RECV
-needs the caller to resume polling; ring progress continues independently.
+nothing; zero-capacity reads do not observe EOF. Repeated shutdown calls
+join the same transition. Cancelling a shutdown wait neither reopens writes
+nor reposts a marker. The connection driver continues independently.
 
 ## Revised wire contract
 
@@ -177,11 +182,11 @@ flag. On one RC QP per stream:
    order. FIN seals only inbound data. Wake the reader; drain the current
    suffix and validated queue before sticky EOF. A duplicate FIN, subsequent
    data or padding, unknown control or observable ordering violation is a
-   protocol error. A later failure still fails `finish` and progress.
+   protocol error. A later failure still fails the connection driver.
 3. **Local protocol drain:** keep collecting work, including trailing
    controls after EOF. Repost until the protocol stops receive admission
    or the QP starts closing. Never block notification processing on a send
-   ticket. Wake pending readers, writers and finish waiters on the transitions
+   ticket. Wake pending readers, writers and drivers on the transitions
    they need. Distinguish a marker accepted by the SQ from its local CQE:
    the peer can respond before the local ticket is polled.
 4. **Full disconnect:** only the **connector** requests `qp.request_close()`,
@@ -193,7 +198,7 @@ flag. On one RC QP per stream:
 
 - **SEND/RECV:** collect the SEND FIFO, then reuse a send slot for FIN.
   The acceptor [stops receive reposts](#sendrecv-receive-barrier) and sends
-  DRAINED during `finish`. The connector consumes it. If both applications
+  DRAINED after both FINs. The connector consumes it. If both applications
   write under pressure they must also read; waiting only on two shutdown
   futures cannot create receive capacity.
 - **Read ring:** once sealed, stop initiating head refreshes, including
@@ -251,8 +256,10 @@ receives. Managed receives remain available to other QP users.
    on the prepared PD and prepost `op::Recv` tickets with `try_submit`
    before `establish()`. Retain them in posting order. Do not configure a
    managed receive pool on this QP.
-2. The stream is the **only** receive poster. Its read path polls the
-   oldest ticket, keeps a partial payload until copied, and reposts the
+2. The reader polls the oldest ticket until write shutdown, release or
+   failure triggers [driver takeover](managed-streams.md#sendrecv-hybrid-receive-ownership).
+   Both share one ordered queue and repost claim. The reader keeps a
+   partial payload until copied, and reposts the
    full slot on consumption, not on lease drop. Post directly, with no
    suspension between admission and saving the ticket. Allow **at most one
    deferred repost**. On confirmed `WouldBlock`, retain the unposted slot
@@ -261,19 +268,22 @@ receives. Managed receives remain available to other QP users.
    and return `Pending`; `try_submit` registers no waker. Cancelling a read
    preserves the slot. Once posting stops, release it without retrying and
    keep draining accepted tickets. An ambiguous post fails the stream.
-   Do not add a SEND/RECV progress task.
-3. Both sides stop reposting on peer FIN. The connector has already
-   preposted a receive for DRAINED, and no further peer data is legal.
-   Neither FIN nor DRAINED is reposted. After peer FIN, write
-   shutdown checks for premature DRAINED before posting its own FIN.
-   Only `finish` waits for and consumes a valid DRAINED.
-   No concurrent refill, lease destructor or split
+   The connection driver retries even if the reader never polls again.
+3. Both sides stop data reposts on peer FIN. The acceptor never reuses
+   FIN's buffer. The connector normally has a receive left for DRAINED.
+   If FIN took the last FIFO entry, the connector uses that completed
+   buffer for exactly one DRAINED receive. Resolve this post, including
+   retries, before sending a still-pending local FIN. This needs neither
+   reader consumption nor another allocation. Never repost DRAINED.
+   Write shutdown checks for premature DRAINED before posting its own FIN.
+   Only the connection driver waits for and consumes a valid DRAINED.
+   No independent refill, lease destructor or split
    writer can post a receive. Keep posted tickets for terminal collection.
 
 ```text
 Connector                                      Acceptor
 send FIN               -------- FIN -------->  consume FIN; stop reposts
-consume FIN; stop reposts <---- FIN ---------  send FIN
+consume FIN; ensure DRAINED RQ <--- FIN -----  send FIN
                                                wait for local FIN success
 consume DRAINED        <----- DRAINED -------  post once; collect its ticket
 after local FIN success ---- disconnect ---->  keep polling through retirement
@@ -388,15 +398,21 @@ One registered byte suffices for either ring marker.
 For a shared driver, sum each local endpoint's role-specific reservation.
 Reuse freed SQ slots for markers and the final READ; preserve credit and
 head-read headroom.
-One FIFO RQ is not a reserved control lane. SEND/RECV has no negotiated
+One FIFO RQ is not a reserved control lane. With `D = 1`, for example,
+three unread messages and FIN can consume all four connector entries.
+Rearming the last buffer before local FIN lets the peer send DRAINED
+even if the application never reads again. If local FIN was already sent,
+the peer can race the refill; it still must not overrun an iWARP RQ.
+SEND/RECV has no negotiated
 data window and read-ring pipeline depth does not bound queued doorbells.
 Keep normal receive sizing, pacing and timely reposts; the extra slots do
 not guarantee progress against an arbitrary producer or a stalled reader.
 
 ## What counts as success
 
-`finish` reports **only this endpoint's result** using the [existing public
-QP API](../../../rdma-io/src/v3/qp.rs). It requires **all** of:
+Connection drivers report **only this
+endpoint's result** using the [existing public QP API](../../../rdma-io/src/v3/qp.rs).
+Success requires **all** of:
 
 1. The role-specific barrier completed. All data, marker, credit and READ
    tickets succeeded. Drain the explicit receive FIFO through retirement;
@@ -405,9 +421,8 @@ QP API](../../../rdma-io/src/v3/qp.rs). It requires **all** of:
    `PeerDisconnected` on the acceptor. No local abort, timeout or failure
    was latched before committing success. An abort racing completion wins
    until that point, even if the QP's first close reason is already set.
-3. `qp.retired()` succeeded. Ring progress drives the barrier independently
-   of `finish`, so unread data may outlive disconnect. `finish` observes
-   that result after read EOF. SEND/RECV drives its own barrier in `finish`.
+3. `qp.retired()` succeeded. The barrier progresses independently
+   of application reads after sealing, so unread data may outlive disconnect.
 
 **Remote abort is not always observable.** The connector can abort while
 the word is still zero. If the acceptor collects its last successful ticket
@@ -424,74 +439,67 @@ can publish `PeerDisconnected`, fail its reciprocal CM call, log the failure
 and still retire successfully. Even a successful driver join cannot identify
 that late failure. Neither an earlier marker nor a memory word can report a
 future CM error. Track final CM error propagation as a separate core fix.
-Do not add a QP shutdown primitive or claim `finish` verifies unreported
+Do not add a QP shutdown primitive or claim the connection driver verifies unreported
 provider results. The control grant extends memory publication only.
 
 Observe faults concurrently with tickets that might never resolve. A
 known failure can fail a waiter immediately while supervised cleanup
 continues. Do not infer clean EOF from a flush, CM disconnect or driver
 shutdown. Drain successful ordered receives before declaring a missing
-FIN (`UnexpectedEof`). A missing DRAINED fails `finish` even after read
+FIN (`UnexpectedEof`). A missing required DRAINED fails shutdown even after read
 EOF. Only unused receives may flush on a clean path. Never suppress failed
 data or control completions, including WC 21/vendor 1023.
 
 Ring progress checks the receive FIFO before collecting outbound tickets.
 An outbound failure stops admission and fails writers, but progress keeps
 draining posted receives without reposting. Successful inbound data and
-FIN remain readable; the original outbound failure still fails progress
-and `finish`. On SEND/RECV the receive and finish paths register for
+FIN remain readable; the original outbound failure still fails the
+connection driver. If retirement fails and outstanding operations are
+quarantined, SEND/RECV drains the ready ordered prefix, not tickets that
+can no longer complete. A missing FIN still fails the reader.
+All connection drivers register for
 stream abort independently of the QP's first close notification. An abort
 can therefore fail a pending wait after CM closure without claiming that
 the outstanding WRs have retired.
 
 ## Ownership and supervision
 
+For [managed streams](managed-streams.md), poll the connection driver from
+establishment through retirement. Normal stream drop releases the reader;
+the driver resumes shutdown and discards abandoned records without copying.
+Dropping an unfinished connection driver aborts the connection.
+
 The [HTTP/2 and TLS pre-handoff deadlock](../../bugs/credit-ring-tls-pre-handoff-deadlock.md)
 is a separate flow-control issue. Neither FIN nor post-handoff draining
 can unblock upper-layer writes that prevent handoff in the first place.
 
-Direct users keep the stream through `finish`. Dropping an unfinished live
-stream without a handoff is abortive, not an implicit asynchronous close.
-Dropping the sole ring progress future early is also fatal. Keep the QP
+Keep the RDMA
 driver and both peers' protocol progress alive during the entire exchange.
 
 For HTTP/TLS the caller drives a supervisor concurrently. The
 [benchmark supervisor](../../../tests/rdma-io-bench/src/streams.rs) uses
 one Tokio `JoinSet` entry per admitted transport, bounded by `--connections`.
-The task ID identifies the handoff; completed tasks are checked before
-admitting reconnects. The caller-owned task drives ring progress, if any,
+The task ID identifies the connection; completed tasks are checked before
+admitting reconnects. The caller-owned task drives protocol progress
 and watches for cancellation even before the adapter is dropped.
 Before exposing
 each adapter, including on reconnect, reserve a bounded entry with:
 
-- a unique connection ID and one preallocated handoff slot;
+- a unique connection ID and a connection driver;
 - a cloneable **abort-only** handle targeting that connection, usable
-  before, during and after handoff. It cannot submit, read or hold the
-  QP alive. Use a weak reference to **stream-owned** state holding a public
-  `QueuePair`. `stream.abort_handle()` and `handoff.abort_handle()` return
+  before, during and after release. It cannot submit, read or hold the
+  QP alive. Use a weak reference to [connection state](managed-streams.md#abort-handle-lifetime)
+  holding a public `QueuePair`. `stream.abort_handle()` returns
   this capability. On upgrade, latch failure, wake I/O and call `qp.abort()`.
   No private driver reference is needed. Failure to upgrade is not evidence
   of successful retirement;
 - separate upper-layer and transport outcomes, plus cancellation and
   join handles for caller-owned connection tasks.
 
-If registration fails, do not expose the adapter. On adapter drop:
-
-- **Successful handoff:** move the stream and its exact shutdown state into
-  the preallocated slot once, even if shutdown was never polled. The
-  transfer must not block or allocate. It transfers ownership, **not** a
-  successful result. An abort racing handoff wins; the new owner must not
-  restart graceful shutdown.
-- **Missing receiver or failed transfer:** latch failure and abort the
-  retained stream. Ordinary [QP abort and last-handle destruction](../../../rdma-io/src/v3/driver.rs)
-  can contend on registry locks and allocate a driver wake message. This
-  failure path has no nonblocking or allocation-free guarantee.
-
-Neither path spawns a task or waits for asynchronous cleanup in `Drop`.
-
-The supervisor resumes shutdown and concurrently drains the abandoned read
-side to peer FIN with bounded scratch space, then awaits `finish` and any
-ring progress result. Only after the upper layer relinquishes the reader
+If registration fails, do not expose the adapter. Normal drop publishes
+[release](managed-streams.md#shutdown-release-and-cancellation) and wakes
+the connection driver, without transferring ownership or spawning a task.
+Only after the upper layer relinquishes the reader
 may it discard bytes. This cannot synthesize TLS `close_notify` or prove
 TLS success. Preserve the adapter's [posted-write BIO flush](../../../rdma-io-tonic/src/stream.rs);
 shutdown must still await actual completions.
@@ -506,19 +514,19 @@ retain incoming, TLS, server and RPC results where exposed. Fail the run on
 any observed error, including errors captured directly at the TLS owner.
 `tonic-tls` 0.7.1 logs handshake failures and continues accepting without
 yielding those errors to `TlsIncoming::inspect_err`. Neither a clean server
-exit nor a successful handoff proves TLS success. Label outcomes the
+exit nor transport retirement proves TLS success. Label outcomes the
 framework does not expose **unobserved** and report only the observed
 workload and transport results. If verified TLS success is required,
 instrument the TLS owner and require its result; a missing required result
 is a failure, not an unobserved optional outcome.
 
 On success, stop admission and reconnects, release upper-layer owners,
-and concurrently collect their results, handoffs and protocol results.
-Never wait for all owners to exit before servicing handoffs. Release a
+and concurrently collect their results and protocol results.
+Never wait for all owners to exit before driving connections. Release a
 reservation only when its required results have been accounted for.
 Then request driver shutdown and check its join and return value. The
-[benchmark](../../../tests/rdma-io-bench/src/streams.rs) joins handoffs
-and any ring progress before successful driver shutdown.
+[benchmark](../../../tests/rdma-io-bench/src/streams.rs) joins connection
+drivers before successful RDMA driver shutdown.
 Each endpoint reports its own workload, transport and driver outcomes.
 The [benchmark runner](../../../tests/e2e/playbooks/bench_run.yml), not
 either stream, requires success from both endpoints before publishing
@@ -532,22 +540,22 @@ connected, the client sets one deadline for warmup, measurement and four
 seconds of shutdown. The server starts its four-second budget at the stop
 signal independently of the HTTP accept loop. A terminal gRPC incoming
 error fails the workload without waiting for existing RPCs to drain.
-Owner joins, handoffs, retirement and graceful driver exit share the
+Owner joins, retirement and graceful driver exit share the
 remaining time. A timer for a replaced deadline cannot expire the new
-phase. Check the clock again before accepting successful handoff and
+phase. Check the clock again before accepting successful protocol and
 driver joins, even when their futures are already ready. On failure the benchmark
 signals the per-stream aborts, allows one second for cleanup and escalates
 to driver-wide abort, still awaiting the driver result.
 
 1. Bound setup and graceful shutdown with caller-owned absolute deadlines.
-   Include active owners that have not handed off, marker waits, protocol
-   progress and retirement. Do not reset the budget on handoff or retry.
+   Include active owners that have not released the stream, marker waits, protocol
+   progress and retirement. Do not reset the budget on release or retry.
    A half-close alone does not start a peer-response timer; a long reply
    is legal. The core CM timeout does not cover these waits.
 2. On timeout, latch failure, stop new work, signal the registered abort
    handles **without waiting for adapter drop**, cancel outstanding setup
    and connection tasks, and keep driving cleanup. Observe task termination
-   and late handoffs without allowing them to clear the failure.
+   and late releases without allowing them to clear the failure.
 3. A QP abort stops admission but starts **no forced-drain timer**. If
    cleanup exceeds its separate bounded budget, the driver owner calls
    `DriverHandle::abort()` and awaits the driver, not the stalled stream.
@@ -565,7 +573,68 @@ use. Follow the [reclamation and quarantine rules](teardown.md#safe-public-recla
 
 ## Validation
 
+### SEND/RECV review fixes
+
+**Status (2026-12-20):** both fixes were verified locally against `fb398ac`
+and committed in `e67b83e`. Neither changes the wire protocol,
+queue depths, public API or RDMA core. Physical MANA validation for
+[#99](https://github.com/youyuanwu/rust-rdma-io/issues/99) remains separate.
+
+#### FIN consumes the last connector receive
+
+With one configured data slot, let the acceptor send three messages and
+FIN before the connector seals writes or releases its stream. All four
+receives are now occupied. On `fb398ac`, takeover processed FIN and stopped
+reposting before consumption or discard could free a slot. Even reading
+all the way to EOF could not restore the missing DRAINED receive.
+
+Across dedicated FD, shared FD and busy poll, all nine exact-exhaustion
+cases on RXE stalled with DRAINED posted, and all nine on SIW disconnected
+with a connector error. All 18 controls with one receive left succeeded.
+The failure also occurred with the default eight data slots and ten
+messages followed by FIN.
+
+The [receive barrier](#sendrecv-receive-barrier) now reuses the completed
+FIN buffer for one control receive **only** if the connector has no ticket
+left. A pending local FIN waits for that post, not for the reader. The
+`connector_fin_in_last_receive_leaves_room_for_drained` regression in
+[send_recv.rs](../../../rdma-io/src/v3/stream/send_recv.rs) requires both
+drivers to retire, including with a live reader that consumes the entire
+reply **after** retirement. This is not a negotiated receive window:
+if local FIN was already sent, SIW can still fail when a sender overruns
+the RQ before the refill.
+
+#### Failed retirement strands the receive drain
+
+On `fb398ac`, a dedicated CQ failure could remove the route and signal
+failed retirement while leaving receive tickets quarantined. The driver
+waited for those tickets before polling retirement. It stalled in all six
+injected cases across RXE and SIW. Without FIN the reader also stalled,
+even after delivering the available bytes.
+
+The driver now observes retirement during the [failure drain](managed-streams.md#outbound-failure-and-receive-draining).
+Only terminal retirement failure, **not** ordinary disconnect, permits it
+to detach an unresolved receive suffix without an explicit abort. It first
+preserves the ready prefix across batch boundaries, wakes the reader and
+reports the original error. The core retains quarantined DMA storage.
+
+The regression tests `failed_retirement_drains_only_the_ready_receive_prefix`
+and `failed_send_drains_reply_even_when_receive_dispatch_is_delayed` model
+failed retirement with CQ dispatch paused, allowing the test QPs to be
+cleaned up. A separate disposable build injected `IBV_EVENT_CQ_ERR` through
+the real event handler on both providers. All ten cases returned a driver
+error without caller abort, preserved 0, 4 or 132 available bytes and
+returned EOF only with FIN. The RDMA driver still reported quarantine.
+
 ### Implemented streams
+
+The [read-ring barrier tests](../../../rdma-io/src/v3/stream/read/tests.rs)
+separate publication, CQ dispatch and ticket collection. The acceptor's
+word stays zero until it collects its FIN. With READY published, the
+connector stays open both while the READ is outstanding and after its CQE
+is dispatched. Collecting the result starts disconnect. Aborting instead
+fails the connector even if the acceptor cannot distinguish it from normal
+disconnect. Both schedules passed on RXE in all three completion modes.
 
 The [SEND/RECV repost test](../../../rdma-io/src/v3/stream/send_recv.rs)
 uses independent drivers and one data slot per endpoint. It holds the
@@ -575,15 +644,24 @@ data SEND and FIN, plus DRAINED when it is the acceptor. Cancelling two
 read attempts must not consume the next ticket. Releasing the slot lets
 the reader drain the final bytes and both endpoints finish.
 
-This passed with both endpoints taking turns as the blocked reader in
-dedicated FD, shared FD and busy-poll modes on RXE and SIW. An isolated
-x86-64 QEMU guest used Ubuntu kernel `7.0.0-1020-azure`, SIW on a dummy
-interface, and `RDMA_V3_TEST_DEVICE=siw0` with `RDMA_REQUIRE_PROVIDER=1`.
-Five passes of 17 tests covered the repost schedule, zero-byte FIN,
-independent shutdown, invalid controls, word publication, RPCs and TLS.
-SIW reported zero live RDMA resources after every pass. These are software
-loopback checks, not hardware performance or MANA qualification. SIW does
-not support the immediate-data operations required by the rings.
+The driver-based version passed in dedicated FD, shared FD and busy-poll
+modes on RXE and SIW in both roles. A separate test pauses local CQ
+dispatch while an independent peer sends a reply. It injects a failed
+SEND, verifies prompt flush failure and preserves the original WC error.
+The reader gets the ordered suffix even after a partial read, then EOF
+only with FIN. Explicit abort can interrupt the paused drain. Another test
+withholds FIN after release, expires a borrowed wait, aborts through the
+weak handle and checks shared CQ admission before and after retirement.
+
+On 2026-12-20 an isolated x86-64 QEMU guest used Ubuntu kernel
+`7.0.0-1020-azure`, two vCPUs, no external NIC, SIW on a dummy interface,
+and `RDMA_V3_TEST_DEVICE=siw0` with `RDMA_REQUIRE_PROVIDER=1`. Three passes
+of 24 tests covered the review fixes, blocked writer wakeups,
+[concurrent takeover and release](../../../rdma-io-tests/tests/safe_api_tests/send_recv.rs),
+zero-byte FIN, invalid controls, RPCs and TLS. SIW reported zero live RDMA
+resources after every pass. These are software loopback checks, not
+hardware performance or MANA qualification. SIW does not support the
+immediate-data operations required by the rings.
 
 ### Earlier feasibility probes
 
@@ -662,8 +740,8 @@ Follow-up probes on the same baseline found:
    posting. Check exactly one FIN per side, no replay and no double release.
    Test reciprocal CM error propagation separately in the core; a
    stream-level test cannot observe a log-only failure.
-6. Check successful handoff under contention for a single allocation-free,
-   nonblocking transfer. Lose the receiver and verify abort and failed
+6. Check release under contention for allocation-free, nonblocking
+   signaling. Drop an unfinished driver and verify abort and failed
    supervision instead. Inject TLS failures before and after server shutdown
    begins. Require a failed run for exposed or instrumented errors. For a
    framework-hidden outcome require `unobserved`, never verified TLS
@@ -672,7 +750,7 @@ Follow-up probes on the same baseline found:
    escalation, quarantine and no successful report. Exercise all three
    completion modes on supported providers.
 7. Keep the [tonic fixture](../../../rdma-io-tests/tests/tonic_common/mod.rs)
-   on independent drivers and join handoffs before either driver stops.
+   on independent drivers and join connection drivers before either RDMA driver stops.
    Repeat the [MANA matrix](https://github.com/youyuanwu/rust-rdma-io/issues/99)
    without the retired API selector: HTTP/1.1 and gRPC, dedicated and shared
    FD, both rings and SEND/RECV. Require clean exits at **both** endpoints,

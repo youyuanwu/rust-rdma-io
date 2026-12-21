@@ -8,10 +8,10 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use rdma_io::v3::stream::{
     CreditRingConfig, CreditRingStream, ReadRingConfig, ReadRingStream, SendRecvConfig,
-    SendRecvStream, StreamRole,
+    SendRecvStream, StreamAbort, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
-use rdma_io_tonic::{Handoff, RdmaConnector, RdmaIncoming, TokioRdmaStream};
+use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -215,15 +215,12 @@ impl Protocols {
         }
     }
 
-    fn drive<S>(
+    fn drive(
         &self,
-        (stream, progress): (
-            Handoff<S>,
-            impl Future<Output = rdma_io::Result<()>> + Send + 'static,
-        ),
-    ) -> rdma_io::Result<Handoff<S>> {
+        target: StreamAbort,
+        progress: impl Future<Output = rdma_io::Result<()>> + Send + 'static,
+    ) -> rdma_io::Result<()> {
         let abort = self.abort.clone();
-        let target = stream.abort_handle();
         self.spawn(async move {
             tokio::select! {
                 biased;
@@ -233,8 +230,7 @@ impl Protocols {
                 }
                 result = progress => result,
             }
-        })?;
-        Ok(stream)
+        })
     }
 
     fn spawn(
@@ -318,7 +314,7 @@ async fn with_driver<T>(
             }
             result = &mut work => result,
         };
-        // Latch failure before dropping the owner can trigger a late handoff.
+        // Latch failure before dropping the owner requests graceful shutdown.
         if result.is_err() {
             protocols.abort.cancel();
         }
@@ -332,7 +328,7 @@ async fn with_driver<T>(
         Ok(value) => match timeout_at(deadline, Protocols::finish(&mut tasks)).await {
             Ok(Err(error)) => Err(error),
             Ok(Ok(())) if Instant::now() < deadline => Ok(value),
-            _ => Err("v3 stream handoff or retirement timed out".into()),
+            _ => Err("v3 stream shutdown or retirement timed out".into()),
         },
         Err(error) => Err(error),
     };
@@ -436,9 +432,10 @@ pub async fn v3_client(
                         let driver = handle.clone();
                         let protocols = protocols.clone();
                         async move {
-                            protocols.drive(Handoff::<SendRecvStream>::new(
-                                SendRecvStream::connect(&driver, addr, config).await?,
-                            ))
+                            let (stream, connection) =
+                                SendRecvStream::connect(&driver, addr, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
+                            Ok(stream)
                         }
                     };
                     client(open, opts, mode, transport, &supervisor).await
@@ -449,9 +446,10 @@ pub async fn v3_client(
                         let driver = handle.clone();
                         let protocols = protocols.clone();
                         async move {
-                            protocols.drive(Handoff::<ReadRingStream>::new(
-                                ReadRingStream::connect(&driver, addr, config).await?,
-                            ))
+                            let (stream, connection) =
+                                ReadRingStream::connect(&driver, addr, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
+                            Ok(stream)
                         }
                     };
                     client(open, opts, mode, transport, &supervisor).await
@@ -462,9 +460,10 @@ pub async fn v3_client(
                         let driver = handle.clone();
                         let protocols = protocols.clone();
                         async move {
-                            protocols.drive(Handoff::<CreditRingStream>::new(
-                                CreditRingStream::connect(&driver, addr, config).await?,
-                            ))
+                            let (stream, connection) =
+                                CreditRingStream::connect(&driver, addr, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
+                            Ok(stream)
                         }
                     };
                     client(open, opts, mode, transport, &supervisor).await
@@ -587,9 +586,9 @@ pub async fn v3_server(
                         let l = listener.clone();
                         let protocols = protocols.clone();
                         async move {
-                            protocols.drive(Handoff::<SendRecvStream>::new(
-                                SendRecvStream::accept(&l, config).await?,
-                            ))
+                            let (stream, connection) = SendRecvStream::accept(&l, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
+                            Ok(stream)
                         }
                     });
                     serve(streams, opts, mode, shutdown, &supervisor).await
@@ -600,9 +599,9 @@ pub async fn v3_server(
                         let l = listener.clone();
                         let protocols = protocols.clone();
                         async move {
-                            protocols.drive(Handoff::<ReadRingStream>::new(
-                                ReadRingStream::accept(&l, config).await?,
-                            ))
+                            let (stream, connection) = ReadRingStream::accept(&l, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
+                            Ok(stream)
                         }
                     });
                     serve(streams, opts, mode, shutdown, &supervisor).await
@@ -613,9 +612,9 @@ pub async fn v3_server(
                         let l = listener.clone();
                         let protocols = protocols.clone();
                         async move {
-                            protocols.drive(Handoff::<CreditRingStream>::new(
-                                CreditRingStream::accept(&l, config).await?,
-                            ))
+                            let (stream, connection) = CreditRingStream::accept(&l, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
+                            Ok(stream)
                         }
                     });
                     serve(streams, opts, mode, shutdown, &supervisor).await

@@ -35,12 +35,10 @@ async fn safe_v3_ring_half_close_allows_a_reply_larger_than_the_window() {
                 assert!(server.shutdown().now_or_never().is_none());
                 assert!(server.write(b"x").await.is_err());
                 let cp = tokio::spawn(cp);
+                let released = sp.released();
                 let sp = tokio::spawn(sp);
                 server.shutdown().await.unwrap();
-                assert_eq!(
-                    client.finish().await.unwrap_err().kind(),
-                    std::io::ErrorKind::InvalidInput
-                );
+                assert!(released.now_or_never().is_none());
                 let mut request = Vec::new();
                 client.read_to_end(&mut request).await.unwrap();
                 assert_eq!(request, b"req");
@@ -48,17 +46,12 @@ async fn safe_v3_ring_half_close_allows_a_reply_larger_than_the_window() {
                 let mut output = Vec::new();
                 let send = async {
                     client.write_all(&reply).await?;
-                    client.finish().await
+                    client.shutdown().await
                 };
-                let receive = async {
-                    server.read_to_end(&mut output).await?;
-                    server.finish().await
-                };
-                tokio::try_join!(send, receive).unwrap();
+                tokio::try_join!(send, server.read_to_end(&mut output)).unwrap();
                 assert_eq!(output, reply);
                 cp.await.unwrap().unwrap();
                 sp.await.unwrap().unwrap();
-                tokio::try_join!(client.finish(), server.finish()).unwrap();
             }};
         }
         exchange!(
@@ -80,6 +73,112 @@ async fn safe_v3_ring_half_close_allows_a_reply_larger_than_the_window() {
                 recv_pipeline: 3,
             }
         );
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_ring_release_drains_partial_data_and_keeps_returning_capacity() {
+    use futures_util::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        macro_rules! exchange {
+            ($stream:ty, $config:expr) => {{
+                let config = $config;
+                let ((mut client, cd), (mut server, sd)) = tokio::try_join!(
+                    <$stream>::connect(&handle, addr, config),
+                    <$stream>::accept(&listener, config),
+                )
+                .unwrap();
+                let mut released = std::pin::pin!(cd.released());
+                let late = cd.released();
+                let cd = tokio::spawn(cd);
+                let sd = tokio::spawn(sd);
+                client.write_all(b"last").await.unwrap();
+                server.write_all(b"reply").await.unwrap();
+                let (mut reader, writer) = tokio::io::split(client);
+                let mut prefix = [0; 2];
+                reader.read_exact(&mut prefix).await.unwrap();
+                assert_eq!(&prefix, b"re");
+                drop(writer);
+                assert!(released.as_mut().now_or_never().is_none());
+                let before = std::time::Instant::now();
+                drop(reader);
+                let at = released.await;
+                assert!(at >= before);
+                assert_eq!(late.await, at);
+
+                let mut tail = Vec::new();
+                server.read_to_end(&mut tail).await.unwrap();
+                assert_eq!(tail, b"last");
+                // The abandoned partial record blocks the next window until
+                // the driver discards it and republishes capacity.
+                server.write_all(&[42; 1024]).await.unwrap();
+                drop(server);
+                cd.await.unwrap().unwrap();
+                sd.await.unwrap().unwrap();
+            }};
+        }
+        exchange!(
+            CreditRingStream,
+            CreditRingConfig {
+                ring_capacity: 17,
+                max_message_size: 5,
+                send_window: 1,
+                recv_window: 1,
+            }
+        );
+        exchange!(
+            ReadRingStream,
+            ReadRingConfig {
+                ring_capacity: 17,
+                max_message_size: 5,
+                min_free_threshold: 0,
+                send_pipeline: 3,
+                recv_pipeline: 3,
+            }
+        );
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_ring_abort_after_release_interrupts_missing_fin() {
+    use tokio::io::AsyncReadExt;
+
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        macro_rules! exchange {
+            ($stream:ty) => {{
+                let ((client, cd), (mut server, sd)) = tokio::try_join!(
+                    <$stream>::connect(&handle, addr, Default::default()),
+                    <$stream>::accept(&listener, Default::default()),
+                )
+                .unwrap();
+                let abort = client.abort_handle();
+                drop(client);
+                // Release before the first driver poll must not be lost.
+                cd.released().await;
+                let cd = tokio::spawn(cd);
+                let sd = tokio::spawn(sd);
+                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+                assert!(!cd.is_finished());
+                assert!(abort.abort());
+                assert!(cd.await.unwrap().is_err());
+                assert!(!abort.abort());
+                assert!(sd.await.unwrap().is_err());
+            }};
+        }
+        exchange!(CreditRingStream);
+        exchange!(ReadRingStream);
         handle.shutdown();
         progress.await.unwrap().unwrap();
     })
@@ -141,7 +240,6 @@ async fn safe_v3_ring_write_flush_preserves_queued_data_and_fin() {
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes).await.unwrap();
                 assert_eq!(bytes, b"last");
-                assert!(stream.finish().await.is_err());
             }};
         }
         exchange!(CreditRingStream, encode_credit_token, decode_credit_token);
@@ -195,7 +293,7 @@ async fn safe_v3_credit_ring_requires_ordered_markers_and_ready() {
                 raw
             );
             let (mut stream, protocol) = connected.unwrap();
-            let protocol = tokio::spawn(protocol);
+            let mut protocol = tokio::spawn(protocol);
             stream.shutdown().await.unwrap();
             let (event, slot) = fin.await;
             assert_eq!(event.unwrap(), RecvEvent::Message { len: 1, imm: None });
@@ -210,13 +308,12 @@ async fn safe_v3_credit_ring_requires_ordered_markers_and_ready() {
                 assert_eq!(slot.as_slice(), [2]);
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
                 assert!(
-                    tokio::time::timeout(Duration::from_millis(5), stream.finish())
+                    tokio::time::timeout(Duration::from_millis(5), &mut protocol)
                         .await
                         .is_err()
                 );
                 assert!(peer.closed().now_or_never().is_none());
                 control.store(1, word).unwrap();
-                assert_eq!(stream.finish().await.is_ok(), word == u32::MAX);
             }
             let result = protocol.await.unwrap();
             if word == u32::MAX {
@@ -289,9 +386,6 @@ async fn safe_v3_read_ring_concurrent_writes_wrap_and_final_drain() {
         sr.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, b"last");
         assert_eq!(cr.read(&mut [0]).await.unwrap(), 0);
-        let mut client = cr.reunite(cw).unwrap();
-        let mut server = sr.reunite(sw).unwrap();
-        tokio::try_join!(client.finish(), server.finish()).unwrap();
         handle.shutdown();
         progress.await.unwrap().unwrap();
     })
@@ -469,9 +563,6 @@ async fn safe_v3_credit_ring_bidirectional_wrap_and_final_drain() {
         sr.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, b"last");
         assert_eq!(cr.read(&mut [0]).await.unwrap(), 0);
-        let mut client = cr.reunite(cw).unwrap();
-        let mut server = sr.reunite(sw).unwrap();
-        tokio::try_join!(client.finish(), server.finish()).unwrap();
         handle.shutdown();
         progress.await.unwrap().unwrap();
     })

@@ -304,8 +304,7 @@ async fn stream_client_conn(
     let mut reply = vec![0; payload.len()];
     let (mut written, mut read) = (0, 0);
     let mut schedule = open_loop.map(|rate| RateSchedule::new(rate, Instant::now()));
-    // Stop issuing requests at the deadline but finish the pipeline before
-    // closing. Dropping a live v3 ring requests abort, not a graceful close.
+    // Finish the pipeline before closing: releasing the stream discards unread replies.
     let deadline = tokio::time::sleep_until((end + Duration::from_secs(3)).into());
     tokio::pin!(deadline);
     loop {

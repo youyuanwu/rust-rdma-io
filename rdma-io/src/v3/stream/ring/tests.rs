@@ -199,6 +199,58 @@ fn copy_out_waits_for_last_byte_and_contiguous_reposts() {
 }
 
 #[test]
+fn discard_partial_record_crosses_padding_but_waits_for_repost() {
+    let mut rx = ReceiveRing::credit(16, 4).unwrap();
+    let first = rx.on_write(doorbell(8)).unwrap();
+    rx.reposted(first).unwrap();
+    assert!(rx.discard_record());
+
+    let partial = rx.on_write(doorbell(0x0008_0005)).unwrap();
+    let pad = rx.on_write(doorbell(0x000d_0000)).unwrap();
+    let wrapped = rx.on_write(doorbell(4)).unwrap();
+    rx.reposted(pad).unwrap();
+    rx.reposted(wrapped).unwrap();
+    rx.read_prefix(2, |offset, len| {
+        assert_eq!((offset, len), (8, 2));
+        Ok(())
+    })
+    .unwrap();
+    assert!(rx.discard_record());
+    assert_eq!(rx.credits(), 1);
+    assert_eq!(rx.head_bytes(), 8u32.to_ne_bytes());
+    rx.reposted(partial).unwrap();
+    assert_eq!(rx.credits(), 3);
+    assert_eq!(rx.head_bytes(), 0u32.to_ne_bytes());
+    assert!(rx.discard_record());
+    assert!(!rx.discard_record());
+    assert_eq!(rx.credits(), 4);
+    assert_eq!(rx.head_bytes(), 4u32.to_ne_bytes());
+}
+
+#[test]
+fn discard_preserves_read_ring_gap_and_exact_wrap() {
+    let mut rx = ReceiveRing::read(8).unwrap();
+    let first = rx.on_write(doorbell(6)).unwrap();
+    assert!(rx.discard_record());
+    assert!(rx.on_write(doorbell(0x0006_0002)).is_err());
+    rx.reposted(first).unwrap();
+
+    let last = rx.on_write(doorbell(0x0006_0002)).unwrap();
+    rx.reposted(last).unwrap();
+    rx.read_prefix(1, |_, _| Ok(())).unwrap();
+    assert!(rx.discard_record());
+    assert_eq!(rx.head_bytes(), 0u32.to_ne_bytes());
+    let next = rx.on_write(doorbell(7)).unwrap();
+    rx.reposted(next).unwrap();
+    rx.read_prefix(7, |offset, len| {
+        assert_eq!((offset, len), (0, 7));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rx.head_bytes(), 7u32.to_ne_bytes());
+}
+
+#[test]
 fn rejects_malformed_or_overlapping_doorbells_before_copy() {
     let mut rx = ReceiveRing::read(8).unwrap();
     for bad in [

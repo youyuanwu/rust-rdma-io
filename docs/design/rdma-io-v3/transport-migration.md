@@ -31,7 +31,7 @@ read. A write can accept a prefix that fits one protocol transfer. Neither
 operation adds framing or changes the [wire contract](#wire-contract).
 Callers needing individual SEND messages can use the v3 QP directly.
 
-Each stream owns its protocol state, flow control and progress. Share
+Each stream and its connection driver share protocol state and flow control. Share
 concrete helpers where behavior matches, such as a partial-read cursor,
 gathering vectored writes into registered buffers or computing ring padding.
 Plain SEND/RECV can transfer owned receive leases. Both rings instead
@@ -48,10 +48,12 @@ running throughout:
 use rdma_io::v3::stream::{SendRecvConfig, SendRecvStream};
 
 // Client
-let client = SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).await?;
+let (client, connection) = SendRecvStream::connect(&driver, addr, SendRecvConfig::default()).await?;
+let transport = tokio::spawn(connection);
 
 // Server
-let server = SendRecvStream::accept(&listener, SendRecvConfig::default()).await?;
+let (server, connection) = SendRecvStream::accept(&listener, SendRecvConfig::default()).await?;
+let transport = tokio::spawn(connection);
 ```
 
 `SendRecvConfig` specifies local data slots, by default one send and eight
@@ -72,18 +74,23 @@ is ready; iWARP need not.
 - A scalar or vectored write copies a prefix directly into one registered
   slot. Only a posted SEND counts as accepted. A pending write retains no
   caller bytes. An empty write posts nothing.
-- Flush collects accepted data SENDs. Tokio `shutdown()` / futures `close()`
+- Flush waits for the driver to collect accepted data SENDs. Tokio `shutdown()` / futures `close()`
   seals writes, drains data and sends FIN once. Neither waits for peer
   consumption. Reads and replies in the opposite direction remain legal.
-- The stream owns explicit receive tickets in posting order. After copying
+- The reader collects explicit receive tickets in posting order until
+  [driver takeover](managed-streams.md#sendrecv-hybrid-receive-ownership). After copying
   a message's last byte it reposts the slot, retrying a deferred repost
-  before collecting another message. It never reposts FIN or DRAINED.
+  before collecting another message. Peer FIN stops data reposts. If it
+  consumes the connector's last receive, the driver reuses that buffer
+  for DRAINED only.
   Read EOF requires peer FIN after all earlier bytes, not just disconnect.
-- Both peers must read through EOF and call `finish().await` under a
-  caller-owned deadline. This also shuts down local writes if needed.
+- Both peers must check `transport.await??` under a caller-owned deadline.
+  Normal stream drop seals writes and abandons unread bytes. The driver
+  recycles those buffers without copying. A live reader retains its bytes
+  even after retirement.
   The [receive barrier](stream-shutdown.md#sendrecv-receive-barrier)
   precedes connector-initiated disconnect and local retirement. Cancelling
-  a wait preserves progress; dropping the unfinished stream is abortive.
+  a borrowed wait preserves progress; dropping the unfinished driver aborts.
   `abort()` requests forced teardown without waiting for retirement.
 
 ## Credit-ring stream
@@ -105,13 +112,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 let config = CreditRingConfig::default();
 let setup = CreditRingStream::connect(&driver, addr, config);
-let (mut stream, protocol) = tokio::time::timeout(Duration::from_secs(5), setup).await??;
-let progress = tokio::spawn(protocol);
+let (mut stream, connection_driver) = tokio::time::timeout(Duration::from_secs(5), setup).await??;
+let progress = tokio::spawn(connection_driver);
 stream.write_all(b"hello").await?;
 stream.shutdown().await?;
 let mut reply = Vec::new();
 stream.read_to_end(&mut reply).await?;
-stream.finish().await?;
 progress.await??;
 ```
 
@@ -132,16 +138,19 @@ Flush waits for local WRITE completions, not returned credits. A blocked
 write retains no application bytes. Shutdown drains accepted writes and
 sends FIN without waiting for the peer's reply. Continue driving progress:
 credit returns remain necessary until peer FIN. Read buffered data before
-EOF, even after the protocol future has completed. Both endpoints must
-call `finish()` after reading EOF. Bound the exchange and driver joins with
-caller deadlines. Avoid two unbounded write-only peers:
+EOF, even after the connection driver has completed. Normal stream drop
+abandons unread data and wakes `CreditRingDriver` to drain and shut down.
+Check the driver's result instead of calling `finish()`. Use
+[`released()`](managed-streams.md#bound-shutdown-without-limiting-connection-lifetime)
+to bound the wait after application release. Bound the exchange and driver
+joins with caller deadlines. Avoid two unbounded write-only peers:
 application reads must eventually return byte and record capacity.
 
 ## Read-ring stream
 
 [`ReadRingStream`](../../../rdma-io/src/v3/stream/read.rs) has the same
 connect/accept, caller timeout and shutdown pattern as the credit ring.
-Use `ReadRingConfig` and drive the returned `ReadRingProgress` separately
+Use `ReadRingConfig` and drive the returned `ReadRingDriver` separately
 from the RDMA driver and application reads. The default ring holds 65,536
 bytes, with a 1,500-byte message limit, a one-byte gap and a 128-byte
 reserve. Match `send_pipeline` to the peer's `recv_pipeline` (default

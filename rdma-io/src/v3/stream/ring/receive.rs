@@ -135,14 +135,28 @@ impl ReceiveRing {
             .ok_or(Error::WouldBlock)?;
         let n = capacity.min(usize::from(record.remaining));
         copy(self.cursor, n)?;
-        self.cursor = (self.cursor + n) % self.capacity;
-        record.remaining -= n as u16;
-        if record.remaining == 0 {
-            self.next_read += 1;
-            self.skip_padding();
-            self.release_prefix();
+        if n == usize::from(record.remaining) {
+            self.discard_record();
+        } else {
+            // A validated record cannot wrap before its final byte.
+            self.cursor += n;
+            record.remaining -= n as u16;
         }
         Ok(n)
+    }
+
+    /// Consume the unread suffix of one record without accessing its payload.
+    /// Capacity still waits for a contiguous prefix of successful reposts.
+    pub(in crate::v3::stream) fn discard_record(&mut self) -> bool {
+        let Some(record) = self.records.get_mut(self.next_read) else {
+            return false;
+        };
+        self.cursor = (self.cursor + usize::from(record.remaining)) % self.capacity;
+        record.remaining = 0;
+        self.next_read += 1;
+        self.skip_padding();
+        self.release_prefix();
+        true
     }
 
     fn skip_padding(&mut self) {

@@ -1,14 +1,15 @@
 //! Byte streams built on the public v3 operation API.
 
 mod credit;
+mod lifecycle;
 mod read;
 pub mod ring;
 mod ring_io;
 mod send_recv;
 
-pub use credit::{CreditRingConfig, CreditRingProgress, CreditRingStream};
-pub use read::{ReadRingConfig, ReadRingProgress, ReadRingStream};
-pub use send_recv::{SendRecvConfig, SendRecvStream};
+pub use credit::{CreditRingConfig, CreditRingDriver, CreditRingStream};
+pub use read::{ReadRingConfig, ReadRingDriver, ReadRingStream};
+pub use send_recv::{SendRecvConfig, SendRecvDriver, SendRecvStream};
 
 use crate::v3::{PostError, RdmaBufMut, RegisteredBuf};
 use crate::{Error, Result};
