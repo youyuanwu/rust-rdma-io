@@ -5,26 +5,10 @@ use rdma_io_tests::require_software_rdma;
 use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for, local_ip, retry_addr_in_use_sync};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
-use std::process::Command;
 
-fn isolated(test: fn()) {
-    if std::env::var_os("RDMA_RSOCKET_TEST_CHILD").is_some() {
-        test();
-        return;
-    }
-    let status = Command::new("timeout")
-        .arg("20s")
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            std::thread::current().name().unwrap(),
-            "--nocapture",
-        ])
-        .env("RDMA_RSOCKET_TEST_CHILD", "1")
-        .status()
-        .unwrap();
-    assert!(status.success(), "rsocket subprocess: {status}");
-}
+#[path = "support/rsocket.rs"]
+mod support;
+use support::isolated;
 
 fn listener() -> RSocketListener {
     retry_addr_in_use_sync("rsocket bind", || Ok(RSocketListener::bind(bind_addr())?)).unwrap()

@@ -24,6 +24,13 @@ use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr};
 use std::ptr;
 
+#[cfg(feature = "tokio")]
+mod driver;
+#[cfg(feature = "tokio")]
+pub use driver::{
+    AsyncRSocketListener, AsyncRSocketStream, RSocketDriver, RSocketDriverMode, RSocketHandle,
+};
+
 fn check(result: i32) -> io::Result<i32> {
     if result < 0 {
         Err(io::Error::last_os_error())
@@ -242,6 +249,9 @@ impl RSocketStream {
     fn transferred(&mut self, count: isize) -> io::Result<usize> {
         if count < 0 {
             let error = io::Error::last_os_error();
+            if let Some(code) = self.terminal_error {
+                return Err(io::Error::from_raw_os_error(code));
+            }
             if !matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted

@@ -7,8 +7,13 @@ repository.workspace = true
 documentation.workspace = true
 description = "Experimental RDMA byte streams over librdmacm rsockets"
 
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio"]
+
 [dependencies]
 rdma-io-sys.workspace = true
 libc.workspace = true
 socket2.workspace = true
 tracing.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt", "sync", "io-util", "macros"] }

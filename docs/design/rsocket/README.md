@@ -1,14 +1,15 @@
 # rsocket: a Rust byte stream over librdmacm
 
-**Status:** Experimental. The [shared bindings](../../../rdma-io-sys/build.rs)
-and [synchronous Rust API](../../../rdma-io-rsocket/src/lib.rs) are implemented.
-The Tokio driver and async adapter are proposed.
+**Status:** Experimental. The [shared bindings](../../../rdma-io-sys/build.rs),
+[synchronous Rust API](../../../rdma-io-rsocket/src/lib.rs) and
+[Tokio driver and streams](../../../rdma-io-rsocket/src/driver.rs) are implemented.
 
 ```sh
 cargo build -p rdma-io-rsocket
+cargo build -p rdma-io-rsocket --no-default-features  # synchronous only
 cargo test -p rdma-io-sys --lib
 # Requires a local software RDMA provider to run the connection tests.
-cargo test -p rdma-io-tests --test rsocket_tests
+cargo test -p rdma-io-tests --test rsocket_tests --test rsocket_async_tests
 ```
 
 The [integration tests](../../../rdma-io-tests/tests/rsocket_tests.rs) passed
@@ -16,6 +17,9 @@ on local RXE with a [C peer](../../../rdma-io-tests/tests/rsocket_peer.c)
 in both roles. They also cover nonblocking I/O, half-close, ring wraparound
 and draining already queued children. The isolated drain test checks open
 descriptor counts before process exit; it does not prove race-free teardown.
+The [Tokio tests](../../../rdma-io-tests/tests/rsocket_async_tests.rs) exercise
+both modes on a current-thread runtime, including multiple connections,
+half-close, idle listener wakeups, cancellation and driver shutdown.
 
 ## Decision
 
@@ -131,9 +135,9 @@ rdma-io (native v3)       rdma-io-rsocket (socket API)
            libibverbs + librdmacm
 ```
 
-`rdma-io-rsocket` owns the safe synchronous API and builds without Tokio.
-The planned default `tokio` feature will add the async adapter and driver
-while keeping a synchronous-only build available. Selecting rsocket is a
+`rdma-io-rsocket` owns the safe synchronous API. The default `tokio` feature
+adds the async adapter and driver. Disable default features for a
+synchronous-only build. Selecting rsocket is a
 dependency choice, not a feature on `rdma-io`.
 
 The **single bindgen invocation** in [rdma-io-sys/build.rs](../../../rdma-io-sys/build.rs)
@@ -173,8 +177,9 @@ memory mappings or an untyped socket-option API.
 |---|---|
 | `RSocketListener` | Bind a `SocketAddr`, listen and accept owned streams. |
 | `RSocketStream` | Connect, query addresses, implement `std::io::Read` and `Write`, and expose explicit shutdown. |
-| Tokio adapter (planned) | Provide async connect, accept, `AsyncRead` and `AsyncWrite` over nonblocking streams. |
-| `RSocketDriver` (planned) | Share one readiness loop across the listeners and streams registered through its handle. |
+| `RSocketHandle` | Connect and bind through the associated driver. |
+| `AsyncRSocketListener` / `AsyncRSocketStream` | Async accept and Tokio `AsyncRead` / `AsyncWrite` over nonblocking streams. |
+| `RSocketDriver` | Share one readiness loop across the listeners and streams registered through its handle. |
 
 ### Handle ownership and I/O
 
@@ -233,6 +238,27 @@ The application explicitly spawns `RSocketDriver::run()`. Choose one
 `RSocketDriverMode` per driver. Both modes share the registration table,
 readiness handling and shutdown protocol.
 
+```rust
+use rdma_io_rsocket::RSocketDriver;
+use tokio::io::AsyncWriteExt;
+
+let (handle, driver) = RSocketDriver::new()?;
+let progress = tokio::spawn(driver.run());
+let result = async {
+    let mut stream = handle.connect(addr).await?;
+    stream.write_all(b"hello").await?;
+    stream.shutdown().await
+}.await;
+handle.shutdown();
+progress.await??;
+result?;
+```
+
+Use `RSocketDriver::with_mode(RSocketDriverMode::BusyPoll)` instead of
+`new()` to opt into busy polling. Servers call `handle.bind(addr).await?`
+and `listener.accept().await?` on a mutable listener. Enable Tokio time
+for the blocking mode's accept timer.
+
 | Mode | Where the loop runs | Wait strategy |
 |---|---|---|
 | `Blocking` (default) | One `tokio::task::spawn_blocking` task per driver | `rpoll(fds, n, -1)` including a control `eventfd` |
@@ -246,13 +272,13 @@ pool thread for its lifetime, even on a current-thread runtime.
 
 ```text
 Tokio async tasks                         Tokio blocking pool
-  enqueue interest or shutdown  ------->  one shared rpoll loop
-  signal eventfd                           drain eventfd and apply commands
+  publish interest or shutdown  ------->  one shared rpoll loop
+  signal eventfd                           drain eventfd and rebuild poll set
   retry nonblocking I/O          <-------  wake ready readers and writers
 ```
 
-Publish commands before signaling the nonblocking `eventfd`. Drain the
-notification and process queued commands before rebuilding the poll set.
+Publish changes in the registry before signaling the nonblocking `eventfd`.
+Drain the notification before rebuilding the poll set.
 The control fd stays registered even when no socket is waiting.
 
 This wakeup path was verified on the [RXE test host](#compatibility-results).
@@ -269,17 +295,18 @@ With a client connecting after 120 ms and no other traffic, `rpoll(-1)`
 reported readiness **5,005 ms and 5,003 ms after connect**. A nominal
 20 ms `rpoll` call also took 104 ms in one run.
 
-While any async accept is pending in `Blocking` mode, the async side of
-`run()` must also drive a 20 ms Tokio timer. Signal the existing `eventfd`
-on each tick and explicitly recheck listeners with `rpoll(..., 0)` before
-parking again. Stop the timer when the last accept completes or is
-cancelled. Periodic `eventfd` writes reduced the measured lag to 17.3 and
+In `Blocking` mode each pending `accept()` owns a 20 ms Tokio timer.
+On expiry it signals the shared `eventfd` so `rpoll` rechecks readiness
+and the task can retry nonblocking `raccept`. Completing or cancelling
+the future drops its timer and unregisters its wait. This ties the timer
+to the operation without a separate timer task. Periodic `eventfd` writes
+in the native probe reduced the measured lag to 17.3 and
 17.4 ms. This is a recheck interval, not a latency guarantee. `BusyPoll`
 already scans listeners and needs no timer.
 
 **BusyPoll.** No blocking-pool thread or control fd is needed for polling.
-Process commands between batches, even under continuous traffic. With no
-pending interests, await the command channel. With a pending read on an
+Rebuild the poll set and yield between scans. With no pending interests,
+await a Tokio `Notify`. With a pending read on an
 idle connection, `yield_now()` lets other tasks run but leaves the driver
 runnable: it can still consume a full CPU. Never call blocking `rpoll`
 on an async worker.
@@ -292,26 +319,30 @@ and returns immediately. The caller supplies the busy loop.
 
 ### Async readiness and teardown
 
-1. Try nonblocking I/O first. On `WouldBlock`, register the current waker
-   and interest, signal the poller and retry before returning `Pending`.
-   Keep independent read and write waiters. Clear satisfied interests so
-   a writable idle socket cannot spin the poller.
+1. Try nonblocking I/O and register the waker on `WouldBlock` under the
+   same per-socket lock used to take a poll snapshot. `rpoll` checks
+   readiness before sleeping. No snapshot can race between the attempt
+   and registration. Keep independent read and write waiters.
 2. Treat readiness as a reason to retry, not a completed operation. For a
    pending connect, check `SO_ERROR` before reporting success. On error or
    hangup, wake both directions and apply the [receive rules](#receive-errors-and-eof).
-3. Keep the socket alive while a poll snapshot references it. Identify
-   registrations by socket generation and direction, not just the integer
-   handle. A failed poller must wake pending operations with an error.
+3. Each snapshot retains the specific socket by `Arc`, preventing handle
+   reuse. Mark it as polling and release its lock before entering `rpoll`.
+   A task that needs the socket meanwhile requests a retry and interrupts
+   the snapshot instead of racing native I/O against `rpoll`. The driver
+   clears the mark and wakes waiters outside the lock. A failed poller
+   stops the driver and wakes pending operations with an error.
 4. Retire the registration before closing. In v50.0,
    [`rshutdown` and `rclose`](https://github.com/linux-rdma/rdma-core/blob/v50.0/librdmacm/rsocket.c#L3480-L3570)
    can wait for sends even on a nonblocking stream. Move blocking teardown
    off both Tokio workers and the shared poller. Explicit shutdown reports
    its result; dropping a future must not abandon ownership or race a close.
 
-Before exposing this adapter, verify concurrent `rpoll` and I/O on the same
-handle, cancellation during connect and shutdown, and poller termination
-with live streams. If concurrent access cannot be justified, serialize
-operations on the owning thread instead.
+`AsyncWrite::poll_shutdown` transfers the stream to a blocking job for
+`SHUT_WR`. The job restores the stream and wakes both directions even if
+the caller cancelled the shutdown future. Final close runs on the blocking
+pool after the last snapshot releases the socket. Joining the driver is
+not a barrier for separate close jobs.
 
 **Cancelled waits.** Give owned connect and accept futures a registration
 guard that unregisters their own wait on drop. Tokio's `AsyncRead` and
@@ -320,10 +351,9 @@ probe, cancelling a pending `read` left the waker stored on the live reader
 with no further calls to `poll_read`.
 
 Keep at most one replaceable waiter per stream direction. Remove it on
-readiness, successful retry, error or stream drop. In `BusyPoll`, give each
-trait waiter a finite scan budget independent of traffic on other sockets.
-When the budget expires, atomically remove that specific waiter and wake
-it once for a retry. A live operation can re-register; an abandoned one
+readiness, successful retry, error or stream drop. In `BusyPoll`, after
+256 scans of a socket without progress, atomically take its waiters and
+wake them once for a retry. A live operation can re-register; an abandoned one
 cannot keep the driver spinning. Never silently expire a waiter or remove
 a newer registration. In `Blocking`, an idle waiter can stay parked until
 an event, replacement or teardown without spinning.
@@ -430,8 +460,7 @@ resource counts while the server is still alive, not after process cleanup.
 
 ### Acceptance checks
 
-Once the adapter lands, build `rdma-io-rsocket` with and without its
-default `tokio` feature.
+Build `rdma-io-rsocket` with and without its default `tokio` feature.
 
 1. Test Rust-to-C and C-to-Rust streams in both roles. Cover short I/O,
    ring wraparound, a slow reader, bidirectional traffic, EOF and reset.

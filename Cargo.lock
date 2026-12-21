@@ -1272,6 +1272,7 @@ dependencies = [
  "libc",
  "rdma-io-sys",
  "socket2",
+ "tokio",
  "tracing",
 ]
 

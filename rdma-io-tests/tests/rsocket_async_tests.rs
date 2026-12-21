@@ -1,0 +1,188 @@
+//! Exercise a shared driver with a single Tokio runtime worker.
+
+#[path = "support/rsocket.rs"]
+mod support;
+
+use rdma_io_rsocket::{RSocketDriver, RSocketDriverMode, RSocketStream};
+use rdma_io_tests::require_software_rdma;
+use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
+use std::io::ErrorKind;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use support::isolated;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{sleep, timeout};
+
+#[tokio::main(flavor = "current_thread")]
+async fn exercise(mode: RSocketDriverMode) {
+    let (handle, driver) = RSocketDriver::with_mode(mode).unwrap();
+    let progress = tokio::spawn(driver.run());
+    let mut listener = handle.bind(bind_addr()).await.unwrap();
+    let addr = connect_addr_for(Some(listener.local_addr()));
+    assert!(
+        timeout(Duration::from_millis(10), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let (mut client, (mut server, peer)) =
+        tokio::try_join!(handle.connect(addr), listener.accept()).unwrap();
+    assert_eq!(client.local_addr(), peer);
+    assert_eq!(client.peer_addr(), server.local_addr());
+
+    let (mut other, (mut sibling, _)) =
+        tokio::try_join!(handle.connect(addr), listener.accept()).unwrap();
+    let pending = tokio::spawn(async move { other.read_u8().await.unwrap() });
+
+    // Leave a stale read waiter on a live stream, then use its other direction.
+    let mut reply = [0; 3];
+    assert!(
+        timeout(Duration::from_millis(10), client.read_exact(&mut reply))
+            .await
+            .is_err()
+    );
+    let payload: Vec<_> = (0..524_301).map(|i| (i % 251) as u8).collect();
+    let mut received = Vec::new();
+    let send = async {
+        client.write_all(&payload).await.unwrap();
+        client.shutdown().await.unwrap();
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ack");
+        assert_eq!(client.read(&mut reply).await.unwrap(), 0);
+    };
+    let receive = async {
+        sleep(Duration::from_millis(10)).await;
+        server.read_to_end(&mut received).await.unwrap();
+        assert!(received == payload);
+        server.write_all(b"ack").await.unwrap();
+        server.shutdown().await.unwrap();
+    };
+    tokio::join!(send, receive);
+    sibling.write_u8(42).await.unwrap();
+    assert_eq!(pending.await.unwrap(), 42);
+
+    // Shutdown must wake an outstanding listener and reject new work.
+    let (result, ()) = tokio::join!(listener.accept(), async {
+        sleep(Duration::from_millis(10)).await;
+        handle.shutdown();
+        handle.shutdown();
+    });
+    assert_eq!(result.err().unwrap().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(
+        handle.connect(addr).await.err().unwrap().kind(),
+        ErrorKind::BrokenPipe
+    );
+    progress.await.unwrap().unwrap();
+}
+
+#[test_log::test]
+fn blocking_streams() {
+    require_software_rdma!();
+    isolated(|| exercise(RSocketDriverMode::Blocking));
+}
+
+#[test_log::test]
+fn busy_poll_streams() {
+    require_software_rdma!();
+    isolated(|| exercise(RSocketDriverMode::BusyPoll));
+}
+
+#[test_log::test]
+fn cancelled_read_lets_busy_driver_park() {
+    require_software_rdma!();
+    isolated(|| {
+        let parks = Arc::new(AtomicUsize::new(0));
+        let observed = parks.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .on_thread_park(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+            })
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (handle, driver) = RSocketDriver::with_mode(RSocketDriverMode::BusyPoll).unwrap();
+            let progress = tokio::spawn(driver.run());
+            let mut listener = handle.bind(bind_addr()).await.unwrap();
+            let addr = connect_addr_for(Some(listener.local_addr()));
+            let (mut client, (mut server, _)) =
+                tokio::try_join!(handle.connect(addr), listener.accept()).unwrap();
+            tokio::select! {
+                biased;
+                _ = client.read_u8() => panic!("unexpected read completion"),
+                _ = std::future::ready(()) => {}
+            }
+            parks.store(0, Ordering::Relaxed);
+            sleep(Duration::from_millis(100)).await;
+            assert!(
+                parks.load(Ordering::Relaxed) > 0,
+                "abandoned waiter kept spinning"
+            );
+            server.write_u8(71).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), 71);
+            handle.shutdown();
+            progress.await.unwrap().unwrap();
+        });
+    });
+}
+
+#[test]
+fn aborting_driver_releases_blocking_pool() {
+    isolated(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (handle, driver) = RSocketDriver::new().unwrap();
+            let progress = tokio::spawn(driver.run());
+            sleep(Duration::from_millis(20)).await;
+            let queued = tokio::task::spawn_blocking(|| ());
+            sleep(Duration::from_millis(10)).await;
+            assert!(!queued.is_finished());
+            progress.abort();
+            assert!(progress.await.unwrap_err().is_cancelled());
+            queued.await.unwrap();
+            assert_eq!(
+                handle.bind(bind_addr()).await.err().unwrap().kind(),
+                ErrorKind::BrokenPipe
+            );
+        });
+    });
+}
+
+#[test_log::test]
+fn delayed_connection_wakes_idle_listener() {
+    require_software_rdma!();
+    isolated(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (handle, driver) = RSocketDriver::new().unwrap();
+                let progress = tokio::spawn(driver.run());
+                let mut listener = handle.bind(bind_addr()).await.unwrap();
+                let addr = connect_addr_for(Some(listener.local_addr()));
+                let connect = async {
+                    sleep(Duration::from_millis(120)).await;
+                    tokio::task::spawn_blocking(move || {
+                        let client = RSocketStream::connect(addr).unwrap();
+                        (client, std::time::Instant::now())
+                    })
+                    .await
+                    .unwrap()
+                };
+                let accept = async {
+                    let (server, _) = listener.accept().await.unwrap();
+                    (server, std::time::Instant::now())
+                };
+                let ((_client, connected), (_server, accepted)) = tokio::join!(connect, accept);
+                assert!(accepted.saturating_duration_since(connected) < Duration::from_millis(250));
+                handle.shutdown();
+                progress.await.unwrap().unwrap();
+            });
+    });
+}
