@@ -242,14 +242,17 @@ def _payload_str(payload: int) -> str:
 def _caption_provenance(recs: Sequence[Record]) -> Dict[str, str]:
     """Pull vCPU / duration / warmup / commit / date from any record's meta."""
     vcpu = duration = warmup = commit = date = None
+    completion = None
     for r in recs:
         m = r.meta
+        completion = completion or r.data.get("completion_mode")
         vcpu = vcpu or m.get("vcpu")
         duration = duration or m.get("duration") or r.data.get("duration_secs")
         warmup = warmup if warmup is not None else m.get("warmup")
         commit = commit or m.get("commit")
         date = date or (m.get("utc") or "")
     return {
+        "completion": f"**completion:** `{completion}` · " if completion else "",
         "vcpu": str(vcpu) if vcpu else "`__`",
         "duration": str(duration) if duration is not None else "`__`",
         "warmup": str(warmup) if warmup is not None else "`__`",
@@ -280,7 +283,7 @@ def render_table_a(
         f"> **SKU:** `________` · **vCPU:** {prov['vcpu']} · "
         f"**scenario:** {_SCENARIO_TITLE.get(scenario, scenario)} · "
         f"**payload:** {_payload_str(payload)} · "
-        f"**connections:** {connection_mult}× vCPU · **in-flight:** {in_flight} · "
+        f"**connections:** {connection_mult}× vCPU · **in-flight:** {in_flight} · {prov['completion']}"
         f"**duration/warmup:** {prov['duration']} s / {prov['warmup']} s · "
         f"**git commit:** {prov['commit']} · **date:** {prov['date']}"
     )
@@ -314,7 +317,7 @@ def render_table_b(
         f"> **SKU:** `________` · **vCPU:** {prov['vcpu']} · "
         f"**scenario:** {_SCENARIO_TITLE.get(scenario, scenario)} · "
         f"**payload:** {_payload_str(payload)} · "
-        f"**transport:** {_display_label(path_label)} · "
+        f"**transport:** {_display_label(path_label)} · {prov['completion']}"
         f"**duration/warmup:** {prov['duration']} s / {prov['warmup']} s · "
         f"**git commit:** {prov['commit']} · **date:** {prov['date']}"
     )
@@ -390,7 +393,7 @@ def _open_loop_caption(recs: Sequence[Record], scenario: str, payload: int, mult
         f"**scenario:** {_SCENARIO_TITLE.get(scenario, scenario)} · "
         f"**payload:** {_payload_str(payload)} · **connections:** {mult}× vCPU · "
         f"**in-flight (capacity):** {inflight} · "
-        f"**load:** open-loop {kind} · "
+        f"**load:** open-loop {kind} · {prov['completion']}"
         f"**duration/warmup:** {prov['duration']} s / {prov['warmup']} s · "
         f"**git commit:** {prov['commit']} · **date:** {prov['date']}"
     )

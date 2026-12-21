@@ -45,9 +45,11 @@ including a credit window of seven. Without `just`, build with
 `cargo build --release -p rdma-io-bench` and run `python3 tests/benchv3/local.py`
 with the same options from the repository root.
 
-`completion_mode=default` selects `fd` on native v3 streams and `blocking`
-on [rsocket](../../docs/design/rsocket/README.md). Both support `busy-poll`;
-`shared-fd` is v3 only. Each selected mode is passed to both endpoints
+Omitting `completion_mode` or selecting `default` uses `shared-fd` on native
+v3 streams and `blocking` on [rsocket](../../docs/design/rsocket/README.md).
+Use `completion_mode=fd` to reproduce dedicated FD runs, or
+`completion_mode=fd,shared-fd` for a local comparison. Both native and
+rsocket echo support `busy-poll`. Each selected mode is passed to both endpoints
 as `--completion-mode` and reported separately. Rsocket is not a v3 API
 and is opt-in for local echo only, not part of the fixed two-host grid.
 CPU/op includes all client threads, including the blocking poller.
@@ -57,8 +59,9 @@ Record any private native library overrides separately; the runner does
 not detect them when matching baselines.
 
 The runner prints the collection path under `build/bench/local-rxe/`. Pass
-`baseline=<previous-collection-directory>` with the same workload and host
-settings to compare throughput and CPU/op against that run. Archived v1/v3
+`baseline=<previous-collection-directory>` with the same workload, completion
+mode and host settings to compare throughput and CPU/op against that run.
+Plans without completion metadata cannot be used as new baselines. Archived v1/v3
 pairs can still be reported, but do not match a new v3-only plan.
 `just bench-report <collection-directory>` regenerates the CSV and Markdown.
 Only validated samples with clean client and server exits enter `results/`;
@@ -145,7 +148,9 @@ its own `--loaded-latency` / `--matched-throughput` / `--rate` board renderers. 
 Defaults for the inventory/playbook/results paths are resolved relative to the repo root, so the
 tool works regardless of the caller's working directory.
 
-The grid axes, path→mode/transport mapping, and the invalid-coordinate rules (no gRPC busy/park;
+The fixed grid runs each native coordinate once with `shared-fd`, not once
+per completion mode. TCP has no RDMA completion mode. The grid axes,
+path→mode/transport mapping, and the invalid-coordinate rules (no gRPC busy/park;
 HTTP/1.1 in-flight=1; 8 KiB → ring message size on ring transports only: 8192 for echo,
 9216 for the framed gRPC / HTTP-1.1 paths) are encoded once in
 `grid.py` from the [scenario matrix](../../docs/benchv3/scenario-matrix.md) — this tool does not

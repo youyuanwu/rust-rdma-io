@@ -109,6 +109,8 @@ impl ReceiveRing {
     }
 
     /// Copy one validated prefix directly into the caller's private buffer.
+    /// Both rings can combine contiguous records in one copy. Each record
+    /// returns capacity only after its last byte is consumed and its RECV reposted.
     /// `copy` must fill the entire destination on success. An error leaves
     /// the cursor and returned capacity unchanged. No data is `WouldBlock`,
     /// not EOF; connection termination is observed separately.
@@ -129,18 +131,35 @@ impl ReceiveRing {
         if capacity == 0 {
             return Ok(0);
         }
-        let record = self
-            .records
-            .get_mut(self.next_read)
-            .ok_or(Error::WouldBlock)?;
-        let n = capacity.min(usize::from(record.remaining));
+        // Bound the work under the stream lock even for a ring full of tiny writes.
+        const MAX_READ_RECORDS: usize = 16;
+        // Padding and an exact wrap both end the contiguous source range.
+        let limit = capacity.min(self.capacity - self.cursor);
+        let mut n = 0;
+        for record in self.records.range(self.next_read..).take(MAX_READ_RECORDS) {
+            if record.remaining == 0 {
+                break;
+            }
+            n += usize::from(record.remaining).min(limit - n);
+            if n == limit {
+                break;
+            }
+        }
+        if n == 0 {
+            return Err(Error::WouldBlock);
+        }
+
         copy(self.cursor, n)?;
-        if n == usize::from(record.remaining) {
+        let mut left = n;
+        while left != 0 {
+            let record = &mut self.records[self.next_read];
+            if left < usize::from(record.remaining) {
+                self.cursor += left;
+                record.remaining -= left as u16;
+                break;
+            }
+            left -= usize::from(record.remaining);
             self.discard_record();
-        } else {
-            // A validated record cannot wrap before its final byte.
-            self.cursor += n;
-            record.remaining -= n as u16;
         }
         Ok(n)
     }

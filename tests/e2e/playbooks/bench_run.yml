@@ -17,15 +17,20 @@
   vars:
     # Allow setup time per connection.
     client_timeout: "{{ (bench_duration | default(10) | int) + (bench_warmup | default(5) | int) + 30 + (bench_connections | default(1) | int) }}"
-    stream_suffix: "{{ '-' ~ bench_completion_mode if bench_completion_mode is defined else '' }}"
+    stream_completion: >-
+      {{ bench_completion_mode | default('shared-fd')
+         if bench_mode | default('rh2') in ['rh1', 'rh2', 'stream-echo']
+         and bench_transport | default('send-recv') in ['send-recv', 'read-ring', 'credit-ring']
+         else '' }}
+    stream_suffix: "{{ '-' ~ stream_completion if stream_completion else '' }}"
     stream_args: >-
       --mode {{ bench_mode | default('rh2') | quote }}
-      {{ '--completion-mode ' ~ (bench_completion_mode | quote) if bench_completion_mode is defined else '' }}
+      {{ '--completion-mode ' ~ (stream_completion | quote) if stream_completion else '' }}
       --transport {{ bench_transport | default('send-recv') | quote }}
       --connections {{ bench_connections | default(1) | quote }}
       --in-flight {{ bench_in_flight | default(1) | quote }}
       --payload {{ bench_payload | default(64) | quote }}
-      --ring-max-msg {{ bench_ring_max_msg | default(1500) | quote }}
+      {{ '--ring-max-msg ' ~ (bench_ring_max_msg | quote) if bench_ring_max_msg is defined else '' }}
       --ring-queue-depth {{ bench_ring_queue_depth | default(0) | quote }}
       --cert ~/certs/cert.pem --key ~/certs/key.pem
   tasks:
@@ -37,11 +42,10 @@
           - bench_require_mw is undefined and bench_mw_fallback is undefined
           - bench_api_version is undefined
 
-    - name: Require a stream for explicit FD selection
+    - name: Validate explicit native stream completion mode
       ansible.builtin.assert:
         that:
-          - bench_mode | default('rh2') in ['rh1', 'rh2', 'stream-echo']
-          - bench_completion_mode in ['fd', 'shared-fd']
+          - stream_completion in ['fd', 'shared-fd'] or (stream_completion == 'busy-poll' and bench_mode | default('rh2') == 'stream-echo')
       when: bench_completion_mode is defined
 
     - name: Stop any existing server
@@ -147,6 +151,12 @@
               - server_stop.rc == 0
               - server_exit.rc | default(-1) == 0
             fail_msg: "Benchmark server failed (rc={{ server_exit.rc | default('unknown') }}). {{ server_stop.stderr | default('See server log.', true) }}"
+
+    - name: Require the requested completion mode before saving native results
+      ansible.builtin.assert:
+        that:
+          - (bench_result.stdout | from_json).completion_mode == stream_completion
+      when: stream_completion | length > 0
 
     - name: Ensure result directory exists
       ansible.builtin.file:

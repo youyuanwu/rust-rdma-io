@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
+use rdma_io::v3::stream::DEFAULT_RING_MAX_MESSAGE_SIZE;
 use rdma_io_bench::common::ServerOpts;
 use rdma_io_bench::streams::{self, PollMode};
 use rdma_io_bench::{echo, grpc, h1};
@@ -15,7 +16,7 @@ struct Args {
     #[arg(long, default_value = "rh2")]
     mode: String,
 
-    /// V3: fd (default), shared-fd. Rsocket: blocking (default). Stream echo also supports busy-poll.
+    /// V3: shared-fd (default), fd. Rsocket: blocking (default). Stream echo also supports busy-poll.
     #[arg(long, value_enum)]
     completion_mode: Option<PollMode>,
 
@@ -44,7 +45,7 @@ struct Args {
     threads: usize,
 
     /// Maximum bytes per ring WRITE. Larger stream writes are fragmented.
-    #[arg(long, default_value_t = 1500)]
+    #[arg(long, default_value_t = DEFAULT_RING_MAX_MESSAGE_SIZE)]
     ring_max_msg: usize,
 
     /// Read-ring pipeline or credit-ring window (0 = automatic). Match both peers.

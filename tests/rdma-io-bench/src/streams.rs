@@ -28,8 +28,8 @@ type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PollMode {
-    #[default]
     Fd,
+    #[default]
     SharedFd,
     Blocking,
     BusyPoll,
@@ -133,7 +133,7 @@ impl PollMode {
         requested.unwrap_or(if transport == "rsocket" {
             Self::Blocking
         } else {
-            Self::Fd
+            Self::default()
         })
     }
 
@@ -184,7 +184,7 @@ impl PollMode {
                 .map(|n| n as u32)
                 .ok_or("shared-fd requires a total CQ depth in 1..=2147483647 per direction")
         };
-        Ok(CompletionMode::SharedFd(QueueDepths {
+        Ok(CompletionMode::SharedFdSized(QueueDepths {
             send: budget(send)?,
             recv: budget(recv)?,
         }))
@@ -771,7 +771,10 @@ mod tests {
     fn echo_wait_modes_are_transport_specific() {
         use PollMode::*;
         assert_eq!(PollMode::resolve("rsocket", None), Blocking);
-        assert_eq!(PollMode::resolve("read-ring", None), Fd);
+        for transport in ["send-recv", "read-ring", "credit-ring"] {
+            assert_eq!(PollMode::resolve(transport, None), SharedFd);
+            assert_eq!(PollMode::resolve(transport, Some(Fd)), Fd);
+        }
         for transport in ["rsocket", "send-recv", "read-ring", "credit-ring"] {
             validate("stream-echo", transport, 1500, 0, Some(BusyPoll)).unwrap();
         }
@@ -815,7 +818,7 @@ mod tests {
                 PollMode::SharedFd
                     .driver_mode(role, transport, 4, depth, queue)
                     .unwrap(),
-                CompletionMode::SharedFd(QueueDepths { send, recv })
+                CompletionMode::SharedFdSized(QueueDepths { send, recv })
             );
         }
     }

@@ -76,7 +76,8 @@ def group_label(r: dict) -> str:
     points for one transport share a line, e.g. 'echo/send-recv'.
     """
     version = f"/{r['api_version']}" if "api_version" in r else ""
-    return f"{r['mode']}/{r.get('transport', '-')}{version}"
+    completion = f"/{r['completion_mode']}" if "completion_mode" in r else ""
+    return f"{r['mode']}/{r.get('transport', '-')}{version}{completion}"
 
 
 # High-contrast palette + matching emoji for the text legend. Index i in a
@@ -109,8 +110,8 @@ def legend(names) -> str:
 
 def results_table(results: list) -> list:
     lines = [
-        "| Mode | Transport | Conns | Threads | In-flight | Payload | Requests | Throughput (req/s) | avg µs | p50 | p95 | p99 | p999 | max | Errors | CPU/op µs | Peak RSS MB |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Mode | Transport | Completion | Conns | Threads | In-flight | Payload | Requests | Throughput (req/s) | avg µs | p50 | p95 | p99 | p999 | max | Errors | CPU/op µs | Peak RSS MB |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
         lat = r["latency_us"]
@@ -119,7 +120,8 @@ def results_table(results: list) -> list:
         rss_kb = r.get("peak_rss_kb")
         rss_str = f"{rss_kb / 1024:.1f}" if rss_kb is not None else "-"
         lines.append(
-            f"| {r['mode']} | {r.get('transport', '-')} {r.get('api_version', '')} | {r['connections']} | "
+            f"| {r['mode']} | {r.get('transport', '-')} {r.get('api_version', '')} | "
+            f"{r.get('completion_mode', '-')} | {r['connections']} | "
             f"{r['threads']} | {r.get('in_flight', 1)} | {r['payload_bytes']} | {r['total_requests']} | "
             f"{r['throughput_rps']:.1f} | {lat['avg']:.1f} | {lat['p50']:.0f} | "
             f"{lat['p95']:.0f} | {lat['p99']:.0f} | {lat['p999']:.0f} | {lat['max']:.0f} | {r['errors']} | "

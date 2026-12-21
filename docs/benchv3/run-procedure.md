@@ -27,6 +27,7 @@ Every grid coordinate maps to this fixed set of tool inputs, whatever launcher a
 |---|---|---|
 | scenario/path | `--mode` (`echo`/`rh2`/`rh1`/`tcp`/`tcp1`) | `bench_mode` |
 | transport | `--transport` (`send-recv`/`read-ring`/`credit-ring`; `tcp` for echo baseline) | `bench_transport` |
+| native v3 completion | `--completion-mode shared-fd` (benchmark default) | `bench_completion_mode` |
 | connections = mult × vCPU | `--connections` | `bench_connections` |
 | threads = vCPU | `--threads` | `bench_threads` |
 | in-flight (echo/gRPC) | `--in-flight` | `bench_in_flight` |
@@ -134,7 +135,7 @@ in each results-table caption.
 ### 8 KiB payload → ring message sizing (required, scenario-dependent)
 
 On the ring transports (`read-ring` / `credit-ring`) the on-wire message is `payload + framing`,
-and a payload larger than `--ring-max-msg` (default **1500 B**) is
+and a payload larger than `--ring-max-msg` (default **4096 B**) is
 **fragmented** (byte-stream). For the **8 KiB** rows the ring message size must be raised on
 **both** peers via the direct playbook (`run_bench.sh` cannot supply it). The size depends on the
 scenario's framing:
@@ -171,8 +172,11 @@ commands](../../tests/e2e/README.md#v3-stream-benchmarks).
 ### Deep in-flight (512) — ring queue sizing
 
 V3 read-ring auto-sizes its in-flight budget from `--in-flight` when
-`--ring-queue-depth` is `0` (the default), so a 512-deep run is sized automatically — no manual
-tuning. Override `--ring-queue-depth` only to deliberately reproduce an over-subscription case.
+`--ring-queue-depth` is `0` (the default). The benchmark reserves the sum
+of the per-connection depths on the shared queues. Check the device's
+`max_cqe` before deep sweeps; a 512-deep read-ring run with 32 connections
+requests 32,832 receive entries. If the device cannot fit the load, record
+the setup failure rather than silently switching completion modes.
 The v3 credit-ring window is capped at seven independently of application depth.
 
 ### High connections (4× vCPU)
@@ -197,12 +201,14 @@ NIC. See [`methodology.md`](../bench/methodology.md#reboot-cadence-and-nic-wedge
 ### Where results land
 
 `bench_run.yml` writes the client JSON to `<bench_out_dir>/bench-<mode>-<transport>-
-<connections>conn-<threads>thr-<in_flight>if.json`. The directory depends on the launcher's
+<connections>conn-<threads>thr-<in_flight>if[-<completion_mode>].json`. Native v3
+streams include the suffix (normally `-shared-fd`); TCP omits it.
+The directory depends on the launcher's
 `bench_out_dir` (the in-repo `run_bench.sh` / raw playbook default is `/tmp`; a matrix wrapper may
 point it elsewhere):
 
 ```
-<bench_out_dir>/bench-<mode>-<transport>-<connections>conn-<threads>thr-<in_flight>if.json
+<bench_out_dir>/bench-<mode>-<transport>-<connections>conn-<threads>thr-<in_flight>if[-<completion_mode>].json
 ```
 
 > **The filename encodes no payload and no date**, so a 64 B then 8 KiB run (or a repeat) at the

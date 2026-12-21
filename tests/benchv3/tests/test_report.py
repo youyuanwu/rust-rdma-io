@@ -275,6 +275,7 @@ class TestReport(unittest.TestCase):
                         report.load_records(self.tmp)
                     selected = report.load_records(self.tmp, run_id="r1")
                     self.assertEqual({r.mode for r in selected}, {mode, "tcp"})
+                    self.assertIn("**completion:** `fd`", report.render_table_a(selected, scenario, 64, 1, 1))
 
     def test_run_id_scoping(self):
         # Two runs at the same coordinate; --run-id keeps them apart.

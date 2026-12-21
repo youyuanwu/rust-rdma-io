@@ -252,6 +252,14 @@ async fn legacy_pipeline_fits_both_queue_directions() {
         let mut data = [0; 41];
         peer.read_exact(&mut data).await.unwrap();
         assert_eq!(data, std::array::from_fn(|i| i as u8));
+        stream.flush().await.unwrap();
+        let payload = [0xab; 4097];
+        let written = stream.write(&payload).await.unwrap();
+        assert_eq!(written, 4096);
+        stream.write_all(&payload[written..]).await.unwrap();
+        let mut received = [0; 4097];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
         stream.close().await.unwrap();
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         peer.close().await.unwrap();

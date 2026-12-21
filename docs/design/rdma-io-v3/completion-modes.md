@@ -12,7 +12,7 @@ application explicitly spawns `driver.run()` on its runtime. The mode
 determines how CQs are created and attached to QPs. It does not change
 result types, buffer ownership, cancellation or backpressure.
 
-| | `Fd` (default) | `SharedFd(QueueDepths)` | `BusyPoll` |
+| | `Fd` (default) | `SharedFd` or `SharedFdSized(QueueDepths)` | `BusyPoll` |
 |---|---|---|---|
 | CQ ownership | Pair per QP | Pair per driver | Pair per driver |
 | Empty CQ | Park on per-QP channel | Park on driver channel | Keep polling in bounded turns |
@@ -21,6 +21,12 @@ result types, buffer ownership, cancellation or backpressure.
 
 ## Sizing shared FD queues
 
+Use `.completion_mode(CompletionMode::SharedFd)` for a shared pair without
+calculating depths. Each direction gets `min(4096, device.max_cqe)` entries.
+The queues do not grow. With 4096 entries per direction, the preset can
+admit 256 local QPs at the default 16 send and 16 receive slots each.
+
+For explicit budgets, use `SharedFdSized` (previously `SharedFd(depths)`).
 For example, to admit eight concurrent QPs with 16 send and 32 receive
 entries each, configure the **sum** of their depths on the driver:
 
@@ -29,7 +35,7 @@ use rdma_io::v3::{CompletionMode, ConnectionOptions, QueueDepths, RdmaDriver, To
 
 let (handle, driver) = RdmaDriver::builder()
     .reactor(TokioReactor)
-    .completion_mode(CompletionMode::SharedFd(QueueDepths {
+    .completion_mode(CompletionMode::SharedFdSized(QueueDepths {
         send: 8 * 16,
         recv: 8 * 32,
     }))
@@ -39,7 +45,7 @@ let options = ConnectionOptions::default().depths(QueueDepths { send: 16, recv: 
 let qp = handle.connect_with(addr, options).await?;
 ```
 
-Build inside the reactor's runtime: `SharedFd` creates both CQs and
+Build inside the reactor's runtime: either shared FD mode creates both CQs and
 registers the channel at build time. Both budgets must be positive and
 fit in `i32`. Provider rounding never increases these limits. Count every
 local QP, including prepared connections and both ends of loopback if
@@ -74,7 +80,7 @@ after processing the batch and the other direction. Ordinary failed WRs
 deliver their status to the owning ticket. Driver drop quarantines unresolved
 QPs and their registrations rather than treating an empty poll as a drain.
 
-**Fd and SharedFd: arm and park.** The [FD backend](../../../rdma-io/src/v3/completion/fd.rs)
+**Dedicated and shared FD: arm and park.** The [FD backend](../../../rdma-io/src/v3/completion/fd.rs)
 uses one private nonblocking completion channel per CQ pair. Each CQ keeps
 the channel alive even if the driver drops before the QP. The
 [reactor adapter](execution.md#fd-readiness-and-runtime-adapters) registers
@@ -87,7 +93,7 @@ and poll again on the next driver turn without requesting notifications.
 After an empty sweep, request a one-shot notification on each CQ that
 has no request outstanding. Immediately sweep both queues again and park
 only if the recheck is empty. While parked, poll only the notifier until
-an event or forced recheck. In `SharedFd` a forced recheck for any attached
+an event or forced recheck. In either shared FD mode a forced recheck for any attached
 QP checks the shared pair, including software flushes after a QP state change.
 
 The channel is shared, but notification requests are per CQ. Consuming an

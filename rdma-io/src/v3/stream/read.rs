@@ -24,11 +24,13 @@ mod tests;
 
 /// Match each outbound pipeline to the peer's inbound pipeline out of band.
 /// The threshold reserves peer bytes in addition to the one-byte gap.
-/// Each pipeline defaults to 43 entries (65,536 / 1,500). Setup requests
+/// Each pipeline defaults to 43 entries independently of WRITE size. Setup requests
 /// one extra send slot for a head READ and two receives for the token and FIN.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadRingConfig {
     pub ring_capacity: usize,
+    /// Maximum payload per outbound WRITE (default 4 KiB). Larger writes
+    /// are split across multiple stream operations.
     pub max_message_size: usize,
     pub min_free_threshold: usize,
     pub send_pipeline: usize,
@@ -39,7 +41,7 @@ impl Default for ReadRingConfig {
     fn default() -> Self {
         Self {
             ring_capacity: 65536,
-            max_message_size: 1500,
+            max_message_size: super::DEFAULT_RING_MAX_MESSAGE_SIZE,
             min_free_threshold: 128,
             send_pipeline: 43,
             recv_pipeline: 43,

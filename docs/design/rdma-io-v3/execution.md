@@ -24,7 +24,7 @@ The driver owns the routes; endpoints keep the control channel open without
 keeping retired QPs alive. Closing the last factory handle cannot invalidate
 active endpoints. Explicit shutdown and abort do not require dropping handles.
 
-Each turn checks one shared CQ pair (`SharedFd` or `BusyPoll`) or each
+Each turn checks one shared CQ pair (`SharedFd`, `SharedFdSized` or `BusyPoll`) or each
 dedicated pair (`Fd`). The task self-wakes and returns `Pending` when
 more work is needed. An idle FD task relies on the notifier and control
 wakers. There is no hidden executor, per-QP task or Tokio-specific yield.
@@ -57,7 +57,7 @@ Reactor selection is independent of [completion mode](completion-modes.md).
 Busy-poll bypasses the reactor for data completions, not for connection
 management (CM) or asynchronous device events.
 
-| Event source | `Fd` and `SharedFd` | `BusyPoll` |
+| Event source | `Fd`, `SharedFd` and `SharedFdSized` | `BusyPoll` |
 |---|---|---|
 | Completion channel | Register fd and wait for CQ notifications | Poll CQs directly; no completion fd |
 | CM event channel | Register fd for connect, accept and disconnect | Same as `Fd` |

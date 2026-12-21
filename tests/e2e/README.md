@@ -107,11 +107,17 @@ just bench-report build/bench/<environment>/<timestamp>
 | `standard` (default) | Three 10 s samples after 3 s warmup, 64 B and 8 KiB, all transports, connections up to 4x workers (16x for HTTP/1.1) |
 | `full` | As standard, up to 8x workers (64x for HTTP/1.1), deeper scenario-specific pipelines |
 
+`bench-collect` uses `shared-fd` for all native v3 streams. Select one
+mode per sweep: `completion_mode=fd` for dedicated queues or
+`completion_mode=busy-poll` with `scenarios=echo` for a separate polling
+experiment. TCP is unchanged. A different mode requires a new collection.
+
 Standard and full sweeps can take hours. Start with a dry run. Workers default
 to the smaller logical CPU count across the pair. Override with `threads`.
-HTTP/1.1 always uses depth 1. Ring sizes default to
-at least 1500 bytes, with 1024 bytes of framing allowance for gRPC and HTTP;
-8 KiB echo uses 8192, framed workloads use 9216. Avoid large fractions of the
+HTTP/1.1 always uses depth 1. The collector sets the ring WRITE limit to
+the larger of the 4096-byte default and the payload plus 1024 bytes for gRPC and HTTP framing
+(no allowance for echo). Override with `ring_max_msg`. At 8 KiB, echo
+uses 8192 and framed workloads use 9216. Avoid large fractions of the
 64 KiB ring: the collector rejects ring sizes over 16384. Smaller sizes
 fragment large byte-stream writes rather than truncating them.
 
@@ -198,7 +204,7 @@ just bench-collect profile=smoke per_load=true transports=send-recv \
     in_flight=8 repeats=3 duration=5 warmup=2
 ```
 
-- V3 uses a routed CM context, one FD completion driver per process and
+- V3 uses a routed CM context, one completion driver per process and
   a supervised handoff per connection, including protocol progress for
   rings. A failed owner, handoff, transport or driver fails the run. The
   client checks for late failures before printing its report. Setup retries
@@ -214,16 +220,19 @@ just bench-collect profile=smoke per_load=true transports=send-recv \
   OpenSSL socket-style flush semantics for writes already posted to the NIC; it
   still delegates shutdown to the underlying v3 stream. `stream-echo` compares ordered
   bytes without TLS. The `echo` mode now requires `transport=tcp`.
-- For v3, `run-bench` passes `completion_mode=fd|shared-fd` to **both** endpoints.
-  `fd` (default) uses one CQ pair per connection; `shared-fd` uses one pair
-  per driver. Both park on notifications. Use multiple connections to measure
-  batching. When invoking the binaries directly, match `--completion-mode`,
+- For v3, `run-bench` passes the same completion mode to **both** endpoints.
+  `shared-fd` (benchmark default) uses one CQ pair per driver. `completion_mode=fd`
+  uses one pair per connection and remains the library default. Both park on
+  notifications. `completion_mode=busy-poll` requires `mode=stream-echo`.
+  When invoking the binaries directly, match `--completion-mode`,
   `--connections`, `--in-flight` and ring settings on both ends. Each shared
   CQ must fit the sum of its per-connection queue depths, including the extra
   READ, token and FIN receive slots for read-ring. See [queue sizing](../../docs/design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues).
-  V3 JSON records the effective `completion_mode`; an explicit selection also
-  appends `-fd` or `-shared-fd` to result and log filenames.
-  `bench-collect` uses dedicated FD.
+  The benchmark sizes both queues for the requested workload rather than
+  using the library's 4096-entry preset. If either queue exceeds device
+  capacity, reduce the load or explicitly select `fd` in a separate run.
+  V3 JSON records the effective `completion_mode`; result and log filenames
+  include the mode suffix even when it was selected by default.
 - The collector's RDMA `echo` scenario always uses `stream-echo`.
   TCP remains a separate baseline. `per_load=true` selects the
   per-load stream report instead of a peak summary.

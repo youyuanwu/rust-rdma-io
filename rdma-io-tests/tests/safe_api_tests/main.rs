@@ -21,11 +21,11 @@ async fn connect_v3(handle: &DriverHandle, addr: SocketAddr) -> rdma_io::Result<
     retry_addr_in_use("v3 connect", || handle.connect(addr)).await
 }
 
-const SHARED_FD: CompletionMode = CompletionMode::SharedFd(QueueDepths {
-    send: 256,
-    recv: 256,
-});
-const V3_MODES: [CompletionMode; 3] = [CompletionMode::Fd, SHARED_FD, CompletionMode::BusyPoll];
+const V3_MODES: [CompletionMode; 3] = [
+    CompletionMode::Fd,
+    CompletionMode::SharedFd,
+    CompletionMode::BusyPoll,
+];
 
 async fn explicit_pair(handle: &DriverHandle) -> (QueuePair, QueuePair) {
     let listener = listen_v3(handle).await;

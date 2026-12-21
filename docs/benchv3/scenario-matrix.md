@@ -55,8 +55,9 @@ stack. See the shared scenario docs: [echo](../bench/scenarios/echo.md) ·
 | **gRPC** | `--mode rh2 --transport <rdma>` | `--mode tcp` | tonic over TLS 1.3 + HTTP/2 + protobuf + hyper |
 | **HTTP/1.1** | `--mode rh1 --transport <rdma>` | `--mode tcp1` | hyper `http1` + TLS, one request in flight per connection |
 
-All RDMA paths use v3 byte streams with dedicated FD queues. Keep archived
-v1 message echo separate from new results; select `--run-id` when needed.
+All RDMA paths use v3 byte streams with shared FD queues. Completion mode
+is not a grid axis. Keep archived dedicated FD runs and v1 message echo
+separate from new results; select `--run-id` when needed.
 
 ### Threads (fixed)
 
@@ -100,7 +101,7 @@ Fixed sizes — message-rate vs bandwidth.
 
 > **8 KiB on the ring transports needs matched message sizing — and the size is
 > scenario-dependent.** For `read-ring` / `credit-ring` the on-wire ring message is
-> `payload + framing`, and a payload larger than `--ring-max-msg` (default 1500 B) is
+> `payload + framing`, and a payload larger than `--ring-max-msg` (default 4096 B) is
 > **fragmented** across writes. So 8 KiB ring runs must raise
 > `--ring-max-msg` on **both** peers:
 >

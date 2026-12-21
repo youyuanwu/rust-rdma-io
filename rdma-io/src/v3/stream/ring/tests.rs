@@ -143,6 +143,112 @@ fn blocked_data_does_not_undo_or_resend_accepted_padding() {
 }
 
 #[test]
+fn read_ring_coalesces_partial_records_only_after_a_successful_copy() {
+    let mut rx = ReceiveRing::read(16).unwrap();
+    let first = rx.on_write(doorbell(4)).unwrap();
+    for word in [0x0004_0004, 0x0008_0005] {
+        let id = rx.on_write(doorbell(word)).unwrap();
+        rx.reposted(id).unwrap();
+    }
+    rx.read_prefix(2, |_, _| Ok(())).unwrap();
+    let failed = rx.read_prefix(8, |offset, n| {
+        assert_eq!((offset, n), (2, 8));
+        Err(Error::ConnectionFault("copy failed"))
+    });
+    assert!(failed.is_err());
+    rx.read_prefix(8, |offset, n| {
+        assert_eq!((offset, n), (2, 8));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rx.credits(), 0);
+    rx.reposted(first).unwrap();
+    assert_eq!(rx.head_bytes(), 8u32.to_ne_bytes());
+    rx.read_prefix(16, |offset, n| {
+        assert_eq!((offset, n), (10, 3));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rx.head_bytes(), 13u32.to_ne_bytes());
+}
+
+#[test]
+fn coalesced_copy_stops_at_padding_or_exact_wrap() {
+    for last in [3, 4] {
+        let mut rx = ReceiveRing::read(16).unwrap();
+        let first = rx.on_write(doorbell(8)).unwrap();
+        rx.reposted(first).unwrap();
+        assert!(rx.discard_record());
+        for word in [0x0008_0004, 0x000c_0000 | last] {
+            let id = rx.on_write(doorbell(word)).unwrap();
+            rx.reposted(id).unwrap();
+        }
+        if last == 3 {
+            let pad = rx.on_write(doorbell(0x000f_0000)).unwrap();
+            rx.reposted(pad).unwrap();
+        }
+        let wrapped = rx.on_write(doorbell(5)).unwrap();
+        rx.reposted(wrapped).unwrap();
+        rx.read_prefix(16, |offset, n| {
+            assert_eq!((offset, n), (8, 4 + last as usize));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rx.head_bytes(), 0u32.to_ne_bytes());
+        rx.read_prefix(16, |offset, n| {
+            assert_eq!((offset, n), (0, 5));
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn read_batch_is_bounded_for_both_rings() {
+    for mut rx in [
+        ReceiveRing::read(32).unwrap(),
+        ReceiveRing::credit(32, 20).unwrap(),
+    ] {
+        for offset in 0..20 {
+            let id = rx.on_write(doorbell((offset << 16) | 1)).unwrap();
+            rx.reposted(id).unwrap();
+        }
+        let n = rx
+            .read_into(&mut [0; 32], |_, dst| {
+                dst.fill(1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(rx.credits(), 16);
+    }
+}
+
+#[test]
+fn coalesced_read_returns_only_complete_contiguous_credits() {
+    let mut rx = ReceiveRing::credit(16, 3).unwrap();
+    let first = rx.on_write(doorbell(3)).unwrap();
+    let second = rx.on_write(doorbell(0x0003_0004)).unwrap();
+    let third = rx.on_write(doorbell(0x0007_0005)).unwrap();
+    rx.reposted(second).unwrap();
+    rx.reposted(third).unwrap();
+    rx.read_prefix(9, |offset, n| {
+        assert_eq!((offset, n), (0, 9));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rx.credits(), 0);
+    rx.reposted(first).unwrap();
+    assert_eq!(rx.credits(), 2);
+    rx.read_prefix(16, |offset, n| {
+        assert_eq!((offset, n), (9, 3));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rx.credits(), 3);
+}
+
+#[test]
 fn copy_out_waits_for_last_byte_and_contiguous_reposts() {
     let mut rx = ReceiveRing::credit(16, 4).unwrap();
     let first = rx.on_write(doorbell(12)).unwrap();
