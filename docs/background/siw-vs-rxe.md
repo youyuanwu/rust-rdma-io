@@ -58,6 +58,10 @@ On siw, disconnecting one side (via `rdma_disconnect`) reliably flushes outstand
 
 siw on loopback (`127.0.0.1` / `siw_lo`) fails `rdma_listen` with `EADDRINUSE`. Use `0.0.0.0` for server bind and the interface IP (e.g., eth0) for client connect. rxe does not have this limitation.
 
+Even with that configuration, unrelated TCP sockets can cause intermittent
+[`EADDRINUSE` during SIW setup](../bugs/siw-port-collisions.md). RXE does not
+bind a TCP socket for each RDMA connection.
+
 ### Performance & Timing
 
 siw (TCP-backed) has higher per-message latency from TCP framing. rxe (UDP-backed) is lower latency but more sensitive to packet loss. On CPU-constrained CI runners, rxe is more likely to expose timing-dependent bugs (spin-poll starvation, completion races).

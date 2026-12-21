@@ -3,7 +3,18 @@
 
 /// Shared test helpers for RDMA integration tests.
 pub mod test_helpers {
+    use rdma_io::{Error, Result};
     use std::net::SocketAddr;
+
+    include!("../../rdma-io/tests/support/port_retry.rs");
+
+    /// Blocking counterpart of [`retry_addr_in_use`] for synchronous CM tests.
+    pub fn retry_addr_in_use_sync<T>(
+        operation: &str,
+        mut setup: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        retry_port!(operation, setup(), delay => std::thread::sleep(delay))
+    }
 
     /// Returns `true` if a software RDMA device (siw or rxe) is present.
     ///
@@ -115,68 +126,37 @@ pub mod test_helpers {
         let port = listener_addr.expect("listener has no local address").port();
         format!("{}:{port}", local_ip()).parse().unwrap()
     }
-
-    /// Returns `true` if the error is an `EADDRINUSE` (errno 98) from verbs.
-    fn is_addr_in_use(err: &rdma_io::Error) -> bool {
-        matches!(err, rdma_io::Error::Verbs(io) if io.raw_os_error() == Some(98))
-    }
-
-    /// SIW releases CM ports asynchronously on both sides of a connection.
-    /// Start a fresh setup attempt each time; never retry application I/O.
-    pub async fn retry_addr_in_use<T, F: Future<Output = rdma_io::Result<T>>>(
-        operation: &str,
-        mut setup: impl FnMut() -> F,
-    ) -> rdma_io::Result<T> {
-        let mut attempt = 1;
-        loop {
-            match setup().await {
-                Err(error) if is_addr_in_use(&error) && attempt < 5 => {
-                    tracing::warn!(operation, attempt, %error, "CM port in use, retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
-                    attempt += 1;
-                }
-                result => return result,
-            }
-        }
-    }
-
-    /// Create a synchronous [`CmId`] client on `ch` and call `resolve_addr`,
-    /// retrying on `EADDRINUSE`.
-    ///
-    /// `rdma_resolve_addr` binds the client's local ephemeral CM port and can
-    /// return `EADDRINUSE` synchronously under siw. A fresh CM ID is created
-    /// per attempt; the caller then drives the resulting events on `ch`.
-    pub fn connect_client_cm_id_with_retry(
-        ch: &rdma_io::cm::EventChannel,
-        connect_addr: &SocketAddr,
-    ) -> rdma_io::cm::CmId {
-        use rdma_io::cm::{CmId, PortSpace};
-        let mut last_err = None;
-        for attempt in 0u64..5 {
-            let id = CmId::new(ch, PortSpace::Tcp).unwrap();
-            match id.resolve_addr(None, connect_addr, 2000) {
-                Ok(()) => return id,
-                Err(e) => {
-                    if is_addr_in_use(&e) && attempt < 4 {
-                        tracing::warn!(
-                            "client resolve_addr attempt {attempt} EADDRINUSE, retrying..."
-                        );
-                        drop(id);
-                        std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
-                        last_err = Some(e);
-                        continue;
-                    }
-                    panic!("client resolve_addr failed: {e}");
-                }
-            }
-        }
-        panic!("client resolve_addr failed after 5 attempts: {last_err:?}");
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_helpers::{enforce_software_rdma_requirement, retry_addr_in_use};
+    use super::test_helpers::{
+        enforce_software_rdma_requirement, retry_addr_in_use, retry_addr_in_use_sync,
+    };
+
+    #[test]
+    fn blocking_port_retry_restarts_setup_after_connect_collision() {
+        let mut attempts = 0;
+        let result = retry_addr_in_use_sync("client connect", || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(std::io::Error::from_raw_os_error(98).into());
+            }
+            Ok(attempts)
+        });
+        assert_eq!(result.unwrap(), 2);
+    }
+
+    #[test]
+    fn blocking_port_retry_preserves_last_collision() {
+        let mut attempts = 0;
+        let result = retry_addr_in_use_sync("client connect", || {
+            attempts += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(98).into())
+        });
+        assert!(matches!(result, Err(rdma_io::Error::Verbs(e)) if e.raw_os_error() == Some(98)));
+        assert_eq!(attempts, 5);
+    }
 
     #[tokio::test]
     async fn port_retry_restarts_setup_only_for_addr_in_use() {

@@ -1140,6 +1140,19 @@ pub(super) mod tests {
     pub(in crate::v3) static CM_REMOVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[cfg(feature = "tokio")]
+    include!("../../tests/support/port_retry.rs");
+
+    #[cfg(feature = "tokio")]
+    pub(in crate::v3) async fn listen_ephemeral(
+        handle: &DriverHandle,
+        ip: std::net::IpAddr,
+    ) -> Listener {
+        retry_addr_in_use("CM listen", || handle.listen(SocketAddr::new(ip, 0)))
+            .await
+            .expect("CM listener bind failed")
+    }
+
+    #[cfg(feature = "tokio")]
     pub(in crate::v3) fn cm_fixture(
         device: &device::Context,
     ) -> (Arc<device::Context>, SocketAddr) {
@@ -1578,7 +1591,8 @@ pub(super) mod tests {
                     .build(ctx.clone())
                     .unwrap();
                 let progress = tokio::spawn(driver.run());
-                let listener = handle.listen("0.0.0.0:0".parse().unwrap()).await.unwrap();
+                let listener =
+                    listen_ephemeral(&handle, std::net::Ipv4Addr::UNSPECIFIED.into()).await;
                 assert_ne!(listener.local_addr().port(), 0);
                 let mut cancelled = Box::pin(listener.accept());
                 assert!(cancelled.as_mut().now_or_never().is_none());

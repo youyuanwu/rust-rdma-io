@@ -1,5 +1,16 @@
 use super::*;
-use rdma_io::v3::stream::{SendRecvConfig, SendRecvStream};
+use rdma_io::v3::stream::{SendRecvConfig, SendRecvDriver, SendRecvStream};
+
+async fn connect_stream(
+    handle: &DriverHandle,
+    addr: SocketAddr,
+    config: SendRecvConfig,
+) -> rdma_io::Result<(SendRecvStream, SendRecvDriver)> {
+    retry_addr_in_use("v3 stream connect", || {
+        SendRecvStream::connect(handle, addr, config)
+    })
+    .await
+}
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_abort_handle_survives_release_without_retaining_the_stream() {
@@ -10,7 +21,7 @@ async fn safe_v3_abort_handle_survives_release_without_retaining_the_stream() {
         let addr = connect_addr_for(Some(listener.local_addr()));
         for released in [false, true] {
             let ((mut client, connection), (mut server, server_driver)) = tokio::try_join!(
-                SendRecvStream::connect(&handle, addr, SendRecvConfig::default()),
+                connect_stream(&handle, addr, SendRecvConfig::default()),
                 SendRecvStream::accept(&listener, SendRecvConfig::default()),
             )
             .unwrap();
@@ -57,7 +68,7 @@ async fn safe_v3_release_recycles_partial_and_subsequent_receives() {
         };
         for connector_first in [true, false] {
             let (a, b) = tokio::try_join!(
-                SendRecvStream::connect(&handle, addr, config),
+                connect_stream(&handle, addr, config),
                 SendRecvStream::accept(&listener, config),
             )
             .unwrap();
@@ -108,13 +119,8 @@ async fn safe_v3_stream_plain_send_wire_and_cancellation() {
                 ..pool
             },
         };
-        let ((mut stream, connection), peer) = tokio::try_join!(
-            retry_addr_in_use("v3 stream connect", || SendRecvStream::connect(
-                &handle, addr, config
-            )),
-            listener.accept()
-        )
-        .unwrap();
+        let ((mut stream, connection), peer) =
+            tokio::try_join!(connect_stream(&handle, addr, config), listener.accept()).unwrap();
 
         let mut byte = [0];
         assert!(stream.read(&mut byte).now_or_never().is_none());
@@ -204,9 +210,7 @@ async fn safe_v3_stream_bidirectional_backpressure() {
             },
         };
         let ((client, cd), (server, sd)) = tokio::try_join!(
-            retry_addr_in_use("v3 stream connect", || SendRecvStream::connect(
-                &handle, addr, config
-            )),
+            connect_stream(&handle, addr, config),
             SendRecvStream::accept(&listener, config),
         )
         .unwrap();
@@ -259,7 +263,7 @@ async fn safe_v3_takeover_preserves_partial_data_while_reader_reposts() {
         config.recv.buffer_count = 64;
         for connector_reads in [false, true] {
             let (client, server) = tokio::try_join!(
-                SendRecvStream::connect(&handle, addr, config),
+                connect_stream(&handle, addr, config),
                 SendRecvStream::accept(&listener, config),
             )
             .unwrap();
@@ -337,7 +341,7 @@ async fn safe_v3_stream_half_close_and_read_after_retirement_with_independent_dr
             };
             for connector_first in [true, false] {
                 let ((mut a, ad), (mut b, bd)) = tokio::try_join!(
-                    SendRecvStream::connect(&client, addr, config),
+                    connect_stream(&client, addr, config),
                     SendRecvStream::accept(&listener, config),
                 )
                 .unwrap();
@@ -391,7 +395,7 @@ async fn safe_v3_stream_rejects_missing_fin_and_invalid_trailing_messages() {
         let addr = connect_addr_for(Some(listener.local_addr()));
         for messages in [&[][..], &[0][..], &[0, 0][..], &[0, 3][..], &[0, 2, 2][..]] {
             let ((mut stream, mut connection), peer) = tokio::try_join!(
-                SendRecvStream::connect(&handle, addr, SendRecvConfig::default()),
+                connect_stream(&handle, addr, SendRecvConfig::default()),
                 listener.accept()
             )
             .unwrap();
@@ -442,13 +446,8 @@ async fn safe_v3_stream_receiver_not_ready() {
         let addr = connect_addr_for(Some(listener.local_addr()));
         let mut config = SendRecvConfig::for_depth(23).unwrap();
         config.send.buffer_size = 1;
-        let ((mut stream, connection), peer) = tokio::try_join!(
-            retry_addr_in_use("v3 stream connect", || SendRecvStream::connect(
-                &handle, addr, config
-            )),
-            listener.accept(),
-        )
-        .unwrap();
+        let ((mut stream, connection), peer) =
+            tokio::try_join!(connect_stream(&handle, addr, config), listener.accept(),).unwrap();
         // The whole pool must fit, even above the default 16-entry QP.
         // No peer receives exist yet, so only a real completion frees a slot.
         stream
@@ -494,17 +493,14 @@ async fn safe_v3_stream_setup_and_abort() {
             Err(rdma_io::Error::InvalidArg(_))
         ));
         let config = SendRecvConfig::default();
-        let ((mut abandoned, connection), peer) = tokio::try_join!(
-            SendRecvStream::connect(&handle, addr, config),
-            listener.accept(),
-        )
-        .unwrap();
+        let ((mut abandoned, connection), peer) =
+            tokio::try_join!(connect_stream(&handle, addr, config), listener.accept(),).unwrap();
         drop(connection);
         assert!(abandoned.read(&mut [0]).await.is_err());
         assert!(abandoned.write(b"x").await.is_err());
         peer.retired().await.unwrap();
         let ((mut client, cd), (mut server, sd)) = tokio::try_join!(
-            SendRecvStream::connect(&handle, addr, config),
+            connect_stream(&handle, addr, config),
             SendRecvStream::accept(&listener, config),
         )
         .unwrap();
