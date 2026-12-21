@@ -278,8 +278,11 @@ Tokio async tasks                         Tokio blocking pool
 ```
 
 Publish changes in the registry before signaling the nonblocking `eventfd`.
-Drain the notification before rebuilding the poll set.
-The control fd stays registered even when no socket is waiting.
+The first change sets a shared flag and writes the fd. Other changes while
+the flag is set share that wakeup. The poller drains the fd, then clears the
+flag **before** rebuilding the snapshot. Earlier changes are included in the
+next scan; later changes can signal again. The control fd stays registered
+even when no socket is waiting.
 
 This wakeup path was verified on the [RXE test host](#compatibility-results).
 With an idle rsocket listener and an ordinary Linux `eventfd` in the same
@@ -430,9 +433,9 @@ Compared with blocking `rpoll`, busy `rpoll` reduced mean RTT by **51% at
 64 B** and **20% at 4 KiB**, but occupied a CPU even while waiting for data.
 The bulk results overlapped across runs. Direct retries and busy `rpoll`
 had similar single-connection latency. This test had no separate reactor
-thread, Tokio scheduling or v3 baseline. The comparison below includes
-those costs for one connection. Scaling with many waiting sockets remains
-unmeasured.
+thread, Tokio scheduling or v3 baseline. The comparisons below include
+those costs for [one connection](#tokio-stream-echo-vs-v3) and
+[multiple connections](#connection-scaling-and-blocking-overhead).
 
 ## Tokio stream echo vs v3
 
@@ -476,6 +479,65 @@ the cost of waking the blocking thread from protocol or scheduling costs.
 cargo build --release -p rdma-io-bench
 python3 tests/benchv3/local.py device=rxe0 transport=send-recv,read-ring,credit-ring,rsocket completion_mode=default,busy-poll payload=64 in_flight=1,4 connections=1 repeats=3 warmup=1 duration=2
 python3 tests/benchv3/local.py device=rxe0 transport=send-recv,read-ring,credit-ring,rsocket completion_mode=default,busy-poll payload=8192 in_flight=4 connections=1 repeats=3 warmup=1 duration=2
+```
+
+### Connection scaling and blocking overhead
+
+**Library compatibility matters.** On Ubuntu's `librdmacm1t64`
+`50.0-2ubuntu0.2`, the first four-connection blocking rsocket client
+completed without errors, but the server missed the 10-second shutdown
+deadline. The runner rejected the collection. That version predates upstream
+fixes for [growing the CM service poll set](https://github.com/linux-rdma/rdma-core/commit/24061f015)
+and [refreshing events after service changes](https://github.com/linux-rdma/rdma-core/commit/0b10cda9a).
+The timing alone does not identify which change fixed the stall.
+
+For this series only, both release binaries loaded **upstream librdmacm
+66.0** from a private directory. `libibverbs` and RXE remained the Ubuntu
+versions. Do not compare these numbers directly to the v50 series above.
+Same host, pinning, single Tokio worker per endpoint, 64 B echoes, one
+second warmup, two seconds measured and three repeats. Depth was four
+**per connection**, so the total outstanding limit grew from 4 to 16 to
+64. This is a scaling test, not a fixed-total-load comparison.
+
+Cells are **requests/s; p99 us; client CPU us/request**, medians across
+repeats. The baseline (`1c50266`) and rsocket rerun (`8ffd5b5`) completed
+all 54 samples without workload errors or RXE RNR, retry or out-of-sequence
+counter increments.
+
+| Transport and wait mode | 1 connection | 4 connections | 16 connections |
+|---|---:|---:|---:|
+| v3 SEND/RECV FD | 75,830.5; 92; 9.825 | 161,487; 224; 6.038 | 188,934.5; 804; 5.213 |
+| rsocket blocking, before | 40,647; 139; 17.221 | 112,457.5; 267; 8.225 | 143,774.5; 669; 6.927 |
+| rsocket blocking, coalesced | 39,521.5; 135; 18.091 | 119,522; 251; 7.900 | 152,990.5; 632; 6.524 |
+| v3 SEND/RECV busy-poll | 134,775; 48; 7.420 | 231,183; 161; 4.261 | 238,358.5; 665; 4.174 |
+| rsocket busy-poll, before | 137,554; 51; 7.234 | 299,507; 128; 3.289 | 329,351; 516; 3.001 |
+| rsocket busy-poll, rerun | 143,390; 49; 6.974 | 293,137.5; 158; 3.351 | 318,151; 628; 3.065 |
+
+- Coalescing raised median blocking throughput by 6.3% and 6.4% at four
+  and sixteen connections. The single-connection median fell 2.8%. The
+  unchanged busy path varied by up to 4.2% between runs, so small changes
+  are not conclusive.
+- In separate two-second `/proc` samples at sixteen connections, client
+  worker writes fell from about 181k/s to 161k/s despite higher throughput.
+  These counts include all writes, not just `eventfd`. The poller still
+  consumed about 0.44 CPU cores. Blocking rsocket remained 19% behind v3
+  FD in throughput; busy rsocket was 33.5% ahead of v3 busy polling but
+  used 22.6 vs 12.9 MiB peak client RSS.
+- Shortening the private native `polling_time` from 10 to 0 us improved
+  one-connection blocking throughput but reduced it at sixteen. Bypassing
+  `rpoll` when only the control fd remained also raised sixteen-connection
+  p99 from 669 to 838 us. Neither change was retained.
+
+To reproduce, configure the [v66.0 release](https://github.com/linux-rdma/rdma-core/releases/tag/v66.0)
+with CMake `-DIN_PLACE=1 -DNO_MAN_PAGES=1 -DNO_PYVERBS=1 -DCMAKE_BUILD_TYPE=Release`
+and build the `rdmacm` target. Put **only** a symlink to the built
+`lib/librdmacm.so.1` in a private directory. Set `CM_DIR` to that directory
+and verify with `ldd` that both endpoints still use system `libibverbs`.
+Leave the native polling window at its default.
+
+```sh
+cargo build --release -p rdma-io-bench
+LD_LIBRARY_PATH="$CM_DIR" python3 tests/benchv3/local.py device=rxe0 transport=send-recv,rsocket completion_mode=default,busy-poll payload=64 in_flight=4 connections=1,4,16 repeats=3 warmup=1 duration=2
 ```
 
 ## Validation and adoption

@@ -1,5 +1,8 @@
 //! Experimental byte streams for peers using librdmacm's rsocket protocol.
 //! These are not TCP sockets and do not interoperate with the native v3 streams.
+//! For multiple connections, use a recent librdmacm. Server shutdown stalled
+//! with four connections on Ubuntu's 50.0-2ubuntu0.2; upstream 66.0 completed
+//! the same RXE test. Listener teardown still has [backlog limitations](RSocketListener).
 //!
 //! ```no_run
 //! use rdma_io_rsocket::RSocketStream;

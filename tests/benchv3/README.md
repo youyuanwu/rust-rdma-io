@@ -51,6 +51,10 @@ on [rsocket](../../docs/design/rsocket/README.md). Both support `busy-poll`;
 as `--completion-mode` and reported separately. Rsocket is not a v3 API
 and is opt-in for local echo only, not part of the fixed two-host grid.
 CPU/op includes all client threads, including the blocking poller.
+For multi-connection rsocket runs, check the [librdmacm version and
+shutdown caveat](../../docs/design/rsocket/README.md#connection-scaling-and-blocking-overhead).
+Record any private native library overrides separately; the runner does
+not detect them when matching baselines.
 
 The runner prints the collection path under `build/bench/local-rxe/`. Pass
 `baseline=<previous-collection-directory>` with the same workload and host
