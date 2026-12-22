@@ -1,4 +1,4 @@
-"""Unit tests for the bench v3 report generator (report.py).
+"""Unit tests for fixed-grid table formatting and archived records.
 
 Feeds hand-written sample result JSON (+ meta sidecars) through the renderers
 and asserts table headers are verbatim, rows land on the right template rows via
@@ -16,7 +16,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(_HERE))
 
 import grid  # noqa: E402
-import report  # noqa: E402
+import fixed_tables as report  # noqa: E402
 
 
 def _result(mode, transport, connections, threads, in_flight, payload,
@@ -210,11 +210,6 @@ class TestReport(unittest.TestCase):
         self.assertIn("## echo", out)
         self.assertIn("## gRPC", out)
 
-    def test_cli_all_without_scenario_exit_zero(self):
-        self._seed_echo_coordinate(payload=64, in_flight=1, mult=1)
-        rc = report.main(["--results-dir", self.tmp, "--all", "--payload", "64"])
-        self.assertEqual(rc, 0)
-
     def test_grid_mapping_authoritative_over_stale_sidecar(self):
         # Result is echo-busy/read-ring but the sidecar lies (path_label=send-recv).
         # The grid inverse map must win, placing it on the busy-poll row.
@@ -336,22 +331,23 @@ class TestReport(unittest.TestCase):
         cr = [ln for ln in out.splitlines() if ln.startswith("| `credit-ring`")][0]
         self.assertIn("`n/a`", cr)
 
-    def test_cli_loaded_latency_exit_zero(self):
-        self._write_open_loop("ll", "send-recv", "echo", 100000, 99000.0)
-        rc = report.main([
-            "--results-dir", self.tmp, "--loaded-latency",
-            "--scenario", "echo", "--payload", "64", "--rate", "100000",
-        ])
-        self.assertEqual(rc, 0)
-
-    def test_cli_matched_throughput_rejects_multiple_rates(self):
-        rc = report.main([
-            "--results-dir", self.tmp, "--matched-throughput",
-            "--scenario", "echo", "--payload", "64",
-            "--rate", "100000", "--rate", "200000",
-        ])
-        self.assertEqual(rc, 2)
-
+    def test_matched_cpu_requires_achieved_rate_within_five_percent(self):
+        for target, achieved, label in [(100000, 94999, "unsustained"), (100000, 95000, None),
+                                        (100000, 105000, None), (100000, 105001, "above target"),
+                                        (1, 0.95, None), (1, 1.05, None)]:
+            with self.subTest(achieved=achieved):
+                self._write_open_loop("mt", "send-recv", "echo", target, achieved)
+                records = report.load_records(self.tmp)
+                table = report.render_matched_throughput(records, "echo", 64, 1, target)
+                row = next(line for line in table.splitlines() if line.startswith("| `send-recv`"))
+                self.assertIn(f"| {target} | {achieved}", row)
+                if label:
+                    self.assertIn(f"**{label}**", row)
+                    self.assertIn("| `n/a` | `n/a` | 0 |", row)
+                    loaded = report.render_loaded_latency(records, "echo", 64, 1, [target])
+                    self.assertIn("| 5.00 | 0.10 | 0 |", loaded)
+                else:
+                    self.assertIn("| 5.00 | 0.10 | 0 |", row)
 
 if __name__ == "__main__":
     unittest.main()

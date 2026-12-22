@@ -124,7 +124,8 @@ SKUs.
 For the [loaded-latency and matched-throughput scenarios](scenario-matrix.md#offered-load-scenarios-open-loop)
 (echo / HTTP-1.1 only), the swept axis is the **target request rate** and both boards share one
 shape. Every row reports the **target** vs the **achieved** rate and the full latency distribution;
-`report.py --loaded-latency` / `--matched-throughput` emit these verbatim.
+`just bench collect --profile fixed --scenario echo --rate 10000,20000`
+emits the loaded-latency table. Supply one rate for matched throughput.
 
 > **SKU:** `________` · **vCPU:** `__` · **scenario:** `echo` · **payload:** 64 B ·
 > **connections:** 1× vCPU · **load:** open-loop loaded-latency ·
@@ -151,8 +152,8 @@ shape. Every row reports the **target** vs the **achieved** rate and the full la
 
 > An **achieved** rate within ±5% of **target** is a valid sub-saturation point; a larger shortfall
 > is a saturation signal (record it, don't discard the row). A cell a transport could not run is
-> `n/a`. The matched-throughput headline is **cores / CPU-per-op at equal delivered load**, not
-> throughput.
+> `n/a`. Matched-throughput tables flag rates outside the tolerance and show `n/a` for cores and
+> CPU/op on those rows. The headline is **cores / CPU-per-op at equal delivered load**, not throughput.
 
 ---
 
@@ -176,11 +177,7 @@ Every table cell traces back to one client-side JSON result. To re-run a cell, r
 fixed axes + commit and re-issue the matching command per the [run-procedure](run-procedure.md),
 pinned to the recorded `git commit`.
 
-> **Filename collision warning.** The orchestration writes results to
-> `<bench_out_dir>/bench-<mode>-<transport>-<connections>conn-<threads>thr-<in_flight>if[-<completion_mode>].json`
-> (native v3 streams include the completion suffix; TCP omits it)
-> (the directory depends on the launcher — see the [run-procedure](run-procedure.md#launchers-pluggable)).
-> The name encodes **no payload and no date**, so a 64 B run followed by an 8 KiB run at the same
-> coordinate (or a repeat) **overwrites** the previous file. Fill the cell immediately, or set a
-> per-payload/per-run `bench_out_dir` (or rename the file to include payload + date + commit)
-> before the next run.
+The [CLI](../../tests/benchv3/README.md) assigns each run a new directory.
+Find the coordinate in `plan.json` and look up its zero-based point index
+and one-based repeat in `results/` or `summary.csv`. The fixed profile
+records one measurement per coordinate.

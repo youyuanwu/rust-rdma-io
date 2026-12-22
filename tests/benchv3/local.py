@@ -1,20 +1,18 @@
 """Run v3 and rsocket stream echo on one Linux host using RXE."""
 
-import argparse
 import json
 import math
 import os
 import re
-import shlex
 import statistics
 import subprocess
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import collect
-from collection_report import read_sample, report
+import grid
+from report import read_plan, read_sample
 
 
 def query(*args):
@@ -26,7 +24,7 @@ def environment(device):
              if link["ifname"].startswith("rxe") and link.get("state") == "ACTIVE"
              and (device is None or link["ifname"] == device)]
     if len(links) != 1:
-        raise ValueError("expected one active RXE link; select one with device=rxe0")
+        raise ValueError("expected one active RXE link; select one with --device rxe0")
     link = links[0]
     netdev = link["netdev"]
     addresses = query("ip", "-j", "-4", "addr", "show", "dev", netdev, "scope", "global")
@@ -39,7 +37,7 @@ def environment(device):
         siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
         cores.setdefault(siblings.read_text().strip(), cpu)
     if len(cores) < 2:
-        raise ValueError("bench-local needs two physical cores in the allowed CPU set")
+        raise ValueError("local RXE needs two physical cores in the allowed CPU set")
     server, client = list(cores.values())[-2:]
     return dict(link=f"{link['ifname']}/{link['port']}", netdev=netdev, ip=ips[0],
                 server_cpu=server, client_cpu=client)
@@ -62,25 +60,15 @@ def plan(options):
         raise ValueError(f"unknown local options: {unknown}")
     defaults = dict(profile="smoke", scenarios="echo", transports=transport, per_load=True,
                     threads=1, connections=1, in_flight=4, repeats=3, duration=5, warmup=2)
-    cfg = collect.settings({**defaults, **options}, local=True)
+    cfg = collect.settings({**defaults, **options})
     if "tcp" in cfg["transports"]:
-        raise ValueError("bench-local requires an RDMA transport")
-    points = list(collect.plan(cfg, {"local": dict(vcpus=1, cores=1)}))
+        raise ValueError("local RXE requires an RDMA transport")
     if not isinstance(modes, list):
         modes = str(modes).split(",")
     if not modes:
         raise ValueError("empty completion_mode")
     cfg["completion_mode"] = modes
-    expanded = []
-    for point in points:
-        supported = ("blocking", "busy-poll") if point["transport"] == "rsocket" else (
-            "fd", "shared-fd", "busy-poll")
-        default = "blocking" if point["transport"] == "rsocket" else point["completion_mode"]
-        selected = [default if m == "default" else m for m in modes]
-        if not all(m in supported for m in selected):
-            raise ValueError(f"invalid completion_mode for {point['transport']}: {modes}")
-        expanded.extend(dict(point, completion_mode=m) for m in dict.fromkeys(selected))
-    return cfg, expanded
+    return cfg, list(collect.plan(cfg, {"local": dict(vcpus=1, cores=1)}))
 
 
 def listening(server, log, ip):
@@ -97,15 +85,11 @@ def listening(server, log, ip):
     raise RuntimeError(f"server exited {server.returncode} during startup: {log}")
 
 
-def attempt(binaries, env, point, directory, name):
-    common = []
-    for key in ("mode", "transport", "completion_mode", "threads", "connections", "in_flight", "payload",
-                "ring_max_msg", "ring_queue_depth"):
-        if key in point:
-            common.extend(["--" + key.replace("_", "-"), str(point[key])])
-    log = directory / "logs" / f"{name}-server.log"
-    client_log = log.with_name(f"{name}-client.log")
-    raw = log.with_name(f"{name}-client.json")
+def attempt(binaries, env, point, directory):
+    common = grid.endpoint_args(point)
+    log = directory / "server.log"
+    client_log = directory / "client.log"
+    raw = directory / "bench-local.json"
     before = counters(env["link"])
     with log.open("w") as stderr:
         server = subprocess.Popen(["taskset", "-c", str(env["server_cpu"]),
@@ -116,10 +100,9 @@ def attempt(binaries, env, point, directory, name):
             with raw.open("w") as output, client_log.open("w") as errors:
                 subprocess.run(["taskset", "-c", str(env["client_cpu"]),
                                 binaries / "rdma-bench-client", "--connect", addr, *common,
-                                "--report", "json",
-                                "--warmup", str(point["warmup"]), "--duration", str(point["duration"])],
+                                *grid.client_args(point)],
                                stdout=output, stderr=errors, check=True,
-                               timeout=point["warmup"] + point["duration"] + 30 + point["connections"])
+                               timeout=grid.client_timeout(point))
             if server.poll() is not None:
                 raise RuntimeError(f"server exited early ({server.returncode}): {log}")
         finally:
@@ -139,14 +122,15 @@ def attempt(binaries, env, point, directory, name):
     after = counters(env["link"])
     delta = {key: after[key] - before[key] for key in before}
     if min(delta.values()) < 0:
-        raise RuntimeError(f"{env['link']} counters reset during {name}")
+        raise RuntimeError(f"{env['link']} counters reset during measurement")
     data["rxe"] = delta
-    collect.save(directory / "results" / f"{name}.json", data)
+    collect.save(raw, data)
     print(f"  {data['throughput_rps']:,.1f} req/s, max {data['latency_us']['max']} us, {delta}")
+    return 0
 
 
 def baseline_metrics(directory, env, points):
-    config = json.loads((directory / "config.json").read_text())
+    config = read_plan(directory)
     status = json.loads((directory / "status.json").read_text())
     if (status.get("skipped") != [] or config["points"] != points or
             json.loads((directory / "environment.json").read_text()) != env):
@@ -161,48 +145,27 @@ def baseline_metrics(directory, env, points):
     return metrics
 
 
-def run(args):
-    options = collect.options(args.options)
-    device = options.pop("device", None)
-    baseline = options.pop("baseline", None)
+def run(args, options):
     cfg, points = plan(options)
-    env = environment(device)
-    metadata = query("cargo", "metadata", "--no-deps", "--format-version", "1")
+    cfg.update(runner="local", save_logs=True)
+    if args.dry_run:
+        return collect.preview(cfg, points)
+    env = environment(args.device)
+    subprocess.run(["cargo", "build", "--release", "-p", "rdma-io-bench"], cwd=collect.ROOT, check=True)
+    metadata = query("cargo", "metadata", "--manifest-path", collect.ROOT / "Cargo.toml",
+                     "--no-deps", "--format-version", "1")
     binaries = Path(metadata["target_directory"]) / "release"
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    if subprocess.check_output(["git", "status", "--porcelain"]):
+    commit = subprocess.check_output(["git", "-C", collect.ROOT, "rev-parse", "HEAD"], text=True).strip()
+    if subprocess.check_output(["git", "-C", collect.ROOT, "status", "--porcelain"]):
         commit += "-dirty"
     now = datetime.now(timezone.utc)
     directory = args.output.resolve() / "local-rxe" / now.strftime("%Y%m%dT%H%M%S.%fZ")
-    config = dict(settings=cfg, points=points, commit=commit, date=now.date().isoformat(),
-                  command=shlex.join(["just", "bench-local", *args.options]))
-    if baseline:
-        config["baseline"] = baseline_metrics(Path(baseline), env, points)
-    (directory / "results").mkdir(parents=True)
-    (directory / "logs").mkdir()
-    collect.save(directory / "environment.json", env)
-    collect.save(directory / "config.json", config)
-    print(f"Collection: {directory}\n{env}", flush=True)
-    name = "startup"
-    try:
-        for index, point in enumerate(points):
-            for repeat in range(1, cfg["repeats"] + 1):
-                name = f"{index:05d}-{repeat}"
-                print(f"{name}: {point}", flush=True)
-                attempt(binaries, env, point, directory, name)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
-        collect.save(directory / "status.json", {"error": f"{name}: {str(exc) or 'interrupted'}"})
-        raise
-    collect.save(directory / "status.json", {"skipped": []})
-    report(directory)
+    config = dict(settings=cfg, points=points, commit=commit, date=now.date().isoformat(), command=args.command)
+    if args.baseline:
+        config["baseline"] = baseline_metrics(args.baseline, env, points)
+
+    def measure(point, tmp):
+        return attempt(binaries, env, point, tmp)
+
+    collect.execute(directory, config, env, lambda: measure)
     print((directory / "report.md").read_text())
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("build/bench"))
-    parser.add_argument("options", nargs="*", metavar="key=value")
-    try:
-        run(parser.parse_args())
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        sys.exit(f"error: {exc}")

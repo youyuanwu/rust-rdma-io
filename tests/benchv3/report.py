@@ -1,573 +1,342 @@
-#!/usr/bin/env python3
-"""Bench v3 report generator — collected result JSON -> paste-ready v3 tables.
+"""Validate samples and generate one CSV and Markdown report per collection."""
 
-Reads the identity-named ``bench-*.json`` result files produced by
-``run_matrix.py`` (and their ``.meta.json`` provenance sidecars) and emits the
-Table A / Table B Markdown defined in ``docs/benchv3/results-template.md``,
-ready to paste into a curated results doc. Derived metrics (`cores`, `Gbps`) are
-computed from the result fields; missing optional fields and absent coordinates
-degrade to blank / ``n/a`` rather than failing.
-
-Examples:
-    # One Table A for a coordinate:
-    python3 tests/benchv3/report.py --results-dir tests/benchv3/results \
-        --table a --scenario echo --payload 64 --connections-mult 1 --in-flight 64
-
-    # A full board (every Table A + Table B) for a scenario+payload:
-    python3 tests/benchv3/report.py --results-dir tests/benchv3/results \
-        --all --scenario echo --payload 64
-"""
-
-from __future__ import annotations
-
-import argparse
-import glob
+import csv
 import json
-import os
-import sys
-from typing import Dict, List, Optional, Sequence, Tuple
+import math
+import statistics
+from collections import defaultdict
+from pathlib import Path
 
 import grid
-
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DEFAULT_RESULTS_DIR = os.path.join(_REPO_ROOT, "tests/benchv3/results")
-
-# --- Verbatim table headers (docs/benchv3/results-template.md) ---------------
-
-TABLE_A_HEADER_64 = (
-    "| Transport path | Throughput (req/s) | p50 (µs) | p95 (µs) | p99 (µs) "
-    "| CPU/op (µs) | cores | peak RSS (MB) | errors |"
-)
-TABLE_A_SEP_64 = (
-    "| -------------- | ------------------ | -------- | -------- | -------- "
-    "| ----------- | ----- | ------------- | ------ |"
-)
-TABLE_A_HEADER_8K = (
-    "| Transport path | Throughput (req/s) | Gbps | p50 (µs) | p95 (µs) | p99 (µs) "
-    "| CPU/op (µs) | cores | peak RSS (MB) | errors |"
-)
-TABLE_A_SEP_8K = (
-    "| -------------- | ------------------ | ---- | -------- | -------- | -------- "
-    "| ----------- | ----- | ------------- | ------ |"
-)
-TABLE_B_HEADER_64 = (
-    "| connections | in-flight | Throughput (req/s) | p50 (µs) | p95 (µs) | p99 (µs) "
-    "| CPU/op (µs) | cores | peak RSS (MB) | errors |"
-)
-TABLE_B_SEP_64 = (
-    "| ----------- | --------- | ------------------ | -------- | -------- | -------- "
-    "| ----------- | ----- | ------------- | ------ |"
-)
-TABLE_B_HEADER_8K = (
-    "| connections | in-flight | Throughput (req/s) | Gbps | p50 (µs) | p95 (µs) | p99 (µs) "
-    "| CPU/op (µs) | cores | peak RSS (MB) | errors |"
-)
-TABLE_B_SEP_8K = (
-    "| ----------- | --------- | ------------------ | ---- | -------- | -------- | -------- "
-    "| ----------- | ----- | ------------- | ------ |"
-)
-
-_SCENARIO_TITLE = {"echo": "echo", "grpc": "gRPC", "http1": "HTTP/1.1"}
+import fixed_tables as tables
 
 
-# --- Loading ----------------------------------------------------------------
+def read_plan(directory):
+    path = directory / "plan.json"
+    if not path.exists():  # Earlier hardware-sized collections.
+        path = directory / "config.json"
+    return json.loads(path.read_text())
 
 
-class Record:
-    """One parsed result JSON + its optional meta sidecar."""
-
-    def __init__(self, data: Dict, meta: Optional[Dict]):
-        self.data = data
-        self.meta = meta or {}
-        self.mode = data.get("mode", "")
-        self.transport = data.get("transport", "")
-        # Grid mapping is authoritative for scenario/path label (the plan's
-        # inverse map); the sidecar is provenance only. Fall back to the sidecar
-        # only when (mode,transport) is not a known grid path.
-        self.scenario = grid.scenario_of(self.mode, self.transport) or self.meta.get("scenario")
-        self.path_label = grid.path_label(self.mode, self.transport) or self.meta.get("path_label")
-        self.connections = int(data.get("connections", 0))
-        self.threads = int(data.get("threads", 0))
-        self.in_flight = int(data.get("in_flight", 0))
-        self.payload = int(data.get("payload_bytes", self.meta.get("payload", 0)))
-        self.run_id = self.meta.get("run_id")
-        # Open-loop target rate (req/s); None for closed-loop runs. `throughput_rps`
-        # is always the achieved delivered rate.
-        tr = data.get("target_rps")
-        if tr is None:
-            tr = self.meta.get("target_rps")
-        self.target_rps = tr
-        cm = self.meta.get("connection_mult")
-        if cm is None and self.threads:
-            cm = round(self.connections / self.threads)
-        self.connection_mult = cm
-
-    @property
-    def key(self) -> Tuple:
-        return (
-            self.scenario,
-            self.path_label,
-            self.connection_mult,
-            self.in_flight,
-            self.payload,
-            self.target_rps,
-        )
-
-
-def load_records(results_dir: str, run_id: Optional[str] = None) -> List[Record]:
-    """Load all result JSON files, excluding meta sidecars and run summaries.
-
-    ``run_id`` (if given) scopes the dataset to a single sweep so results from
-    different sweeps/SKUs accumulated in the same dir are not mixed. Unreadable
-    JSON files are warned about on stderr rather than silently dropped.
-    """
-    records: List[Record] = []
-    for path in sorted(glob.glob(os.path.join(results_dir, "*.json"))):
-        base = os.path.basename(path)
-        if base.endswith(".meta.json") or base.startswith("run-summary"):
+def read_sample(path, point):
+    data = json.loads(path.read_text())
+    expected = {k: point[k] for k in ("mode", "transport", "connections", "threads", "in_flight")}
+    expected.update(payload_bytes=point["payload"], duration_secs=point["duration"], errors=0)
+    if "completion_mode" in point:
+        expected["completion_mode"] = point["completion_mode"]
+    if "api_version" in point:
+        expected["api_version"] = point["api_version"]
+    elif isinstance(data, dict) and data.get("api_version") == "v3":
+        raise ValueError(f"{path}: unexpected v3 result in a legacy sweep")
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a benchmark result")
+    if data.get("target_rps") != point.get("target_rps"):
+        raise ValueError(f"{path}: target_rps does not match the plan")
+    if point["transport"] == "rsocket" and "api_version" in data:
+        raise ValueError(f"{path}: rsocket is not a versioned native API")
+    if point["transport"] == "tcp" and "completion_mode" in data:
+        raise ValueError(f"{path}: TCP has no RDMA completion mode")
+    for key, value in expected.items():
+        if data.get(key) != value:
+            raise ValueError(f"{path}: expected {key}={value}, got {data.get(key)}")
+    latency = data.get("latency_us")
+    if not isinstance(latency, dict):
+        raise ValueError(f"{path}: missing latency_us")
+    for key in ("throughput_rps", "total_requests", "p50", "p99",
+                "cpu_seconds", "cpu_us_per_op", "peak_rss_kb"):
+        if key in ("cpu_seconds", "cpu_us_per_op", "peak_rss_kb") and key not in data:
             continue
-        try:
-            with open(path) as fh:
-                data = json.load(fh)
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"warning: skipping unreadable result {base}: {exc}", file=sys.stderr)
+        value = latency.get(key) if key in ("p50", "p99") else data.get(key)
+        if (not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0
+                or (key in ("throughput_rps", "total_requests") and value == 0)):
+            raise ValueError(f"{path}: invalid {key}={value}")
+    return data
+
+
+def metric(value, decimals=1):
+    return "n/r" if value is None else f"{value:.{decimals}f}"
+
+
+def ratios(row, baseline, peak):
+    def ratio(a, b, percent=False):
+        if a is None or not b:
+            return "n/r"
+        r = a / b
+        if percent:
+            return metric(r * 100, 1 if r < 0.1 else 0) + "%"
+        return metric(r, 2 if r < 0.1 else 1) + "x"
+
+    if row["transport"] == "tcp":
+        return ["-", "-", "baseline"]
+    return [ratio(baseline.get("cpu_us_per_op"), row["cpu_us_per_op"]),
+            ratio(row["p99_us"], baseline.get("p99_us")),
+            ratio(row["throughput_rps"], peak.get("throughput_rps"), True)]
+
+
+def median_row(samples):
+    row = samples[0].copy()
+    row["sample"] = f"{row['sample']}..{len(samples)}"
+    for key in ("throughput_rps", "cpu_us_per_op", "cores", "p50_us", "p99_us", "peak_rss_kb", "gbps"):
+        values = [s[key] for s in samples]
+        row[key] = statistics.median(values) if None not in values else None
+    return row
+
+
+def board(title, rows, characterization=False):
+    def config(r):
+        return (r["threads"], r["connections"], r["in_flight"])
+
+    def path(r):
+        return (r["transport"], r["completion_mode"])
+
+    if characterization:
+        fixed = min(map(config, rows))
+        rows = [r for r in rows if config(r) == fixed]
+    baseline = {}
+    peaks = {}
+    for row in sorted(rows, key=lambda r: r["throughput_rps"]):
+        peaks[path(row)] = row
+        if row["transport"] == "tcp":
+            baseline[config(row)] = row
+    lines = [f"## {title}", "",
+             "| transport | completion | peak throughput | CPU/op | cores@peak | p99 | CPU-effx | p99x | tput% |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    configs = []
+    for transport, mode in dict.fromkeys(map(path, rows)):
+        r = peaks[transport, mode]
+        comparison = ratios(r, baseline.get(config(r), {}), peaks.get(("tcp", "-"), {}))
+        lines.append(f"| {transport} | {mode} | {r['throughput_rps']:.1f} | {metric(r['cpu_us_per_op'], 3)} "
+                     f"| {metric(r['cores'], 3)} | {r['p99_us']} | {' | '.join(comparison)} |")
+        configs.append(f"{transport} {mode}: {r['mode']} {config(r)} [{r['sample']}]")
+    lines += ["", "Configs (threads, connections, in-flight): " + "; ".join(configs), "",
+              "| transport | mode | completion | config | throughput | CPU/op | cores | p50 | p99 | peak RSS MiB | Gbps | vs matched TCP | sample |",
+              "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|"]
+    for r in rows:
+        matched = baseline.get(config(r), {})
+        comparison = " / ".join(ratios(r, matched, matched))
+        rss = r["peak_rss_kb"]
+        rate = f"{r['throughput_rps']:.1f}"
+        if r is peaks[path(r)]:
+            rate = f"**{rate}**"
+        lines.append(f"| {r['transport']} | {r['mode']} | {r['completion_mode']} | {config(r)} | {rate} "
+                     f"| {metric(r['cpu_us_per_op'], 3)} | {metric(r['cores'], 3)} "
+                     f"| {r['p50_us']} | {r['p99_us']} | {metric(rss / 1024 if rss is not None else None)} "
+                     f"| {r['gbps']:.3f} | {comparison} | {r['sample']} |")
+    return lines + [""]
+
+
+def api_comparison(rows, *, fd_compare=False):
+    """Only compare repeats at the same workload and queue settings."""
+    matched = defaultdict(lambda: defaultdict(list))
+    completion = any(r["completion_mode"] != "-" for r in rows)
+    for r in rows:
+        key = (r["scenario"], r["payload_bytes"], r["threads"], r["connections"],
+               r["in_flight"], r["transport"])
+        if completion:
+            key += (r["completion_mode"],)
+        matched[key][r["api_version"]].append(r)
+    paired = any("v1" in versions and "v3" in versions for versions in matched.values())
+    comparison = "Change = v3 vs v1 throughput at the same load. " if paired else ""
+    reference = "TCP is a single unversioned reference. " if any(r["transport"] == "tcp" for r in rows) else ""
+    lines = ["## Matched stream results", "",
+             f"Median of each metric across clean repeats. {comparison}"
+             f"{reference}CPU and RSS are client-side.", "",
+             "| scenario | bytes | threads | conns | depth | transport |"
+             + (" completion |" if completion else "") + " API | runs | req/s |"
+             + (" change |" if paired else "") + " CPU/op us | p50 us | p99 us | RSS MiB |",
+             "|---|---:|---:|---:|---:|---|---|" + ("---|" if completion else "")
+             + "---:|" * (7 if paired else 6)]
+    local = "rcvd_rnr_err" in rows[0]
+    if local:
+        lines[-2] += " worst us | RNR | retries | out of seq |"
+        lines[-1] += "---:|---:|---:|---:|"
+    compare = "previous_throughput_rps" in rows[0]
+    if compare or fd_compare:
+        label = "fd" if fd_compare else "previous"
+        lines[-2] += f" req/s vs {label} | CPU/op vs {label} |"
+        lines[-1] += "---:|---:|"
+    for key, versions in matched.items():
+        baseline = None
+        for version in ("v1", "v3", "-"):
+            if version not in versions:
+                continue
+            samples = versions[version]
+
+            row = median_row(samples)
+            rate = row["throughput_rps"]
+            if version == "v1":
+                baseline = rate
+            change = f"{rate / baseline - 1:+.1%}" if version == "v3" and baseline else "-"
+            rss = row["peak_rss_kb"]
+            delta = f" {change} |" if paired else ""
+            lines.append(f"| {' | '.join(map(str, key))} | {version} | {len(samples)} | {rate:,.1f} |{delta} "
+                         f"{metric(row['cpu_us_per_op'], 3)} | {metric(row['p50_us'])} "
+                         f"| {metric(row['p99_us'])} | {metric(rss / 1024 if rss is not None else None)} |")
+            if local:
+                lines[-1] += f" {max(r['max_us'] for r in samples)} |"
+                for field in ("rcvd_rnr_err", "completer_retry_err", "out_of_seq_request"):
+                    lines[-1] += f" {sum(r[field] for r in samples)} |"
+            if fd_compare and key[-1] == "fd":
+                lines[-1] += " - | - |"
+            elif compare or fd_compare:
+                if fd_compare:
+                    dedicated = matched.get((*key[:-1], "fd"), {}).get(version)
+                    if not dedicated or len(dedicated) != len(samples):
+                        raise ValueError(f"missing matching fd samples for {key}")
+                    fd_row = median_row(dedicated)
+                for field in ("throughput_rps", "cpu_us_per_op"):
+                    previous = fd_row[field] if fd_compare else row["previous_" + field]
+                    current = row[field]
+                    lines[-1] += f" {current / previous - 1:+.1%} |" if previous and current else " n/r |"
+    if local:
+        lines += ["", "Worst latency is the maximum across runs. RXE counters are link-wide totals "
+                  "across attempts, including setup, warmup and shutdown."]
+    return lines
+
+
+def report(directory: Path):
+    config = read_plan(directory)
+    status = json.loads((directory / "status.json").read_text())
+    if "error" in status:
+        raise ValueError(f"incomplete collection: {status['error']}")
+    skipped = set(status["skipped"])
+    versioned = any("api_version" in p for p in config["points"])
+    archived_versions = config["settings"].get("api_versions", [])
+    fd_compare = config["settings"].get("kind") == "fd-compare"
+    per_load = config["settings"].get("per_load", False) or bool(archived_versions)
+    fixed = config["settings"].get("profile") == "fixed"
+    staged = config["settings"].get("sampling") == "two-stage" or config["settings"].get("two_stage", False)
+    confirmed = set(status.get("confirmed", []))
+    if staged and (not confirmed or skipped or not confirmed.issubset(range(len(config["points"])))):
+        raise ValueError("incomplete two-stage selection")
+    groups = defaultdict(list)
+    records = defaultdict(list)
+    rows = []
+    first_grpc = []
+    for index, point in enumerate(config["points"]):
+        if index in skipped:
             continue
-        meta = None
-        meta_path = path[: -len(".json")] + ".meta.json"
-        if os.path.exists(meta_path):
-            try:
-                with open(meta_path) as fh:
-                    meta = json.load(fh)
-            except (OSError, json.JSONDecodeError):
-                meta = None
-        rec = Record(data, meta)
-        if run_id is not None and rec.run_id != run_id:
-            continue
-        records.append(rec)
-    modes = {r.mode for r in records if r.scenario == "echo" and r.transport != "tcp"}
-    if "stream-echo" in modes and len(modes) > 1:
-        raise ValueError("cannot mix raw and stream RDMA echo results; select a single --run-id")
-    # The tables have no API or completion-mode axis. Do not let input
-    # order choose which variant occupies a cell. TCP is unversioned.
-    streams = [r for r in records if r.mode in grid.STREAM_MODES]
-    for field in ("api_version", "completion_mode"):
-        if len({r.data.get(field) for r in streams}) > 1:
-            raise ValueError(f"cannot mix RDMA {field} values; select a single --run-id")
-    return records
-
-
-def index(records: Sequence[Record]) -> Dict[Tuple, Record]:
-    return {r.key: r for r in records}
-
-
-# --- Cell formatting --------------------------------------------------------
-
-NA = "`n/a`"
-
-
-def _f(value: Optional[float], fmt: str) -> str:
-    if value is None:
-        return ""
-    try:
-        return format(float(value), fmt)
-    except (TypeError, ValueError):
-        return ""
-
-
-def _latency(rec: Record, pct: str) -> str:
-    lat = rec.data.get("latency_us") or {}
-    return _f(lat.get(pct), ".1f")
-
-
-def _cores(rec: Record) -> str:
-    cpu = rec.data.get("cpu_seconds")
-    dur = rec.data.get("duration_secs")
-    if cpu is None or not dur:
-        return ""
-    return format(cpu / dur, ".2f")
-
-
-def _rss_mb(rec: Record) -> str:
-    kb = rec.data.get("peak_rss_kb")
-    return "" if kb is None else format(kb / 1024.0, ".0f")
-
-
-def _gbps(rec: Record) -> str:
-    rps = rec.data.get("throughput_rps")
-    if rps is None or not rec.payload:
-        return ""
-    return format(rps * rec.payload * 8 / 1e9, ".2f")
-
-
-def _metric_cells(rec: Optional[Record], with_gbps: bool) -> List[str]:
-    """The per-cell metric values (throughput..errors). ``n/a`` row if absent."""
-    if rec is None:
-        cells = [NA]  # throughput
-        if with_gbps:
-            cells.append(NA)
-        cells += [NA, NA, NA, NA, NA, NA, NA]  # p50 p95 p99 cpu cores rss errors
-        return cells
-    cells = [_f(rec.data.get("throughput_rps"), ".0f")]
-    if with_gbps:
-        cells.append(_gbps(rec))
-    cells += [
-        _latency(rec, "p50"),
-        _latency(rec, "p95"),
-        _latency(rec, "p99"),
-        _f(rec.data.get("cpu_us_per_op"), ".2f"),
-        _cores(rec),
-        _rss_mb(rec),
-        (str(int(rec.data["errors"])) if rec.data.get("errors") is not None else NA),
-    ]
-    return cells
-
-
-def _display_label(label: str) -> str:
-    """Row label matching the template's backtick style for the transport token."""
-    if label == "kernel baseline":
-        return "kernel baseline"
-    if " (" in label:
-        token, rest = label.split(" (", 1)
-        return f"`{token}` ({rest}"
-    return f"`{label}`"
-
-
-# --- Caption ----------------------------------------------------------------
-
-
-def _payload_str(payload: int) -> str:
-    return "8 KiB" if payload == grid.LARGE_PAYLOAD else f"{payload} B"
-
-
-def _caption_provenance(recs: Sequence[Record]) -> Dict[str, str]:
-    """Pull vCPU / duration / warmup / commit / date from any record's meta."""
-    vcpu = duration = warmup = commit = date = None
-    completion = None
-    for r in recs:
-        m = r.meta
-        completion = completion or r.data.get("completion_mode")
-        vcpu = vcpu or m.get("vcpu")
-        duration = duration or m.get("duration") or r.data.get("duration_secs")
-        warmup = warmup if warmup is not None else m.get("warmup")
-        commit = commit or m.get("commit")
-        date = date or (m.get("utc") or "")
-    return {
-        "completion": f"**completion:** `{completion}` · " if completion else "",
-        "vcpu": str(vcpu) if vcpu else "`__`",
-        "duration": str(duration) if duration is not None else "`__`",
-        "warmup": str(warmup) if warmup is not None else "`__`",
-        "commit": f"`{commit}`" if commit else "`________`",
-        "date": f"`{date}`" if date else "`________`",
-    }
-
-
-# --- Table A ----------------------------------------------------------------
-
-
-def render_table_a(
-    records: Sequence[Record],
-    scenario: str,
-    payload: int,
-    connection_mult: int,
-    in_flight: int,
-) -> str:
-    with_gbps = payload == grid.LARGE_PAYLOAD
-    matching = [
-        r for r in records
-        if r.scenario == scenario and r.payload == payload
-        and r.connection_mult == connection_mult and r.in_flight == in_flight
-    ]
-    idx = index(matching)  # cells + caption both come from the matching set
-    prov = _caption_provenance(matching)
-    caption = (
-        f"> **SKU:** `________` · **vCPU:** {prov['vcpu']} · "
-        f"**scenario:** {_SCENARIO_TITLE.get(scenario, scenario)} · "
-        f"**payload:** {_payload_str(payload)} · "
-        f"**connections:** {connection_mult}× vCPU · **in-flight:** {in_flight} · {prov['completion']}"
-        f"**duration/warmup:** {prov['duration']} s / {prov['warmup']} s · "
-        f"**git commit:** {prov['commit']} · **date:** {prov['date']}"
-    )
-    header = TABLE_A_HEADER_8K if with_gbps else TABLE_A_HEADER_64
-    sep = TABLE_A_SEP_8K if with_gbps else TABLE_A_SEP_64
-    lines = [caption, "", header, sep]
-    for path in grid.report_paths(scenario, (r.mode for r in matching)):
-        rec = idx.get((scenario, path.label, connection_mult, in_flight, payload, None))
-        cells = _metric_cells(rec, with_gbps)
-        lines.append("| " + " | ".join([_display_label(path.label)] + cells) + " |")
-    return "\n".join(lines)
-
-
-# --- Table B ----------------------------------------------------------------
-
-
-def render_table_b(
-    records: Sequence[Record],
-    scenario: str,
-    payload: int,
-    path_label: str,
-) -> str:
-    with_gbps = payload == grid.LARGE_PAYLOAD
-    matching = [
-        r for r in records
-        if r.scenario == scenario and r.payload == payload and r.path_label == path_label
-    ]
-    idx = index(matching)
-    prov = _caption_provenance(matching)
-    caption = (
-        f"> **SKU:** `________` · **vCPU:** {prov['vcpu']} · "
-        f"**scenario:** {_SCENARIO_TITLE.get(scenario, scenario)} · "
-        f"**payload:** {_payload_str(payload)} · "
-        f"**transport:** {_display_label(path_label)} · {prov['completion']}"
-        f"**duration/warmup:** {prov['duration']} s / {prov['warmup']} s · "
-        f"**git commit:** {prov['commit']} · **date:** {prov['date']}"
-    )
-    header = TABLE_B_HEADER_8K if with_gbps else TABLE_B_HEADER_64
-    sep = TABLE_B_SEP_8K if with_gbps else TABLE_B_SEP_64
-    lines = [caption, "", header, sep]
-    for mult in grid.CONNECTION_MULTIPLES:
-        for in_flight in grid.in_flights_for(scenario):
-            rec = idx.get((scenario, path_label, mult, in_flight, payload, None))
-            cells = _metric_cells(rec, with_gbps)
-            row = [f"{mult}× vCPU", str(in_flight)] + cells
-            lines.append("| " + " | ".join(row) + " |")
-    return "\n".join(lines)
-
-
-# --- Batch ------------------------------------------------------------------
-
-
-def render_all(records: Sequence[Record], scenario: str, payload: int) -> str:
-    """Every Table A (per coordinate) + Table B (per path) for scenario+payload."""
-    blocks: List[str] = [f"## {_SCENARIO_TITLE.get(scenario, scenario)} — {_payload_str(payload)}"]
-    blocks.append("\n### Table A — per-coordinate comparison\n")
-    for mult in grid.CONNECTION_MULTIPLES:
-        for in_flight in grid.in_flights_for(scenario):
-            blocks.append(f"#### {mult}× vCPU · in-flight {in_flight}\n")
-            blocks.append(render_table_a(records, scenario, payload, mult, in_flight))
-            blocks.append("")
-    blocks.append("\n### Table B — concurrency grid per transport\n")
-    for path in grid.report_paths(scenario, (r.mode for r in records if r.payload == payload)):
-        blocks.append(f"#### {path.label}\n")
-        blocks.append(render_table_b(records, scenario, payload, path.label))
-        blocks.append("")
-    return "\n".join(blocks)
-
-
-# --- Open-loop offered-load tables ------------------------------------------
-
-# transport | target rps | achieved rps | p50 | p99 | p99.9 | CPU/op | cores | errors
-OPEN_LOOP_HEADER = (
-    "| transport | target rps | achieved rps | p50 (µs) | p99 (µs) | p99.9 (µs) | "
-    "CPU/op (µs) | cores | errors |"
-)
-OPEN_LOOP_SEP = "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-
-
-def _open_loop_cells(rec: Optional[Record], target_rps: int) -> List[str]:
-    """Cells (target..errors) for one open-loop coordinate; ``n/a`` when absent.
-
-    Reports the full latency distribution (p50/p99/p99.9) per the spec, plus the
-    achieved rate against the target so a saturation shortfall is readable."""
-    if rec is None:
-        return [str(target_rps), NA, NA, NA, NA, NA, NA, NA]
-    return [
-        str(target_rps),
-        _f(rec.data.get("throughput_rps"), ".0f"),
-        _latency(rec, "p50"),
-        _latency(rec, "p99"),
-        _latency(rec, "p999"),
-        _f(rec.data.get("cpu_us_per_op"), ".2f"),
-        _cores(rec),
-        (str(int(rec.data["errors"])) if rec.data.get("errors") is not None else NA),
-    ]
-
-
-def _open_loop_caption(recs: Sequence[Record], scenario: str, payload: int, mult: int, kind: str) -> str:
-    prov = _caption_provenance(recs)
-    # In open-loop, in-flight is the fixed queue-capacity cap (not a swept axis),
-    # so it belongs in the caption. All records for one board share it.
-    inflights = {r.in_flight for r in recs if r.in_flight}
-    inflight = str(next(iter(inflights))) if len(inflights) == 1 else "`__`"
-    return (
-        f"> **SKU:** `________` · **vCPU:** {prov['vcpu']} · "
-        f"**scenario:** {_SCENARIO_TITLE.get(scenario, scenario)} · "
-        f"**payload:** {_payload_str(payload)} · **connections:** {mult}× vCPU · "
-        f"**in-flight (capacity):** {inflight} · "
-        f"**load:** open-loop {kind} · {prov['completion']}"
-        f"**duration/warmup:** {prov['duration']} s / {prov['warmup']} s · "
-        f"**git commit:** {prov['commit']} · **date:** {prov['date']}"
-    )
-
-
-def render_loaded_latency(
-    records: Sequence[Record],
-    scenario: str,
-    payload: int,
-    connection_mult: int,
-    rates: Sequence[int],
-) -> str:
-    """Loaded tail-latency board: rows = (transport path × target rate).
-
-    Keyed by (path, target_rps) — the per-connection queue capacity (`in_flight`)
-    is an implementation detail of the open-loop run, not a table axis."""
-    matching = [
-        r for r in records
-        if r.scenario == scenario and r.payload == payload
-        and r.connection_mult == connection_mult and r.target_rps is not None
-    ]
-    by_key = {(r.path_label, r.target_rps): r for r in matching}
-    lines = [
-        _open_loop_caption(matching, scenario, payload, connection_mult, "loaded-latency"),
-        "",
-        OPEN_LOOP_HEADER,
-        OPEN_LOOP_SEP,
-    ]
-    for path in grid.report_paths(scenario, (r.mode for r in matching)):
-        for rate in rates:
-            rec = by_key.get((path.label, rate))
-            cells = _open_loop_cells(rec, rate)
-            lines.append("| " + " | ".join([_display_label(path.label)] + cells) + " |")
-    return "\n".join(lines)
-
-
-def render_matched_throughput(
-    records: Sequence[Record],
-    scenario: str,
-    payload: int,
-    connection_mult: int,
-    rate: int,
-) -> str:
-    """Matched-throughput board: rows = transports at one shared target rate,
-    for a CPU-cost-at-equal-load comparison."""
-    matching = [
-        r for r in records
-        if r.scenario == scenario and r.payload == payload
-        and r.connection_mult == connection_mult and r.target_rps == rate
-    ]
-    by_label = {r.path_label: r for r in matching}
-    lines = [
-        _open_loop_caption(matching, scenario, payload, connection_mult, "matched-throughput"),
-        "",
-        OPEN_LOOP_HEADER,
-        OPEN_LOOP_SEP,
-    ]
-    for path in grid.report_paths(scenario, (r.mode for r in matching)):
-        rec = by_label.get(path.label)
-        cells = _open_loop_cells(rec, rate)
-        lines.append("| " + " | ".join([_display_label(path.label)] + cells) + " |")
-    return "\n".join(lines)
-
-
-# --- CLI --------------------------------------------------------------------
-
-
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="report.py",
-        description="Render bench v3 Table A/B Markdown from collected results.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    p.add_argument("--results-dir", default=DEFAULT_RESULTS_DIR)
-    p.add_argument("--run-id", help="Scope to one sweep's run id (avoids mixing runs/SKUs).")
-    p.add_argument("--table", choices=["a", "b"], help="Emit a single Table A or B.")
-    p.add_argument("--all", action="store_true", help="Emit all Table A + B for a scenario/payload.")
-    p.add_argument(
-        "--loaded-latency",
-        action="store_true",
-        help="Emit the open-loop loaded-latency board (rows = transport × --rate).",
-    )
-    p.add_argument(
-        "--matched-throughput",
-        action="store_true",
-        help="Emit the open-loop matched-throughput board (all transports at one --rate).",
-    )
-    p.add_argument(
-        "--rate",
-        action="append",
-        type=int,
-        help="Open-loop target rate(s) in req/s (repeatable for --loaded-latency).",
-    )
-    p.add_argument("--scenario", choices=grid.SCENARIOS)
-    p.add_argument("--payload", type=int, choices=grid.PAYLOADS)
-    p.add_argument("--connections-mult", type=int, choices=grid.CONNECTION_MULTIPLES)
-    p.add_argument("--in-flight", type=int)
-    p.add_argument("--transport", dest="path_label", help="Transport-path label (Table B).")
-    return p
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
-    try:
-        records = load_records(args.results_dir, run_id=args.run_id)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-
-    if args.loaded_latency or args.matched_throughput:
-        if not args.scenario or args.payload is None or not args.rate:
-            print(
-                "--loaded-latency / --matched-throughput require --scenario --payload --rate",
-                file=sys.stderr,
-            )
-            return 2
-        if args.scenario not in grid.LOADED_LATENCY_SCENARIOS:
-            print(
-                f"--scenario must be one of {grid.LOADED_LATENCY_SCENARIOS} for open-loop boards",
-                file=sys.stderr,
-            )
-            return 2
-        mult = args.connections_mult or 1
-        if args.loaded_latency:
-            print(render_loaded_latency(records, args.scenario, args.payload, mult, args.rate))
-        else:
-            if len(args.rate) != 1:
-                print("--matched-throughput takes exactly one --rate", file=sys.stderr)
-                return 2
-            print(render_matched_throughput(records, args.scenario, args.payload, mult, args.rate[0]))
-        return 0
-
-    if args.all:
-        if args.payload is None:
-            print("--all requires --payload", file=sys.stderr)
-            return 2
-        if args.scenario:
-            scenarios = [args.scenario]
-        else:
-            # No scenario given: emit for every scenario present in the results.
-            present = [s for s in grid.SCENARIOS if any(r.scenario == s for r in records)]
-            if not present:
-                print("no results found in results dir", file=sys.stderr)
-                return 2
-            scenarios = present
-        print("\n\n".join(render_all(records, s, args.payload) for s in scenarios))
-        return 0
-
-    if args.table == "a":
-        missing = [n for n in ("scenario", "payload", "connections_mult", "in_flight")
-                   if getattr(args, n) is None]
-        if missing:
-            print(f"--table a requires --scenario --payload --connections-mult --in-flight",
-                  file=sys.stderr)
-            return 2
-        print(render_table_a(records, args.scenario, args.payload,
-                             args.connections_mult, args.in_flight))
-        return 0
-
-    if args.table == "b":
-        if not args.scenario or args.payload is None or not args.path_label:
-            print("--table b requires --scenario --payload --transport", file=sys.stderr)
-            return 2
-        valid = [p.label for p in grid.report_paths(args.scenario, (r.mode for r in records))]
-        if args.path_label not in valid:
-            print(f"--transport {args.path_label!r} is not a {args.scenario} path; "
-                  f"expected one of: {valid}", file=sys.stderr)
-            return 2
-        print(render_table_b(records, args.scenario, args.payload, args.path_label))
-        return 0
-
-    print("nothing to do: pass --table a|b or --all", file=sys.stderr)
-    return 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+        count = config["settings"]["repeats"] if not staged or index in confirmed else 1
+        samples = []
+        for repeat in range(1, count + 1):
+            sample = f"{index:05d}-{repeat}"
+            r = read_sample(directory / "results" / f"{sample}.json", point)
+            scenario = grid.scenario_of(r["mode"], r["transport"])
+            if fixed:
+                meta = dict(vcpu=r["threads"], warmup=point["warmup"], commit=config["commit"], utc=config["date"])
+                records[scenario, r["payload_bytes"]].append(tables.Record(r, meta))
+            cpu = r.get("cpu_seconds")
+            row = dict(sample=sample, scenario=scenario, mode=r["mode"], transport=r["transport"],
+                       connections=r["connections"], threads=r["threads"], in_flight=r["in_flight"],
+                       payload_bytes=r["payload_bytes"], total_requests=r["total_requests"], errors=r["errors"],
+                       throughput_rps=r["throughput_rps"], cpu_us_per_op=r.get("cpu_us_per_op"),
+                       cores=cpu / r["duration_secs"] if cpu is not None else None,
+                       p50_us=r["latency_us"]["p50"], p99_us=r["latency_us"]["p99"],
+                       peak_rss_kb=r.get("peak_rss_kb"), gbps=r["throughput_rps"] * r["payload_bytes"] * 8e-9)
+            if versioned or per_load:
+                row["api_version"] = r.get("api_version", "-")
+            row["completion_mode"] = r.get("completion_mode", "-")
+            if fixed or "target_rps" in point:
+                row.update(target_rps=r.get("target_rps"), p95_us=r["latency_us"].get("p95"),
+                           p999_us=r["latency_us"].get("p999"))
+            if staged:
+                row["stage"] = "discovery" if repeat == 1 else "confirmation"
+                row["shortlisted"] = index in confirmed
+                if repeat == 1 and scenario == "grpc" and r["payload_bytes"] == 64:
+                    first_grpc.append(row)
+            if "rxe" in r:
+                row.update(max_us=r["latency_us"]["max"], **r["rxe"])
+                if not cpu:
+                    row["cpu_us_per_op"] = None
+                if "baseline" in config:
+                    for field, value in config["baseline"][index].items():
+                        row["previous_" + field] = value
+            samples.append(row)
+            rows.append(row)
+        if not staged:
+            groups[scenario, r["payload_bytes"]].extend(samples)
+        elif index in confirmed:
+            groups[scenario, r["payload_bytes"]].append(median_row(samples))
+    if not rows:
+        raise ValueError("no completed samples")
+    modes = {r["completion_mode"] for r in rows if r["transport"] != "tcp"}
+    with (directory / "summary.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    title = "Fixed workloads" if fixed else "RDMA vs TCP"
+    if per_load:
+        title = "RDMA stream API comparison" if "v1" in archived_versions else "Stream measurements"
+        if fd_compare:
+            title = "Dedicated FD vs SharedFd"
+        elif any(r["transport"] == "rsocket" for r in rows):
+            title = "RDMA stream comparison"
+    filename = "plan.json" if (directory / "plan.json").exists() else "config.json"
+    lines = [f"# {title}", "", f"- **Date:** {config['date']}",
+             f"- **Environment:** [{directory.parent.name}](environment.json)",
+             f"- **Commit:** `{config['commit']}`", f"- **Command:** `{config['command']}`",
+             f"- Samples: {len(rows)}; skipped points: {len(skipped)}. [Plan]({filename})", ""]
+    if "target_rps" in config["settings"]:
+        lines += [f"Offered load: {config['settings']['target_rps']:,} req/s. Rates below are achieved.", ""]
+    if fixed:
+        rates = config["settings"].get("rate", [])
+        for (scenario, payload), results in records.items():
+            if rates:
+                mult = results[0].connection_mult
+                lines += [f"## {scenario} {payload} B", ""]
+                if len(rates) == 1:
+                    lines.append(tables.render_matched_throughput(results, scenario, payload, mult, rates[0]))
+                else:
+                    lines.append(tables.render_loaded_latency(results, scenario, payload, mult, rates))
+            else:
+                lines.append(tables.render_all(results, scenario, payload))
+            lines.append("")
+        (directory / "report.md").write_text("\n".join(lines))
+        print(f"Report: {directory / 'report.md'}")
+        return
+    if per_load:
+        (directory / "report.md").write_text("\n".join(lines + api_comparison(rows, fd_compare=fd_compare)) + "\n")
+        print(f"Report: {directory / 'report.md'}")
+        return
+    if len(modes) == 1 and modes != {"-"}:
+        lines += [f"RDMA completion mode: `{next(iter(modes))}`", ""]
+    if staged:
+        lines += [f"Two-stage: {len(config['points'])} discovery points; {len(confirmed)} confirmed "
+                  f"with {config['settings']['repeats']} samples each including discovery. "
+                  "Tables use per-metric medians for the top two loads per path plus matched TCP controls. "
+                  "The fixed CPU board uses the first pass only. "
+                  "[All samples by stage](summary.csv).", ""]
+    peak = "fastest confirmed median" if staged else "fastest recorded sample"
+    transports = ["send-recv", "read-ring", "credit-ring"]
+    if any(r["transport"] == "rsocket" for r in rows):
+        transports.append("rsocket")
+    transports.append("tcp")
+    lines += [
+             f"Peak = {peak} per transport and completion mode; CPU/op and latency in us, rates in req/s. "
+             "CPU and p99 ratios use the same threads, connections and depth. "
+             "Summary tput% compares peaks; detail compares matched rates. "
+             "Missing matches are n/r. Pending = not collected.", "",
+             "## Coverage", "", "| workload | " + " | ".join(transports) + " |",
+             "|---|" + "---|" * len(transports)]
+    boards = []
+    for scenario in grid.SCENARIOS:
+        payloads = sorted(set(grid.PAYLOADS) | {p for s, p in groups if s == scenario})
+        for payload in payloads:
+            group = groups[scenario, payload]
+            title = f"{scenario} {payload} B"
+            paths = {r["transport"] for r in group}
+            cells = ["N/A" if t == "rsocket" and scenario != "echo" else
+                     "collected" if t in paths else "pending" for t in transports]
+            lines.append(f"| {title} | {' | '.join(cells)} |")
+            if group:
+                boards.extend(board(title, group))
+            if scenario == "grpc" and payload == 64:
+                lines.append(f"| grpc CPU and memory | {' | '.join(cells)} |")
+                if group:
+                    boards.extend(board("grpc CPU and memory (fixed configuration)", first_grpc or group, True))
+            elif payload == 64:
+                for path in grid.report_paths(scenario, (r["mode"] for r in group)):
+                    if path not in grid.PATHS:
+                        lines.append(f"| {path.mode} | N/A | collected | N/A | {cells[-1]} |")
+    (directory / "report.md").write_text("\n".join(lines + [""] + boards))
+    print(f"Report: {directory / 'report.md'}")

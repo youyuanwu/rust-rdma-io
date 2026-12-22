@@ -2,7 +2,7 @@
 
 This module is the single in-code source of truth for the bench v3 grid contract
 documented in ``docs/benchv3/scenario-matrix.md``. It is pure, dependency-free
-Python (stdlib only) so it can be imported by both the runner (``run_matrix.py``)
+Python (stdlib only) so it can be imported by both the runner (``collect.py``)
 and the report generator (``report.py``) and unit-tested without any VMs.
 
 The grid is a *fixed* workload: threads always equal the target vCPU count,
@@ -12,7 +12,6 @@ are a fixed pair. Nothing is tuned per run — see ``docs/benchv3/scenario-matri
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, replace
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -48,6 +47,36 @@ RING_TRANSPORTS: Tuple[str, ...] = ("read-ring", "credit-ring")
 SCENARIOS: Tuple[str, ...] = ("echo", "grpc", "http1")
 STREAM_MODES = ("rh1", "rh2", "stream-echo")
 DEFAULT_COMPLETION_MODE = "shared-fd"
+
+
+def completion_modes(transport: str, modes: Iterable[str]) -> List[str]:
+    default = "blocking" if transport == "rsocket" else DEFAULT_COMPLETION_MODE
+    supported = ("blocking", "busy-poll") if transport == "rsocket" else ("fd", "shared-fd", "busy-poll")
+    selected = list(dict.fromkeys(default if m == "default" else m for m in modes))
+    if not selected or any(m not in supported for m in selected):
+        raise ValueError(f"invalid completion_mode for {transport}: {selected}")
+    return selected
+
+
+def endpoint_args(point) -> List[str]:
+    """Matching workload arguments for both benchmark binaries."""
+    args = []
+    for key in ("mode", "transport", "completion_mode", "threads", "connections",
+                "in_flight", "payload", "ring_max_msg", "ring_queue_depth"):
+        if key in point:
+            args.extend(["--" + key.replace("_", "-"), str(point[key])])
+    return args
+
+
+def client_args(point) -> List[str]:
+    args = ["--report", "json", "--warmup", str(point["warmup"]), "--duration", str(point["duration"])]
+    if "target_rps" in point:
+        args.extend(["--target-rps", str(point["target_rps"])])
+    return args
+
+
+def client_timeout(point) -> int:
+    return point["warmup"] + point["duration"] + 30 + point["connections"]
 
 
 @dataclass(frozen=True)
@@ -98,7 +127,7 @@ _PATH_BY_MODE_TRANSPORT: Dict[Tuple[str, str], Path] = {
     (p.mode, p.transport): p for p in _ALL_PATHS
 }
 assert len(_PATH_BY_MODE_TRANSPORT) == len(_ALL_PATHS), "ambiguous (mode,transport) mapping"
-# Opt-in for the local runner only; do not expand the fixed two-host grid.
+# Local and hardware-sized echo sweeps only; keep the fixed two-host grid unchanged.
 RSOCKET = Path("echo", "rsocket", "stream-echo", "rsocket")
 _PATH_BY_MODE_TRANSPORT[RSOCKET.mode, RSOCKET.transport] = RSOCKET
 # Archived v1 RDMA echo used the same labels but different message semantics.
@@ -161,24 +190,16 @@ class Coordinate:
     #: saturation run. Split across ``connections`` by the client.
     target_rps: Optional[int] = None
 
-    def bench_vars(self, duration: int, warmup: int) -> Dict[str, object]:
-        """The ``bench_*`` playbook variables for this coordinate."""
-        v: Dict[str, object] = {
-            "bench_mode": self.mode,
-            "bench_transport": self.transport,
-            "bench_connections": self.connections,
-            "bench_threads": self.threads,
-            "bench_in_flight": self.in_flight,
-            "bench_payload": self.payload,
-            "bench_duration": duration,
-            "bench_warmup": warmup,
-        }
+    def point(self, duration: int, warmup: int) -> Dict[str, object]:
+        v = dict(mode=self.mode, transport=self.transport, connections=self.connections,
+                 threads=self.threads, in_flight=self.in_flight, payload=self.payload,
+                 duration=duration, warmup=warmup)
         if self.mode in STREAM_MODES:
-            v["bench_completion_mode"] = DEFAULT_COMPLETION_MODE
+            v.update(api_version="v3", completion_mode=DEFAULT_COMPLETION_MODE)
         if self.ring_max_msg is not None:
-            v["bench_ring_max_msg"] = self.ring_max_msg
+            v["ring_max_msg"] = self.ring_max_msg
         if self.target_rps is not None:
-            v["bench_target_rps"] = self.target_rps
+            v["target_rps"] = self.target_rps
         return v
 
 
@@ -250,46 +271,21 @@ def expand(
     return coords
 
 
-def _slug(text: str) -> str:
-    """Filesystem-safe slug: lowercase, non-alphanumerics -> single hyphen."""
-    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return s or "x"
-
-
-def identity_filename(
-    coord: Coordinate,
-    utc: str,
-    commit: str,
-    run_id: str,
-    ext: str = "json",
-) -> str:
-    """Collision-proof result filename embedding the full scenario identity.
-
-    Includes payload, a UTC timestamp, the git commit, and a per-invocation run
-    id so runs across coordinates, payloads, repeats, days, and machines never
-    collide. ``utc``/``commit``/``run_id`` are treated opaquely (already safe).
-    """
-    parts = [
-        "bench",
-        _slug(coord.scenario),
-        _slug(coord.path_label),
-        _slug(coord.mode),
-        _slug(coord.transport),
-        f"{coord.connections}conn",
-        f"{coord.threads}thr",
-        f"{coord.in_flight}if",
-        f"{coord.payload}B",
-    ]
-    # Offered-load runs are distinguished by their target rate so a loaded-latency
-    # sweep's rate levels never collide; closed-loop names are unchanged.
-    if coord.target_rps is not None:
-        parts.append(f"{coord.target_rps}rps")
-    parts += [
-        utc,
-        _slug(commit),
-        _slug(run_id),
-    ]
-    return "-".join(parts) + "." + ext
+def fixed_points(cfg, vcpu):
+    """Use one result per fixed table cell, including each requested offered rate."""
+    if "rate" in cfg:
+        scenario, = cfg["scenarios"]
+        mult, = cfg.get("connections_mult", [1])
+        depth, = cfg.get("in_flight", [DEFAULT_OPEN_LOOP_IN_FLIGHT])
+        for payload in cfg["payload"]:
+            for coord in expand_loaded_latency(vcpu, scenario, cfg["rate"], mult, payload,
+                                               depth, cfg["transports"]):
+                yield coord.point(cfg["duration"], cfg["warmup"])
+    else:
+        labels = {p.label for p in PATHS if p.transport in cfg["transports"]}
+        for coord in expand(vcpu, cfg["scenarios"], cfg.get("connections_mult", CONNECTION_MULTIPLES),
+                            cfg.get("in_flight"), cfg["payload"], labels):
+            yield coord.point(cfg["duration"], cfg["warmup"])
 
 
 #: Scenarios that support the open-loop offered-load scenarios (gRPC is excluded

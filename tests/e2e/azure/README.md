@@ -83,20 +83,15 @@ the VMs do not need a Rust toolchain.
 
 ```sh
 just deploy-bench
-just run-bench mode=rh2 transport=read-ring connections=1 threads=1 in_flight=1
-just run-bench mode=tcp connections=1 threads=1 in_flight=1
-just bench-report
+just bench run --mode rh2 --transport read-ring --runner ansible --save-logs
+just bench run --mode tcp
+just bench collect --profile smoke
 ```
 
 For [hardware-sized sweeps](../README.md#hardware-sized-benchmark-collection),
-preview `just bench-collect dry_run=true` and start with `just bench-collect profile=smoke`.
-The collector separates payloads and repetitions automatically.
-
-`just bench-matrix` and `just echo-matrix` run legacy sweeps; choose the CPU count
-for your VM size. JSON and the generated report are under `build/bench/`.
-Use a separate output directory for a different payload, for example
-`just BENCH_OUT="$PWD/build/bench-8k" run-bench payload=8192 ring_max_msg=9216`.
-The filenames do not include payload size.
+preview `just bench collect --dry-run --vcpu 1 --profile full` (replace 1
+with your vCPU count). Each run creates a separate archive under `build/bench/`.
+Use `just bench report <directory>` to regenerate a report.
 
 For other targets, see the [E2E playbooks and local setup](../README.md).
 

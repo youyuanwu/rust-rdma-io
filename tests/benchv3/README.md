@@ -1,193 +1,157 @@
-# Bench v3 data-collection tooling
+# Benchmark CLI
 
-Self-contained, in-repo tooling to **run the [bench v3 fixed-workload grid](../../docs/benchv3/scenario-matrix.md),
-collect the results without collision, and turn them into the v3 result tables**. It is the concrete
-in-repo launcher referenced by the [run procedure](../../docs/benchv3/run-procedure.md); the grid
-itself (what/why) is pinned by the [scenario matrix](../../docs/benchv3/scenario-matrix.md) and the
-table shapes by the [results template](../../docs/benchv3/results-template.md).
+Use `just bench run`, `just bench collect` and `just bench report` from
+the repository root, or `python3 tests/benchv3/cli.py` with the same
+subcommands. Python 3.10+ and Ansible are required for remote execution.
+Deploy the release binaries and certificates first; see the
+[Azure guide](../e2e/azure/README.md) or [QEMU setup](../e2e/README.md).
 
-Two pure-Python (stdlib-only) tools:
+## Single runs and Ansible debugging
 
-| Tool | Role |
+```sh
+just bench run --mode rh2 --transport read-ring --connections 4 --in-flight 8
+just bench run --runner ansible --mode stream-echo --transport rsocket \
+    --rust-log rdma_io=debug,rdma_io_bench=trace --save-logs
+just bench run --runner ssh --mode tcp1
+```
+
+`run` defaults to **Ansible** with one thread, connection and outstanding
+request, 64 B, 5 s warmup and 10 s measurement. It uses `rh2` and
+`send-recv` unless specified. For interactive diagnostics use `--rust-log`
+with Ansible and `--save-logs` to retain the endpoint logs. The
+[playbook](../e2e/playbooks/bench_run.yml) can also be run directly with
+`ansible-playbook -vvv` and `-e bench_...` variables.
+
+| Workload | RDMA `--mode` | TCP `--mode` |
+|---|---|---|
+| Byte-stream echo | `stream-echo` | `echo` |
+| gRPC/TLS | `rh2` | `tcp` |
+| HTTP/1.1/TLS | `rh1` | `tcp1` |
+
+TCP modes select `tcp` automatically. Native transports are `send-recv`,
+`read-ring` and `credit-ring`. Use `--completion-mode fd` to override
+their `shared-fd` benchmark default. Rsocket uses `blocking`. Both
+rsocket and `busy-poll` are echo-only. `--target-rps` paces a single
+echo or HTTP/1.1 run. HTTP/1.1 always has depth one.
+
+## Collections
+
+```sh
+just bench collect --dry-run --vcpu 1 --profile full
+just bench collect --profile smoke --runner ansible --save-logs
+just bench collect --profile full
+just bench collect --profile full --sampling exhaustive
+just bench collect --comparison fd-compare --scenario grpc --connections 1,8
+just bench collect --profile fixed --scenario echo --payload 64 --rate 10000,20000
+```
+
+`--dry-run --vcpu N` needs no inventory or VM access. Without `--vcpu`,
+remote previews discover the actual hosts. Workers default to the smaller
+logical CPU count. A preview does **not** check device limits.
+
+| Profile | Default coverage |
 |---|---|
-| `run_matrix.py` | Expand the grid → drive each coordinate through the existing e2e orchestration → save each result under a collision-proof identity name. |
-| `report.py` | Aggregate collected result JSON → emit paste-ready Table A / Table B Markdown. |
+| `smoke` | One 3 s measurement after 1 s warmup. 64 B, one connection at depth one; read-ring, echo rsocket and TCP. |
+| `standard` | Default. 64 B and 8 KiB; up to 4× workers in connections (16× for HTTP/1.1). |
+| `full` | Up to 8× workers (64× for HTTP/1.1), with deeper queues. |
+| `fixed` | [Fixed cross-host grid](../../docs/benchv3/run-procedure.md), one sample per cell, no peak search. |
 
-Both import the shared grid model in `grid.py` (the single in-code source of truth for the grid
-contract), so the runner and the report agree on the path↔`(mode,transport)` mapping.
+Regular `standard` and `full` sweeps use a 3 s warmup and a 10 s window.
+They compare native SharedFd and TCP for all scenarios. Echo adds rsocket
+blocking and busy-poll on all four RDMA paths. Select a single mode with
+`--completion-mode`. TCP runs once per load per repeat, never per RDMA mode.
+Use comma-separated `--scenario`, `--transport`, `--connections`, `--threads`,
+`--in-flight` and `--payload` filters. `--config` reads a YAML settings
+mapping (PyYAML; keys include `scenarios`, `transports`, `kind` and `in_flight`).
+CLI flags override the file.
+
+### Sampling
+
+- **Two-stage** is the regular peak-search default. Measure each point
+  once. Keep the two fastest loads per scenario, payload, transport and
+  completion mode, breaking ties in plan order. Also confirm each selected
+  RDMA load's TCP control, matching workers, connections and depth. Run
+  the selected points twice more (`--repeats 3` includes discovery).
+  The report ranks confirmed median throughput and uses independent
+  per-metric medians at those loads. The fixed CPU board uses pass one.
+  Discovery noise can miss peaks. For a single worker, the full profile
+  has 560 discovery points and at most 808 measurements.
+- **Exhaustive** repeats every point (1,680 full samples for one worker)
+  and reports peak samples. Use `--per-load` for medians instead. Smoke,
+  single-repeat, per-load and fixed runs default to exhaustive sampling.
+- **`--comparison fd-compare`** is a separate exhaustive comparison.
+  It pairs dedicated FD with SharedFd on each native load and reports
+  median throughput and CPU/op changes relative to FD. No TCP, rsocket,
+  busy-poll or explicit completion override. The one-worker full grid
+  has 1,620 samples before device limits.
+
+### Runners and recovery
+
+Regular hardware collections default to **SSH**. FD comparisons and the
+[bundled QEMU inventory](../e2e/inventory_local.py) default to **Ansible**.
+Override either with `--runner`. The `just` recipe uses `build/inventory.json`;
+the Python CLI defaults to the QEMU inventory. Set `ANSIBLE_INVENTORY` or
+`--inventory` to override it. QEMU playbooks use the bundled
+[Ansible configuration](../e2e/ansible.cfg) unless `ANSIBLE_CONFIG` is set.
+Ansible discovers both hosts and handles requested reboots for either runner.
+
+The SSH runner resolves `vm1` and `vm2` using `ansible-inventory` once,
+then runs fresh processes with bounded SSH sessions. It needs `ansible_host`,
+noninteractive OpenSSH, Python 3.10+, Linux 5.3+ with `pidfd_open`, `~/bin`
+binaries and `~/certs` on both hosts. Each supervisor stops its child on
+SSH control-pipe EOF. SSH honors `ansible_user`, `ansible_port`, `ansible_ssh_private_key_file`
+and `ansible_ssh_common_args`. Use Ansible for connection plugins and
+other inventory settings. Both runners use `vm1`'s private `rdma_ip` if set.
+
+Each remote endpoint needs `--min-available-mb` (default 256) free before
+launch. `--settle` pauses between measurements. Reboots default to `never`.
+Only an explicit CLI flag can enable them, including on resume: `--reboot
+sweep` at RDMA sweep boundaries or `--reboot each` between samples.
+YAML alone cannot enable reboots. Use only on dedicated test hosts.
 
 ## Local RXE stream comparison
 
-See the [v1/v3 results and CPU investigation](../../docs/bench/local-rxe-streams.md)
-for measured throughput, latency and retry counts at different depths.
+```sh
+just bench run --local --device rxe0 --transport send-recv,rsocket \
+    --completion-mode default,busy-poll --connections 1,4 --in-flight 1,4
+just bench run --local --transport read-ring --baseline build/bench/local-rxe/PREVIOUS
+```
 
-Use one Linux host for quick v3 and rsocket iterations. This is a separate `stream-echo`
-comparison, not the two-VM grid. It needs an existing active `rxe*` link with
-one global IPv4 address, two physical cores available to the process, Python 3,
-`rdma`, `ip`, `taskset` and the usual Rust build dependencies. It does not
-configure devices, require certificates or use Ansible.
+Local runs build the release benchmark and pin the two endpoints to
+different physical cores. They require an active RXE link with one global
+IPv4 address, `rdma`, `ip` and `taskset`. No Ansible or certificates are
+needed. Defaults: read-ring, one worker, one connection, depth four, 64 B,
+3 repeats, 2 s warmup and 5 s measurement. `default` means `shared-fd`
+for native streams and `blocking` for rsocket. `--dry-run` skips building
+and probing. Baselines must have matching hardware and points. RXE counters
+are link-wide; record private library overrides separately. Check the
+[rsocket shutdown caveat](../../docs/design/rsocket/README.md#connection-scaling-and-blocking-overhead).
+
+## Results
+
+Every invocation stores a separate `build/bench/<environment>/<UTC timestamp>/`
+archive (override the root with `--output`). `plan.json` records points,
+settings, command and build revision (`--commit` for a different deployed
+revision). `environment.json` records hardware. `results/00000-1.json`
+means point zero, repeat one. A failed endpoint, invalid metadata, request
+errors or an empty measurement stops the run. Failed attempts stay under
+`failures/`, not in the tables. Optional logs are under `logs/<sample>/`.
 
 ```sh
-just bench-local                             # read-ring, depth 4
-just bench-local transport=send-recv in_flight=1,4,8
-just bench-local transport=credit-ring repeats=1 warmup=1 duration=3
-just bench-local transport=send-recv,rsocket completion_mode=default,busy-poll in_flight=1,4
+just bench collect --resume latest
+just bench report build/bench/ENVIRONMENT/TIMESTAMP
 ```
 
-The recipe builds both release binaries, pins each to a different physical
-core and runs each workload for the requested repeats. Both
-endpoints use the RXE interface address and a dynamically allocated RDMA port.
-Use `device=rxe0` to select among multiple active RXE links. Defaults are one
-worker per endpoint, `connections=1 payload=64 repeats=3 warmup=2 duration=5`
-(times in seconds). `transport`, `in_flight`, `connections` and `payload` accept
-comma-separated lists. Ring settings follow the [stream collector](../e2e/README.md#v3-stream-benchmarks),
-including a credit window of seven. Without `just`, build with
-`cargo build --release -p rdma-io-bench` and run `python3 tests/benchv3/local.py`
-with the same options from the repository root.
+Use `--resume <directory>` for a specific remote collection. Repeat
+non-default reboot and revision overrides. The plan, hardware and revision
+must still match. Validated measurements are reused and the shortlist
+is reconstructed from the first pass. `status.json` records the final
+selection. `summary.csv` retains all samples, including discovery-only
+rows. `report.md` contains the relevant comparison tables.
 
-Omitting `completion_mode` or selecting `default` uses `shared-fd` on native
-v3 streams and `blocking` on [rsocket](../../docs/design/rsocket/README.md).
-Use `completion_mode=fd` to reproduce dedicated FD runs, or
-`completion_mode=fd,shared-fd` for a local comparison. Both native and
-rsocket echo support `busy-poll`. Each selected mode is passed to both endpoints
-as `--completion-mode` and reported separately. Rsocket is not a v3 API
-and is opt-in for local echo only, not part of the fixed two-host grid.
-CPU/op includes all client threads, including the blocking poller.
-For multi-connection rsocket runs, check the [librdmacm version and
-shutdown caveat](../../docs/design/rsocket/README.md#connection-scaling-and-blocking-overhead).
-Record any private native library overrides separately; the runner does
-not detect them when matching baselines.
+This replaces `run-bench`, `bench-local`, `bench-collect`, `bench-report`,
+the matrix recipes and the old shell and fixed-grid launchers. The CLI
+no longer produces flat filenames or HTML charts. Published historical
+examples refer to the tools at their recorded revisions.
 
-The runner prints the collection path under `build/bench/local-rxe/`. Pass
-`baseline=<previous-collection-directory>` with the same workload, completion
-mode and host settings to compare throughput and CPU/op against that run.
-Plans without completion metadata cannot be used as new baselines. Archived v1/v3
-pairs can still be reported, but do not match a new v3-only plan.
-`just bench-report <collection-directory>` regenerates the CSV and Markdown.
-Only validated samples with clean client and server exits enter `results/`;
-`logs/` retains both process logs and raw client output, including failures.
-Retry counters cover the entire RXE link, including warmup and concurrent
-traffic. Keep it otherwise idle. Use hardware to confirm performance changes:
-RXE shares the host CPU and doesn't traverse the physical network.
-
-## Two-VM prerequisites
-
-- Two RDMA-capable VMs already provisioned and described by the e2e inventory
-  (`../e2e/inventory_local.py`; server `vm1`, client `vm2`). Provisioning the VMs is out of scope
-  for this tooling.
-- The release binaries built and deployed to the VMs — see
-  [run-procedure Steps 0–2](../../docs/benchv3/run-procedure.md).
-- `python3`, `ansible`, and `just` on the control node.
-
-## Quickstart
-
-**1. Preview the plan (no VMs touched).** Always dry-run first to see the exact coordinates:
-
-```
-python3 tests/benchv3/run_matrix.py --vcpu 64 --scenario echo --dry-run
-```
-
-`--vcpu` is the target VM's vCPU count — it sets `threads = vcpu` and `connections = mult × vcpu`.
-Determine it once with `nproc` on the VM.
-
-**2. Run a sweep.** Drop `--dry-run` to execute. Each coordinate is driven through
-`../e2e/playbooks/bench_run.yml`; results land under `results/` (git-ignored):
-
-```
-python3 tests/benchv3/run_matrix.py --vcpu 64 --scenario echo
-```
-
-**3. Generate tables.** Emit a full board (every Table A + Table B for a scenario/payload) in one
-call, or a single table:
-
-```
-# whole echo / 64 B board:
-python3 tests/benchv3/report.py --results-dir tests/benchv3/results --all --scenario echo --payload 64
-
-# one Table A coordinate:
-python3 tests/benchv3/report.py --results-dir tests/benchv3/results \
-  --table a --scenario echo --payload 64 --connections-mult 1 --in-flight 64
-
-# one Table B (concurrency grid for a transport path):
-python3 tests/benchv3/report.py --results-dir tests/benchv3/results \
-  --table b --scenario echo --payload 64 --transport "read-ring (arm-park)"
-```
-
-Paste the emitted Markdown into a curated copy under
-[`docs/benchv3/results-template.md`](../../docs/benchv3/results-template.md) (the `SKU:` field is
-left blank for you to fill). **Only the curated tables are committed — never the raw `results/`
-artifacts.**
-
-## `run_matrix.py` reference
-
-| Flag | Meaning |
-|---|---|
-| `--vcpu N` (required) | Target VM vCPU count → `threads=N`, `connections=mult×N`. |
-| `--scenario {echo,grpc,http1}` | Limit to scenario(s) (repeatable). Default: all. |
-| `--path LABEL` | Limit to transport-path label(s) (repeatable). Default: all. |
-| `--connections-mult {1,2,4}` | Limit to connection multiple(s) (repeatable). |
-| `--in-flight N` | Limit to in-flight depth(s) (repeatable). HTTP/1.1 stays at 1 regardless. |
-| `--payload {64,8192}` | Limit to payload size(s) (repeatable). |
-| `--duration S` / `--warmup S` | Fixed run controls (default 10 s / 3 s). |
-| `--results-dir DIR` | Where identity-named results land (default `tests/benchv3/results`). |
-| `--inventory PATH` | Ansible inventory (default the in-repo `tests/e2e/inventory_local.py`). |
-| `--playbook PATH` | Orchestration playbook driven per coordinate (default `tests/e2e/playbooks/bench_run.yml`). |
-| `--reboot-playbook PATH` | Playbook used by `--reboot-between` (default `tests/e2e/playbooks/reboot_vms.yml`). |
-| `--reboot-between` | Reboot the VMs at each sweep boundary (a change of `(scenario, transport-path)` group). |
-| `--loaded-latency` | Open-loop loaded tail-latency sweep: one `--scenario` (echo/http1) across `--rate` levels. |
-| `--matched-throughput` | Open-loop matched-throughput comparison: every transport path at one `--rate`. |
-| `--rate N` | Open-loop target request rate (req/s), repeatable for `--loaded-latency`. Maps to the client's `--target-rps` (`bench_target_rps`). |
-| `--dry-run` | List the planned coordinates and exit — run nothing. |
-
-The default closed-loop grid and the open-loop offered-load scenarios are mutually exclusive per
-invocation: pass `--loaded-latency` or `--matched-throughput` (with `--scenario` + `--rate`) to run
-the open-loop coordinates, or omit both for the fixed saturation grid. `report.py` mirrors this with
-its own `--loaded-latency` / `--matched-throughput` / `--rate` board renderers. See the
-[offered-load scenarios](../../docs/benchv3/scenario-matrix.md#offered-load-scenarios-open-loop).
-
-Defaults for the inventory/playbook/results paths are resolved relative to the repo root, so the
-tool works regardless of the caller's working directory.
-
-The fixed grid runs each native coordinate once with `shared-fd`, not once
-per completion mode. TCP has no RDMA completion mode. The grid axes,
-path→mode/transport mapping, and the invalid-coordinate rules (no gRPC busy/park;
-HTTP/1.1 in-flight=1; 8 KiB → ring message size on ring transports only: 8192 for echo,
-9216 for the framed gRPC / HTTP-1.1 paths) are encoded once in
-`grid.py` from the [scenario matrix](../../docs/benchv3/scenario-matrix.md) — this tool does not
-re-document them.
-
-### Result naming (collision-proof)
-
-Each result is saved as:
-
-```
-results/bench-<scenario>-<path>-<mode>-<transport>-<conns>conn-<threads>thr-<inflight>if-<payload>B-<utc>-<commit>-<runid>.json
-```
-
-with a `.meta.json` provenance sidecar carrying what the result JSON does not record (duration,
-warmup, vCPU, connection multiple, commit, run id). Because the name embeds the **mode/transport**,
-the **payload**, a UTC timestamp, the git commit, and a per-invocation run id, runs across
-coordinates, payloads, repeats, days, and machines never overwrite each other. A
-`run-summary-<runid>.json` records which coordinates succeeded or failed (a single coordinate
-failure — including a launcher error such as a missing `ansible-playbook` — never aborts the sweep).
-When a `results/` directory accumulates multiple sweeps or SKUs, pass `report.py --run-id <id>` to
-scope a report to one sweep. The fixed-grid report rejects mixed RDMA stream API versions
-and completion modes, including missing versus explicit metadata. TCP baselines remain
-unversioned. `report.py` ignores the `.meta.json` sidecars and the run summary
-when parsing results (it reads the sidecars only for caption provenance).
-
-A single coordinate failure never aborts the sweep — it is recorded and the sweep continues.
-
-## Validating without a cloud
-
-You can smoke-test the **Python tooling and `--dry-run` planning** locally without two cloud VMs by
-bringing up a software-RDMA device:
-
-```
-just setup-siw    # or: just setup-rxe
-```
-
-A full two-VM (`vm1`/`vm2`) sweep still needs the two-host inventory above; the loopback path only
-validates the tool wiring and the planned coordinates. The unit tests
-(`python3 -m unittest discover -s tests/benchv3/tests`) exercise grid expansion, result naming, and
-table rendering with no VMs at all.
+Run the offline tests with `python3 -m unittest discover -s tests/benchv3/tests`.

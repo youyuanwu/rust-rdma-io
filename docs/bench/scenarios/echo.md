@@ -2,8 +2,10 @@
 
 Use `--mode stream-echo` with `send-recv`, `read-ring` or `credit-ring` for
 [v3 RDMA streams](../../../tests/e2e/README.md#v3-stream-benchmarks).
-Use `--mode echo --transport tcp` for the kernel baseline. Both echo bytes
-without TLS, gRPC or HTTP framing.
+The [regular two-host sweep](../../../tests/e2e/README.md#hardware-sized-benchmark-collection)
+compares native shared FD and [rsocket](../../design/rsocket/README.md)
+blocking against busy-poll on each transport. Use `--mode echo --transport tcp`
+for the single kernel baseline. All paths echo bytes without TLS, gRPC or HTTP framing.
 
 `--in-flight N` bounds outstanding fixed-size requests per connection.
 A response counts only after reading the full payload. `--target-rps` sets

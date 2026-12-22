@@ -249,10 +249,10 @@ jobs:
           sg libvirt -c "./tests/e2e/run_tests.sh playbooks/deploy_bench.yml"
 
       - name: Run benchmark (rh2)
-        run: sg libvirt -c "./tests/e2e/run_bench.sh --mode rh2"
+        run: sg libvirt -c "cd tests/e2e && python3 ../benchv3/cli.py run --runner ansible --mode rh2"
 
       - name: Run v3 stream echo smoke test
-        run: sg libvirt -c "./tests/e2e/run_bench.sh --mode stream-echo"
+        run: sg libvirt -c "cd tests/e2e && python3 ../benchv3/cli.py run --runner ansible --mode stream-echo"
 
       - name: Destroy VMs
         if: always()
