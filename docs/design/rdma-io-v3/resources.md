@@ -21,8 +21,8 @@ On establishment the progress task queries `max_rd_atomic` before publishing
 the connected QP. For an IB/RoCE CM connection **only** `EOPNOTSUPP` permits
 falling back to `rdma_init_qp_attr` for RTS, with `IBV_QP_MAX_QP_RD_ATOMIC`
 present in the returned mask. These are the [CM settings used for RTS](https://github.com/linux-rdma/rdma-core/blob/v50.0/librdmacm/cma.c#L1307-L1324),
-not the device maximum. Both paths cap outbound READs and atomics together at the same requested
-initiator depth as v1 (`ConnParam::default()`, currently one). A negotiated
+not the device maximum. Both paths cap outbound READs and atomics together at
+the requested initiator depth (`ConnParam::default()`, currently one). A negotiated
 zero remains zero. Missing or failed discovery logs a warning and leaves READ and atomic initiation
 disabled without disabling SEND, RECV or WRITE. No device query runs on the
 submission path.

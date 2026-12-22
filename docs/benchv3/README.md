@@ -5,11 +5,11 @@ workload grid, and how results are organized over time**. It is the framework gl
 benchmark binaries, the orchestration, and the curated result tables together — modeled on the
 [tonic-h3 bench framework](https://github.com/youyuanwu/tonic-h3/blob/main/docs/bench/README.md).
 
-> **v3 vs the original [`docs/bench`](../bench/README.md).** The original bench tree characterizes
-> each transport by **hunting for its peak** (a bespoke, hand-tuned config per number). Bench v3
-> instead runs a **small fixed grid** that every transport is measured at *identically*, so
-> numbers are directly comparable and trivially reproducible. `docs/bench` remains the historical
-> peak-finding record; v3 is the going-forward, fixed-workload framework.
+> **Bench v3 names the grid, not the transport API.** The
+> [July 2026 results](../archive/v1/benchv3/results/README.md) used the retired
+> v1 implementation. Use the current [v3 streams](../design/rdma-transport-comparison.md)
+> for new runs. See [benchmarks](../bench/README.md) for experiments
+> outside this fixed grid.
 
 ## Audience & purpose
 
@@ -63,9 +63,10 @@ No framework edits are needed — the grid definition and table shapes are reuse
 
 | Doc | Purpose |
 | --- | ------- |
+| [V3 performance roadmap](../design/rdma-io-v3/performance.md) | Optimization decisions and the experiments behind them |
 | [scenario-matrix.md](scenario-matrix.md) | What/why we measure — transports, scenarios, the fixed grid, and the open-loop offered-load scenarios (single source of truth) |
 | [results-template.md](results-template.md) | Reusable blank result tables + how to fill a cell |
-| [results/](results/README.md) | Collected results from a real two-VM run (per scenario × payload), with coverage caveats |
+| [V1 results archive](../archive/v1/benchv3/results/README.md) | Historical two-VM measurements and coverage caveats |
 | [run-procedure.md](run-procedure.md) | How to run the grid with the real tooling + caveats |
 | [../../tests/benchv3/README.md](../../tests/benchv3/README.md) | The in-repo grid runner + report generator (`run_matrix.py` / `report.py`) |
 | [../bench/metrics.md](../bench/metrics.md) | Authoritative metric definitions (req/s, p50/p99 tail latencies, CPU/op, cores busy, peak RSS, Gbps; v3 also reports p95) |

@@ -405,7 +405,7 @@ These results used Linux `7.0.0-1020-azure` with `rdma-core` and
 `ibverbs-providers` `50.0-2ubuntu0.2`. They do not cover key recycling,
 physical device removal or hardware providers.
 
-Test both completion modes. Race close with direct posting and ticket drop;
+Test dedicated FD, shared FD and busy polling. Race close with direct posting and ticket drop;
 exercise a peer with no receives, pending RECV, failed bind and driver abort.
 Inject CQ failure, device removal and failed deregistration in a test backend.
 Check that every accepted WR is matched once or explicitly quarantined, that

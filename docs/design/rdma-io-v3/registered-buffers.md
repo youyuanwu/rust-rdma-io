@@ -193,7 +193,7 @@ local close ends it after queued messages drain.
 
 ## Copy boundaries
 
-In both completion modes this removes [stream staging copies](../DataPathCopies.md)
+In all completion modes this removes [stream staging copies](../rdma-transport-comparison.md#what-a-ring-does-and-does-not-save)
 when applications produce or consume bytes in place. Data already in
 unregistered memory still needs registration or a copy. This is a claim
 about application payload copies, not provider internals or throughput.

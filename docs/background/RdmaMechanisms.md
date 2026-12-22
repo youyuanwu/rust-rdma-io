@@ -1,14 +1,9 @@
 # RDMA mechanisms: Send/Recv, Write, Write+Imm, and Read
 
-A conceptual primer on the RDMA data-path operations and how they work, so the
-transport code in this repo (and the design docs) make sense. This is the
-*background* companion to the design-level
-[RdmaOperations.md](../design/RdmaOperations.md) (which analyzes the
-performance trade-offs and why `AsyncRdmaStream` defaults to Send/Recv) and to
-the three transport write-ups
-([send-recv](../design/rdma-transport-layer.md),
-[read-ring](../design/rdma-read-ring-transport.md),
-[credit-ring](../design/rdma-credit-ring-transport.md)).
+This primer explains the verbs behind the [v3 operations](../design/rdma-io-v3/operations.md)
+and [byte streams](../design/rdma-transport-comparison.md). The diagrams
+describe a hardware NIC. Software providers such as RXE and SIW use host
+CPU and kernel work even on the data path.
 
 ## Why RDMA is different
 
@@ -23,9 +18,9 @@ path. Two properties drive everything below:
   application buffers, so there is no kernel socket-buffer copy. The buffers must
   be **registered** first (see below).
 
-That is why RDMA wins CPU-efficiency and tail latency in the benchmarks
-([grpc](../bench/scenarios/grpc.md), [echo](../bench/scenarios/echo.md)): the per-message cost
-is a few doorbells and completions, not syscalls + a kernel stack traversal.
+Neither property guarantees a performance win over TCP. Compare the same
+workload on the same provider and distinguish direct NIC placement from
+copies made by the stream API.
 
 ## The building blocks
 
@@ -47,8 +42,8 @@ is a few doorbells and completions, not syscalls + a kernel stack traversal.
   Connected) QPs — ordered, acked, retransmitted, like TCP.
 - **Work Request (WR) / Work Queue Element (WQE)** — one posted operation
   ("write these bytes to that remote address", "here is a buffer to receive
-  into"). Posting is a user-space memory write + a **doorbell** (an MMIO write
-  that tells the NIC "new work"); no syscall.
+  into"). A typical hardware provider posts by writing memory and ringing
+  a **doorbell** (an MMIO write that tells the NIC "new work").
 - **Completion Queue (CQ)** — where the NIC posts a **Work Completion (WC)** when
   a WR finishes. You either **poll** the CQ or arm it for an **event** (wakeup).
   A completion carries status, byte count, and (for some ops) the *immediate*
@@ -60,9 +55,10 @@ is a few doorbells and completions, not syscalls + a kernel stack traversal.
     target *your* memory. No rkey exchange, no one-sided access.
 - **Protection Domain (PD)** — the trust boundary tying QPs and MRs together.
 
-**Signaled vs unsignaled** — a Send-side WR can be *unsignaled* (no completion)
-to save CQ traffic; you periodically post a signaled one to reclaim the queue.
-Recv WRs always complete.
+**Signaled vs unsignaled** — some configurations can omit successful
+send-side completions. V3 currently signals every send-side WR. See
+[completion and reclamation](../design/rdma-io-v3/teardown.md#what-proves-local-completion)
+before considering selective signaling.
 
 ## The operations
 
@@ -78,7 +74,7 @@ completion carrying the byte count.
 
 ```
 sender                                   receiver
-  post_recv(buf) ×N   (ahead of time) ──►  [RQ has buffers waiting]
+                                         post_recv(buf) ×N ahead of time
   memcpy app→send_mr
   post_send(SEND) ─────── data ──────────► NIC DMAs into next posted buf
   send completion (SQ)                      recv completion (RQ): buf, len
@@ -113,16 +109,15 @@ initiator                                target
 ### Write with Immediate (one-sided data + a notification)
 
 Like Write, but carries a small 32-bit **immediate** value and **consumes one
-Recv WR** on the target, producing a **recv completion** there. So the data lands
-zero-copy in the target's memory *and* the target's CPU is woken with the
-immediate as an index/length/tag.
+Recv WR** on the target, producing a **recv completion** there. The target
+can poll for the completion or arm the CQ for notification.
 
 ```
 initiator                                target
-  post_recv(doorbell) ×N (ahead)  ──────►  [RQ has "doorbell" WRs waiting]
+                                           post_recv(doorbell) ×N ahead of time
   post_send(WRITE_WITH_IMM,                NIC DMAs data into target ring, and
             raddr, rkey, imm) ── data ───► consumes one doorbell WR →
-                                           recv completion: imm (virtual idx/len)
+                                           recv completion: imm (offset/length)
 ```
 
 - **Direct placement plus a wakeup:** the bytes arrive in the ring.
@@ -165,22 +160,21 @@ Two caveats:
   target CPU's own atomics or a second NIC (`IBV_ATOMIC_GLOB`). Don't assume an
   RDMA `FetchAndAdd` and a local `fetch_add` on the same word are mutually
   atomic unless the platform guarantees it.
-- **Not universally supported** — on the MANA RoCEv2 VMs here (and rxe/siw)
-  atomics are effectively unavailable; the integration tests self-skip them. The
-  byte-stream transports therefore use Write/Read/Send, not atomics, on the data
-  path.
+- **Not universally supported.** Check [atomic capabilities on the
+  connection](../design/rdma-io-v3/operations.md#remote-atomics). The
+  byte streams do not depend on atomics.
 
 ### At a glance
 
-| Operation | Sides | Remote CPU | Notifies remote? | Zero-copy recv | iWARP |
+| Operation | Sides | Remote CPU | Notifies remote? | Payload destination | iWARP |
 |-----------|-------|-----------|------------------|----------------|-------|
-| Send/Recv | two | yes (pre-post) | recv completion | no (1 copy) | ✅ |
-| Write | one | no | no | n/a | ✅ |
-| Write+Imm | one | yes (recv WR) | recv completion + imm | yes | ❌ |
-| Read | one | no | local only | n/a | ✅ |
-| Atomics | one | no | local only | n/a | partial |
+| Send/Recv | two | yes (pre-post) | recv completion | posted receive buffer | ✅ |
+| Write | one | no | no | remote MR | ✅ |
+| Write+Imm | one | yes (recv WR) | recv completion + imm | remote MR | ❌ |
+| Read | one | no | local only | local MR | ✅ |
+| Atomics | one | no | local only | local MR for original value | partial |
 
-(See [RdmaOperations.md](../design/RdmaOperations.md) for the performance
+(See [RdmaOperations.md](../archive/v1/design/RdmaOperations.md) for the performance
 analysis and citations — FaSST/Demikernel — behind choosing two-sided vs
 one-sided.)
 
@@ -207,27 +201,24 @@ time you reap the **recv completion** from the CQ (`ibv_poll_cq`), the payload h
 
 > reap the completion first, **then** read the buffer.
 
-You do **not** poll the buffer bytes, and you do **not** need an "atomic read":
-once the completion is in, the NIC will not touch that buffer again until you
-re-post it, so it is stable and a plain load is correct. (An RDMA *atomic* is a
-different thing — a one-sided CAS/FAA op, see §Atomics — not how you read a
-received message.)
+For an ordinary private RECV slot, a successful completion returns the
+destination to the application. **A WRITE_WITH_IMM completion does not
+freeze the remote-write region.** The peer can still overwrite the bytes.
+V3 copies validated ranges into private storage under a registration hold;
+it never borrows a ring payload as a Rust slice.
 
 The one ordering nuance: the load of the buffer must not be *speculated ahead of*
 the load of the completion. `ibv_poll_cq` (and fast-path providers that read the
 CQE straight from memory) insert the necessary **acquire barrier** between "saw
 the CQE" and "read the data", so ordinary code gets this for free; only if you
-hand-roll CQE polling do you owe the fence yourself. This is why the async layer
-here reads received data only *after* `AsyncCq` returns the completion (see
-[async_cq.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs)), never by peeking at the ring.
+hand-roll CQE polling do you owe the fence yourself. V3 uses the
+[provider's CQ polling path](../../rdma-io/src/v3/completion.rs).
 
-### Plain Write — no completion, so you poll the buffer
+### Plain Write needs a separate signal
 
-A one-sided Write produces **no remote completion**, so the CPU's only signal is
-the memory itself — and the torn-during-DMA problem is now yours to solve: you
-cannot trust "the last byte", you need a marker written *after* the data (a
-separate flag Write on an RC QP, which RC orders after the payload) or an
-intra-cacheline version/checksum. That is the memory-polling case in
+A plain Write produces **no remote completion**. A protocol can send a
+separate notification or use a memory marker with explicit ordering and
+visibility guarantees. Do not infer completion from the last payload byte. See
 [§Three ways to learn "the data arrived"](#three-ways-to-learn-the-data-arrived-memory-cq-kernel-event).
 
 ### Across cores
@@ -240,61 +231,47 @@ handling needed.
 
 ## Flow control and the receiver-not-ready trap
 
-One-sided Write/Read cannot overrun anything by themselves, but the moment you
-build a **byte stream** on top you need flow control so the sender does not
+Registration bounds do not protect unread data within a ring. A **byte
+stream** needs flow control so the sender does not
 overwrite unread data or exhaust the receiver's doorbell WRs. The two ring
 transports here solve it differently — and the difference is the crux of a
 gotcha:
 
 - **Read-ring (pull, silent):** the receiver advances a *consumed-head* offset in
   its own memory as it drains; the sender **pulls** that head with a one-sided
-  **Read** before writing. The relief is silent — no message lands on the sender,
-  so the sender must issue a Read to learn about it.
+  **Read** when refreshing its cached value. Writes can continue during
+  that READ. A blocked sender also uses READs as a
+  [heartbeat](../design/rdma-io-v3/ring-streams.md#read-ring-fast-path).
 - **Credit-ring (push, self-notifying):** the receiver **sends credits back** as
   it drains, which land on the sender's CQ and wake it. The relief *is* a
   notification.
 
 That "pull-based and silent vs push-based and self-notifying" distinction is why
 read-ring had a subtle bidirectional stall under concurrent gRPC streams — see
-[read-ring-concurrent-stream-deadlock.md](../bugs/read-ring-concurrent-stream-deadlock.md).
+[read-ring-concurrent-stream-deadlock.md](../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
 
 ## Three ways to learn "the data arrived": memory, CQ, kernel event
 
-A one-sided **Write** (and an atomic's result on the *target*) produces **no
-completion on the remote side** — the bytes just appear in registered memory. So
-how does the receiver find out? There are three levels, and only the last one
-touches the kernel:
+A plain **Write** produces no remote completion. A notification protocol
+can use memory polling or a separate operation that generates a CQ entry.
+An event channel provides a way to wait for such entries without spinning.
 
 1. **Poll the MR (the memory itself).** The receiver spins reading a flag /
    sequence number / tail pointer *in its own registered buffer*. Because the
    sender's Write DMA'd straight into that memory, the update is visible with
-   **no verbs call, no CQ, no kernel** — the lowest-latency option and the only
-   way to observe a *plain* Write. This is the standard polled-ring pattern
-   (HERD, FaRM, rsocket, msquic-RDMA).
-2. **Poll the CQ (`ibv_poll_cq`).** Also kernel-bypass and wakeup-free, but it
-   requires the op to *generate a completion* — i.e. **Send/Recv** or
-   **Write+Imm**, not a plain Write. Most designs spin here. `ibv_poll_cq` is a
-   plain **userspace load of the CQ ring** (host memory the NIC DMAs CQEs into) —
-   no syscall. A poll-only CQ needs **no completion channel and no fd** (create it
-   with a null channel); the NIC raises **no interrupt** and touches no fd unless
-   you *arm* it (below). So there is no wasted NIC/kernel work — the only cost is
-   the spinning core.
-3. **Kernel event (`ibv_get_cq_event`).** *Opt in* by arming the CQ
-   (`ibv_req_notify_cq`): that asks the NIC to raise **one MSI-X interrupt** on
-   the next completion, which the kernel turns into readability on the completion
-   channel's **fd**; you block there (or epoll it) instead of spinning. This is
-   the only path that needs the fd and the only one that enters the kernel; (1)
-   and (2) avoid it, trading a **busy-spun core** for latency.
+   **no verbs call or CQ** on a coherent platform with a suitable protocol.
+2. **Poll the CQ (`ibv_poll_cq`).** The operation must generate a receive
+   completion, as **Send/Recv** and **Write+Imm** do, unlike a plain Write.
+   On providers that map the CQ into userspace, polling can read entries
+   directly from host memory without a syscall. A poll-only CQ needs **no
+   completion channel or fd**. Spinning avoids wakeup latency but consumes CPU.
+3. **Kernel event (`ibv_get_cq_event`).** Arm the CQ with `ibv_req_notify_cq`
+   to request a one-shot notification. The provider signals the completion
+   channel, typically via a hardware interrupt on a physical NIC. A runtime
+   can wait for the channel's **fd** to become readable instead of spinning.
 
-   **The interrupt never writes the CQE.** In *all three* cases the NIC itself
-   **DMAs the CQE straight into the CQ ring in host memory** — the CPU is passive
-   during that write. Arming (case 3) changes only *notification*: after the NIC
-   has already DMA'd the CQE, it *additionally* raises the MSI-X interrupt, whose
-   sole job is to **wake a parked CPU** so it can run `ibv_poll_cq` and read the
-   CQE the NIC placed there. So the ordering is always **NIC DMAs CQE → (opt-in)
-   interrupt wakes the CPU → CPU polls the ring**; the interrupt is a doorbell,
-   not the producer of the CQE. Busy-poll (cases 1–2) simply skips the interrupt
-   and discovers the same DMA'd CQE by spinning on the ring's ownership bit.
+   **An event is not a completion.** In cases 2 and 3 the application
+   must still poll the CQ. Case 1 needs no remote CQ entry.
 
 ### Doing (1) correctly — the ordering trap
 
@@ -315,103 +292,44 @@ DMA'd update with no explicit flush; non-coherent setups need barriers.
 
 ### Why the transports here use the CQ, not memory polling
 
-The ring transports could spin on their recv ring (case 1), but they use
-**Write+Imm doorbell completions** (case 2) instead because they integrate with
-**tokio/async**: async needs a *waker*, which a CQ event supplies cheaply, whereas
-pure memory polling would need a dedicated spinning thread per connection — which
-does not fit the many-connection async model. The read-ring transport does still
-use case-(1)-style reads on the *sender* side: it issues a one-sided **Read** to
-pull the peer's consumed-head value out of the peer's MR, learning how much space
-freed up without asking the peer to send anything.
+On connections that support immediate data, both rings use `WRITE_WITH_IMM`.
+A successful receive completion signals that the corresponding write has
+landed and carries the record's offset and length in the immediate word.
+The driver checks completion status and uses the QP number to route entries
+from a shared CQ to the right connection. In FD modes, channel readiness
+wakes the driver, which polls the CQ and wakes the relevant tasks.
+
+A plain Write to a memory marker provides no such wakeup. One poller can
+scan many connections, but it must keep checking markers even on idle
+connections or arrange a separate notification. The protocol must also
+order each marker after its payload and communicate the record boundaries.
+
+The read-ring sender fetches the peer's consumed head with an RDMA READ.
+It waits for the local READ completion, not a change to a memory location
+it polls.
 
 ### Kernel bypass: which to poll, and busy-poll vs arm-and-park
 
-For a kernel-bypass design the choice is **(1) vs (2)** — both stay in userspace;
-only **(3)** enters the kernel. And it is not a free choice: it is dictated by
-the data-path op.
-
-- Data path is **Send/Recv or Write+Imm** (generates a completion) → poll the
-  **CQ** with `ibv_poll_cq`. The completion gives you an ordered "data landed"
-  signal *plus* the byte count, immediate, and error status for free, and **one
-  CQ demultiplexes many QPs**, so a single poll loop serves many connections.
-- Data path is a **plain Write** (no completion) → you have nothing to poll on
-  the CQ; you **must** poll the **MR** with the ordering-marker discipline above.
-  This wins the last ~100 ns of latency but you reimplement framing, length, and
-  flow control yourself, and you need a spinner **per** buffer.
-
-**Recommendation:** for a general transport, prefer **`ibv_poll_cq`** (case 2) —
-simpler, correct-by-construction ordering, and it scales across connections.
-Reach for MR polling (case 1) only for a bespoke single-stream, lowest-latency
-path where you own the wire format.
-
-**Busy-poll vs arm-and-park.** Pure kernel bypass means spinning `ibv_poll_cq`
-with *no* arming and *no* `ibv_get_cq_event` — fully userspace, but it **burns
-100% of a core**. That is fine for one or a few streams on a dedicated poller
-thread; it does **not** scale to hundreds of connections in an async runtime (you
-cannot spin a core per connection). So:
-
-- **Dedicated low-latency service, few streams** → busy-poll `ibv_poll_cq`
-  (case 2, no arming), or MR-poll (case 1) for the absolute floor.
-- **Many connections / async** → `ibv_poll_cq` fast-path **plus an arm+event idle
-  fallback** — kernel-bypass while completions flow, and 0 CPU (a kernel wakeup)
-  only when a connection goes idle. That is exactly the drain-after-arm hybrid in
-  [async_cq.rs](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/async_cq.rs) this library uses.
-
-**Where the CPU actually goes in busy-poll.** A useful way to read the split: in
-busy-poll the **NIC/RDMA engine itself consumes no CPU at all** — moving the
-bytes (DMA into the registered ring), consuming the recv WR, and writing the CQE
-into the CQ ring are all done by the NIC's DMA engines over PCIe, with no CPU
-cycles, no interrupt, and no kernel. The **only** CPU cost on the completion path
-is your **userspace poll loop**: `ibv_poll_cq` is just a memory load checking the
-next CQE slot's ownership bit, and spinning that loop is what burns the 100 % core
-— it does so **whether or not traffic is flowing**, because it spins on an empty
-ring while idle. Two caveats keep this honest:
-
-- **It is a whole core, busy or idle.** Busy-poll trades a fixed dedicated core
-  for latency (userspace poll in **ns** instead of the arm-park interrupt + epoll
-  wakeup in **µs**). This is why in the benchmarks busy-poll lights every core
-  regardless of the offered rate.
-- **"Only the poll uses CPU" covers completion *discovery*, not the whole
-  message.** After the poll reaps the CQE, the CPU still runs your code to
-  *process* it, and for **Send/Recv or Write+Imm** the receive path still pays a
-  **CPU copy** out of the recv buffer into the application (see
-  [DataPathCopies.md](../design/DataPathCopies.md)). The ring transports keep the
-  *bulk data* zero-copy (it lands in the ring via the NIC's Write), so their
-  per-message CPU is essentially the poll + framing, not a data copy.
-
-Arm-park differs only in *notification*, not in who moves the data: the NIC still
-DMAs the CQE for free, but then raises an interrupt → kernel ISR → epoll → task
-wakeup, adding **kernel + interrupt CPU per wakeup** in exchange for letting the
-core sleep when idle. In **both** modes the NIC is CPU-free; they differ only in
-how the CPU *learns* a completion exists — spin (one dedicated core) vs interrupt
-(kernel wakeup per event).
+The [v3 driver](../design/rdma-io-v3/completion-modes.md) owns the CQ
+poller. It can share a pair of queues across many connections. Busy
+polling checks bounded batches and yields, but can occupy a full worker
+even when idle. FD drivers drain completions, arm, recheck and park.
+Both modes still pay for dispatch, scheduling and stream copies. See the
+[measured CPU breakdown](../bench/local-rxe-streams.md#read-ring-vs-rsocket-client-cpu).
 
 ## How this library's transports map to the mechanisms
 
-All three implement the same `Transport` trait and plug into `AsyncRdmaStream`
-(the `AsyncRead`/`AsyncWrite` adapter), so they are drop-in swappable:
-
-| Transport | Data path | Flow control | Notes |
-|-----------|-----------|--------------|-------|
-| **send-recv** (`SendRecvTransport`) | **Send/Recv** (two-sided) | receiver re-posts recv buffers | simplest, most portable (works on iWARP), 2 copies/msg — the default |
-| **read-ring** (`ReadRingTransport`) | **Write+Imm** into a remote ring | one-sided **Read** of the peer's consumed-head | zero-copy recv; pull-based flow control |
-| **credit-ring** (`CreditRingTransport`) | **Write+Imm** into a remote ring | **credit** returns from the receiver | zero-copy recv; push-based flow control |
-
-Both rings pre-post small **doorbell** Recv WRs whose only job is to catch the
-Write+Imm immediates (the immediate encodes a virtual index + length into the
-ring); the payload bytes are already DMA'd into the ring, so the receive side
-avoids the `recv_mr→app` copy that Send/Recv pays.
+`SendRecvStream` uses posted payload buffers. `ReadRingStream` and
+`CreditRingStream` use WRITE_WITH_IMM with an offset and length, plus the
+pull and push protocols described above. All three implement standard
+async byte-stream traits, not a shared wire format. Both rings
+[copy out of externally mutable storage](../design/rdma-io-v3/ring-streams.md#receive-copy-boundary).
 
 ## Where to go next
 
-- [RdmaOperations.md](../design/RdmaOperations.md) — perf analysis, why Send/Recv
-  is the default data path.
-- [rdma-transport-comparison.md](../design/rdma-transport-comparison.md) —
-  three-way comparison of the transports.
-- [rdma-read-ring-transport.md](../design/rdma-read-ring-transport.md) /
-  [rdma-credit-ring-transport.md](../design/rdma-credit-ring-transport.md) — the
-  ring designs in depth.
+- [Transport comparison](../design/rdma-transport-comparison.md) — choosing a stream.
+- [V3 ring streams](../design/rdma-io-v3/ring-streams.md) — flow control and release.
 - [rsocket](../design/rsocket/README.md), [msquic-rdma.md](msquic-rdma.md) — prior art for
   Write+Ring byte streams.
-- [read-ring-concurrent-stream-deadlock.md](../bugs/read-ring-concurrent-stream-deadlock.md)
+- [read-ring-concurrent-stream-deadlock.md](../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md)
   — how the silent pull-based flow control bit us and how it was fixed.

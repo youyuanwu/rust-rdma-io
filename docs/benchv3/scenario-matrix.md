@@ -8,13 +8,15 @@ grid rather than redefining it. For the framework overview start at the
 
 ## The fixed-workload principle
 
-The older [`docs/bench`](../bench/README.md) write-ups characterize each transport by
-**hunting for its peak** — every number is measured at a bespoke, hand-tuned
-`connections × in-flight × depth`. Bench v3 does the opposite: it runs a **small, fixed grid
-of coordinates** that every transport is measured at *identically*, so numbers are directly
-comparable (same coordinate across transports) and trivially reproducible (the grid is the
-spec). There is **no peak-finding and no per-run tuning** — every table cell is a fixed
-coordinate.
+The [archived v1 peak scoreboards](../archive/v1/README.md#benchmarks) report each
+transport's best result, which may occur at a different load. Some peaks came from
+systematic sweeps: the [single-core MANA collection](../archive/v1/bench/azure-mana-rocev2-small/README.md#collection-starting-2026-12-16-utc)
+ran three passes over the same eligible loads with adaptive stopping disabled.
+Those samples support matched-load comparisons even when the reported peaks do not.
+
+Bench v3 reports a **small, fixed grid of coordinates** instead of selecting peaks.
+Compare transports at the same coordinate. The grid specifies each table cell in
+advance, with **no peak-finding or per-run tuning**.
 
 The grid is defined **relative to the machine's vCPU count**, so the same document applies to
 any VM SKU: record the SKU's vCPU count and the multiples below resolve to concrete numbers.

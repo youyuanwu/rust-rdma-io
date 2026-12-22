@@ -90,5 +90,5 @@ TF_VAR_vm_memory_mb=4096 TF_VAR_vm_vcpus=4 ./tests/infra-local/scripts/start-vm.
 
 ## Design Documents
 
-- [QEMU Test Infrastructure](../../docs/future/QemuTestInfra.md)
-- [RDMA Benchmark Server & Client](../../docs/future/RdmaBenchmark.md)
+- [QEMU Test Infrastructure](../../docs/design/Internal/QemuTestInfra.md)
+- [RDMA Benchmark Server & Client](../e2e/README.md#benchmarking)

@@ -222,7 +222,7 @@ async fn tonic_tls_over_rdma_read_ring() {
 // bench tool's `rh2 --in-flight` (concurrent RPCs per connection) at unit-test
 // scale, exercising the encrypted concurrent-RPC gRPC-over-RDMA path — the
 // scenario the read-ring deadlock lived in
-// (docs/bugs/read-ring-concurrent-stream-deadlock.md).
+// (docs/archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
 // ===========================================================================
 
 async fn concurrent_unary_load_tls(client: GreeterClient<Channel>) {

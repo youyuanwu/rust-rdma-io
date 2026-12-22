@@ -15,15 +15,13 @@ HTTP/2 multiplexes many concurrent RPCs over one connection, so both
 `--connections` and `--in-flight` (streams per connection) drive offered load.
 This workload exposed a historical **flow-control deadlock** in the v1 stream /
 HTTP-2 layer — see
-[../../bugs/read-ring-concurrent-stream-deadlock.md](../../bugs/read-ring-concurrent-stream-deadlock.md).
+[the archived analysis](../../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
 
 ## References
 
 - **Strategy / methodology / metrics**: [../strategy.md](../strategy.md) ·
   [../methodology.md](../methodology.md) · [../metrics.md](../metrics.md)
-- **How to run** (design, infrastructure, inventory): `docs/Benchmark.md` in the
-  `rdma-io-bench` repo; run/interpretation guidance in the `rdma-io-benchmarking`
-  skill.
-- **Measured results**: see each environment's index, e.g.
-  [azure-mana-rocev2](../azure-mana-rocev2/README.md).
+- **How to run:** [v3 stream benchmarks](../../../tests/e2e/README.md#v3-stream-benchmarks)
+  and [fixed-workload grid](../../benchv3/run-procedure.md).
+- **Measured results:** [Azure MANA](../azure-mana-rocev2-small/README.md).
 - **Other scenarios**: [echo](echo.md) · [HTTP/1.1](h1.md)

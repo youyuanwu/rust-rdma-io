@@ -1,8 +1,8 @@
 # Ring streams: ownership, progress and release
 
-[v3 overview](README.md) | [Wire contract](transport-migration.md#wire-contract) | [Teardown](teardown.md#remote-access)
+[v3 overview](README.md) | [Wire contract](transport-migration.md#wire-contract) | [Teardown](teardown.md#remote-access) | [Performance roadmap](performance.md)
 
-**Phase 7.4: [credit-ring](transport-migration.md#credit-ring-stream) and
+**[Credit-ring](transport-migration.md#credit-ring-stream) and
 [read-ring](transport-migration.md#read-ring-stream) streams implemented on Linux.**
 The original streams were tested on RXE and MANA RoCE. The revised
 [setup tokens](transport-migration.md#wire-contract) have been tested on RXE.
@@ -497,8 +497,8 @@ working release strategy before enabling either ring for production.
    publication, false acknowledgements, lost peers and stale or duplicate
    release evidence. Tests cannot substitute for provider guarantees.
 3. Exercise credit ring first, then read ring on verified providers. Test
-   both completion modes, blocked applications, control headroom and the
-   [previous bidirectional stall](../../bugs/read-ring-concurrent-stream-deadlock.md).
+   dedicated FD, shared FD, busy polling, blocked applications, control headroom and the
+   [previous bidirectional stall](../../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
    For read ring, hold a proactive READ completion back and verify further
    writes post within cached limits. Trace operation types, sizes and counts
    to check the fast path. Compare throughput and tail latency with the

@@ -1,18 +1,15 @@
-# Rewriting the transport protocols on v3
+# V3 byte streams and wire protocols
 
 [v3 overview](README.md) | [Operations](operations.md) | [Registered buffers](registered-buffers.md)
 
-**Preserve the data paths and the [read-ring algorithm](ring-streams.md#read-ring-fast-path).**
-Rewrite Send/Recv, credit ring and read ring directly on the v3 operation
-API. Do not wrap the old transports or
-require implementations of `Transport` or `TransportBuilder`. The v1 Rust
-API, configuration, polling conventions, buffer indices, internal code and
-consumer adapters can all be discarded. No compatibility layer or parallel
-v1 implementation is required.
+SEND/RECV, credit ring and read ring are built directly on the v3 operation
+API. See the [transport comparison](../rdma-transport-comparison.md) for
+selection guidance and the [v1 archive](../../archive/v1/README.md) for
+retired interfaces.
 
 ## Public stream API
 
-Expose one concrete byte stream per protocol in `rdma_io::v3::stream`: `SendRecvStream`,
+There is one concrete byte stream per protocol in `rdma_io::v3::stream`: `SendRecvStream`,
 `CreditRingStream` and `ReadRingStream`. Each implements
 `futures_io::AsyncRead` and `futures_io::AsyncWrite` directly, plus
 `tokio::io::AsyncRead` and `tokio::io::AsyncWrite` with the `tokio` feature.
@@ -262,9 +259,7 @@ is independent of the caller-spawned RDMA driver.
   the new encoder. Cover both tokens, immediate words, padding, credit
   rollover and the four-byte head. A v3-to-v3 round trip alone cannot
   detect matching changes to both ends.
-- Run each rewritten protocol between v3 peers with both fd and busy-poll
-  drivers on supported providers. Exercise setup failure, small queues,
-  wraparound, [out-of-order release](../../bugs/credit-ring-ooo-overwrite.md)
-  and [bidirectional progress](../../bugs/read-ring-concurrent-stream-deadlock.md).
-- No v1 binary, mixed-version test matrix or legacy stream, tonic or Quinn
-  adapter is required for acceptance.
+- Run each protocol between v3 peers with dedicated FD, shared FD and
+  busy polling on supported providers. Exercise setup failure, small queues,
+  wraparound, [out-of-order release](../../archive/v1/bugs/credit-ring-ooo-overwrite.md)
+  and [bidirectional progress](../../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).

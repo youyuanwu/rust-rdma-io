@@ -243,7 +243,7 @@ async fn bidi_stream_read_ring() {
 // single h2 connection, sustained over several rounds. Mirrors the bench tool's
 // `--in-flight` knob (concurrent RPCs per connection) at unit-test scale, and
 // is the regression guard for the concurrent-RPC gRPC-over-RDMA path the
-// read-ring deadlock lived in (docs/bugs/read-ring-concurrent-stream-deadlock.md).
+// read-ring deadlock lived in (docs/archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
 // ===========================================================================
 
 async fn concurrent_unary_load(client: GreeterClient<Channel>) {

@@ -74,7 +74,9 @@ cargo build -p rdma-io-bench --release
 # Results saved to /tmp/bench-*.json
 ```
 
-See [docs/future/RdmaBenchmark.md](../../docs/future/RdmaBenchmark.md) for full design.
+See [v3 stream benchmarks](#v3-stream-benchmarks) for completion modes and
+queue sizing, or the [fixed-workload grid](../../docs/benchv3/README.md)
+for cross-host comparisons.
 
 ### Hardware-sized benchmark collection
 
@@ -166,7 +168,7 @@ reboot: never
   After recovery use `resume=true` for the latest run in this environment or
   `resume=<directory>`. Repeat any non-default reboot policy and commit override.
   Settings, hosts and plan must match. Validated samples are not rerun.
-  Use the [collection protocol](../../docs/bench/collection.md) when publishing.
+  See [adding benchmark results](../../docs/bench/README.md#adding-results) when publishing.
 
 `just run-bench` remains independent. `just bench-matrix`, `just echo-matrix`
 and `run_bench.sh --matrix` use the collector's compatibility path: original
