@@ -1,4 +1,11 @@
+use rdma_io_rsocket::RSocketStream;
+use rdma_io_tests::test_helpers::retry_addr_in_use_sync;
+use std::net::SocketAddr;
 use std::process::Command;
+
+pub fn connect_to(addr: SocketAddr) -> RSocketStream {
+    retry_addr_in_use_sync("rsocket connect", || Ok(RSocketStream::connect(addr)?)).unwrap()
+}
 
 /// Bound native waits independently of Tokio timers and isolate native state.
 pub fn isolated(test: fn()) {
