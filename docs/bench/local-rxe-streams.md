@@ -2,6 +2,278 @@
 
 [Performance roadmap](../design/rdma-io-v3/performance.md) | [Run locally](../../tests/benchv3/README.md#local-rxe-stream-comparison) | [Earlier v1 vs v3 results](#results)
 
+## rsocket blocking handoffs
+
+**2026-12-22 UTC, temporary release builds from `3abbcd7`.** The blocking
+driver hands an empty read to a separate `rpoll` thread immediately. Under
+load, letting the application task retry first recovered most or all of
+busy-poll throughput for small messages. **This is a hybrid polling
+experiment, not a change to the blocking default.** It can occupy a core
+under load, and larger messages showed worse tail latency.
+
+Both endpoints used the [private librdmacm 66.0 setup](../design/rsocket/README.md#connection-scaling-and-blocking-overhead)
+with system libibverbs and RXE. One Tokio worker per endpoint; the entire
+server was pinned to CPU 4 and client to CPU 6. Consequently each blocking
+poller competed with its worker on the **same logical CPU**. This does not
+measure a poller with a dedicated core or address the v50 shutdown stall.
+
+### Where blocking time goes
+
+Separate instrumented 64 B, depth-four runs counted the entire connection,
+including warmup. At one connection the client handed off roughly once
+per four echoes, wrote the control eventfd once per handoff, and called
+`rpoll` twice per handoff. About half the calls returned without a ready
+socket. After waking the reader, the poller could immediately start another
+scan before the worker could run. Even with no stream to check, native
+[`rpoll`](https://github.com/linux-rdma/rdma-core/blob/v66.0/librdmacm/rsocket.c#L3384-L3400)
+checks the control fd during its initial spin. Yielding the polling thread
+after waking tasks raised single-connection throughput by 20%, but at 16
+connections p99 increased from 616 to 731 us.
+
+At 16 connections the existing eventfd coalescing reduced client control
+writes to 53 per 1,000 echoes, but there were still 248 read handoffs and
+230 `rpoll` calls. Allowing just **four** worker retries cut these to 13
+writes, 24 handoffs and 29 calls. Client poller CPU from Linux `schedstat`
+fell from 2.92 to 0.46 us/echo. In separate one-sided trials, four retries
+on the client alone delivered 249,819 echoes/s, server alone 152,858,
+neither 152,902. The handoff cost is not just the eventfd write.
+
+### Retry before registering
+
+On a connected stream read returning `WouldBlock`, the prototype dropped
+the socket lock, self-woke the task and returned `Pending` up to 512 times
+before using the normal registration and blocking path. Successful reads
+reset the budget. It did not spin inside one poll, change native polling
+settings, race an active snapshot or retry accept, connect or write this way.
+The budget counts attempts, **not microseconds**.
+
+Standalone builds without diagnostic counters. Each cell shows **stock
+blocking / 512 retries / stock busy-poll**, medians of three shuffled
+passes (1 s warmup, 3 s measured). CPU is client process time including
+the poller per completed echo. Depth is per connection.
+
+| Payload B | Connections | Depth | Echoes/s | CPU us/op | p99 us |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 1 | 1 | 11,117 / 42,164 / 37,347 | 54.871 / 23.638 / 26.776 | 119 / 33 / 41 |
+| 64 | 1 | 4 | 42,055 / 173,607 / 142,932 | 16.962 / 5.751 / 6.996 | 130 / 41 / 47 |
+| 64 | 4 | 4 | 122,470 / 321,194 / 312,320 | 7.848 / 3.103 / 3.191 | 232 / 145 / 103 |
+| 64 | 16 | 4 | 152,557 / 341,413 / 340,359 | 6.555 / 2.919 / 2.917 | 620 / 463 / 444 |
+| 64 | 16 | 1 | 70,089 / 191,585 / 189,840 | 14.220 / 5.150 / 5.197 | 370 / 258 / 231 |
+| 8192 | 16 | 4 | 63,267 / 65,332 / 63,635 | 14.718 / 14.490 / 14.824 | 2,049 / 6,867 / 6,987 |
+
+At 16 connections and depth four the median per-run maximum at 64 B rose
+from 1,266 to 7,903 us despite better p99. A separate two-second series
+at 1 KiB improved from 144,368 to 306,865.5 echoes/s, but a 50 us retry
+deadline instead of 512 attempts gave only 153,421.5 and raised p99 from
+640 to 1,875 us. A fixed deadline also counts time other tasks run.
+
+### Idle and sparse traffic
+
+With one pending read and a delayed peer on the same pinned runtime,
+both blocking variants parked: median CPU was zero during the middle
+300 ms of a 500 ms wait, versus one core for busy-poll. Median time from
+starting the peer write until the reader task returned was 102 / 104 / 69 us
+respectively (five trials, summed thread `schedstat` CPU). This excludes
+the initial retry burst. At 1,000 total echoes/s over 16 connections the
+server used about **three times** the CPU with 512 retries (0.381 vs
+0.128 CPU seconds over the whole process including warmup and shutdown).
+
+All 307 recorded echo runs across diagnostics, sweeps, confirmations and
+paced tests completed without request errors or RXE RNR, retry or
+out-of-sequence increments. Both standalone variants passed the async
+rsocket tests and a delayed-reader probe. Before considering an opt-in
+hybrid mode, test fairness with mixed hot and idle streams, large transfers,
+unpinned workers and hardware. No retry setting is exposed by the library.
+
+## Batching rsocket blocking signals on Tokio
+
+**2026-12-22 UTC, temporary release builds from `3abbcd7`.** At 16
+connections and depth four, yielding once before signaling the poller
+improved throughput and client CPU/echo across all three payloads. Simply
+moving the signal to a Tokio task did not. This was **event-driven**, not
+a periodic timer. All variants retained the blocking `rpoll` thread and
+the existing eventfd coalescing.
+
+The first data I/O `WouldBlock` in a batch notified the async driver
+task. Further registrations joined the pending batch. The driver either
+signaled immediately or called `tokio::task::yield_now()` once first.
+The scan variants reserved new waiters for one local `rpoll(0)` under
+the same per-socket exclusion as the blocking poller, woke ready tasks
+and signaled only for remaining waiters. Listener, connect, shutdown,
+deregistration and conflicting snapshot access still signaled directly.
+
+**64 B screen, 16 connections, depth four.** Same private librdmacm 66.0
+and CPU placement as [the handoff study](#rsocket-blocking-handoffs).
+Throughput, client CPU and p99 are medians of three shuffled runs (1 s
+warmup, 2 s measured). Eventfd writes and blocking `rpoll` calls are
+client counts per 1,000 echoes from separate instrumented runs including
+warmup. The immediate control in the diagnostic build was within 0.4%
+of stock throughput with counters off.
+
+| Signal strategy | Echoes/s | CPU us/op | p99 us | Eventfd writes | Blocking polls |
+|---|---:|---:|---:|---:|---:|
+| Current | 153,208.5 | 6.506 | 614 | 53.54 | 230.84 |
+| Defer to task | 152,569.5 | 6.552 | 610 | 52.76 | 234.02 |
+| Defer + yield | 191,045.5 | 5.234 | 511 | 17.91 | 178.87 |
+| Defer + scan | 148,179 | 6.747 | 628 | 54.15 | 236.11 |
+| Defer + yield + scan | 197,787 | 5.034 | 495 | 20.26 | 165.86 |
+
+Without yielding, the task ran about once per registration. With a yield,
+249 client registrations took just 19.4 batches per 1,000 echoes. The
+local scan found 0.4% of client interests ready without yielding and 19.5%
+with a yield. At one connection there was almost nothing to batch.
+
+**Confirmation.** Four shuffled repeats with 1 s warmup and 4 s measured.
+Each cell is **stock / standalone yield-only build / yield + scan**.
+No diagnostic counters or repeated worker-side retries were enabled.
+
+| Payload B | Connections | Depth | Echoes/s | Client CPU us/op | p99 us |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 16 | 4 | 154,127 / 192,566 / 197,828 | 6.472 / 5.187 / 5.040 | 610.5 / 502 / 495.5 |
+| 1024 | 16 | 4 | 144,472 / 168,316 / 172,862 | 6.913 / 5.904 / 5.751 | 635 / 589 / 591 |
+| 8192 | 16 | 4 | 62,328 / 68,583 / 70,083 | 14.560 / 13.134 / 12.948 | 2,294 / 2,181 / 2,968 |
+
+Yield alone gained 24.9%, 16.5% and 10.0% respectively. Adding the scan
+raised 8 KiB p99 by 29.4% over stock. At 64 B, yield alone changed
+throughput by -2.6% at one connection, +1.7% at four and -1.1% at 16
+connections with depth one. The benefit depended on concurrent work.
+
+At 1,000 total echoes/s over 16 connections (64 B, depth four, four
+10 s measurements), yield alone changed p99 from 2,127 to 2,114 us but
+increased client CPU from 22.5 to 27.5 us/echo (2.25% to 2.75% of a core).
+Server process CPU including warmup and shutdown rose from 0.308 to
+0.350 seconds. With no traffic, all variants parked: zero median CPU in
+the middle 300 ms of a 500 ms pending read, five trials each.
+
+All 198 echo runs (10 counter, 108 screening and 80 confirmation runs)
+completed without request errors or RXE RNR, retry or out-of-sequence
+increments. The variants passed the async rsocket tests. The
+[blocking driver](../design/rsocket/README.md#tokio-driver-and-polling-modes)
+now uses yield alone, not the local scan. Here and in the earlier
+handoff experiments, **stock** means the pre-batching driver at `3abbcd7`.
+Include sparse traffic and different worker placements in future comparisons.
+
+**Implementation check, 2026-12-22 UTC.** The integrated driver vs stock
+at 16 connections and depth four, same RXE setup. Four alternating pairs
+per payload (1 s warmup, 3 s measured); medians are **stock / yield**.
+
+| Payload B | Echoes/s | Client CPU us/op | p99 us |
+|---:|---:|---:|---:|
+| 64 | 154,066 / 193,051 | 6.483 / 5.179 | 612 / 503.5 |
+| 1024 | 143,967 / 169,606 | 6.946 / 5.855 | 645 / 581 |
+| 8192 | 63,004 / 67,871 | 14.496 / 13.238 | 2,230 / 2,391 |
+
+Unlike the prototype comparison, 8 KiB p99 increased. Six longer pairs
+(7 s measured) confirmed the trade-off: throughput rose 8.2% and CPU/echo
+fell 8.4%, but p99 rose from 2,178 to 2,260 us and the median run maximum
+from 8,867 to 12,131 us. All 36 runs completed without request errors or
+RXE RNR, retry or out-of-sequence increments.
+
+### Yield-batched blocking vs busy-poll
+
+**2026-12-22 UTC, same release binary and RXE placement as the implementation
+check.** Each cell is **blocking / busy-poll** at depth four per connection,
+median of four alternating pairs with 1 s warmup. The small payloads ran
+for 3 s. The 8 KiB row uses a 7 s follow-up to check the crossover seen
+in the initial 3 s runs. Client CPU includes all threads.
+
+| Payload B | Connections | Echoes/s | Client CPU us/op | p50 us | p99 us |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 1 | 42,849 / 146,865 | 15.678 / 6.821 | 89.5 / 23.5 | 130 / 46.5 |
+| 64 | 4 | 124,952 / 314,485 | 7.849 / 3.159 | 121 / 45 | 217.5 / 97.5 |
+| 64 | 16 | 191,179 / 338,433 | 5.205 / 2.930 | 325.5 / 173 | 516.5 / 424.5 |
+| 1024 | 16 | 167,849 / 317,143 | 5.938 / 3.124 | 369 / 183.5 | 590.5 / 540.5 |
+| 8192 | 16 | 67,770 / 64,126 | 13.282 / 14.802 | 874 / 733 | 2,259 / 6,719 |
+
+Busy-poll won on small-message throughput and p99, but not every tail
+metric: at 16 connections and 64 B the median per-run maximum rose from
+1,578.5 to 10,727 us. At 8 KiB blocking delivered 5.7% more throughput
+and cut p99 by 66%, despite a higher p50.
+
+At **1,000 total echoes/s** (64 B, 16 connections, four pairs, 6 s
+measured), both hit the target. Server process CPU over each run including
+warmup and shutdown was 0.231 / 7.096 seconds. The server keeps a read
+pending between requests; the paced client can park when it has no replies
+outstanding. Client CPU alone (25.8 / 15.8 us per echo) misses that cost.
+All 56 runs completed without request errors or RXE counter increments.
+
+## rsocket repoll and blocking thread placement
+
+**2026-12-22 UTC, `3abbcd7`, same private librdmacm 66.0 and RXE setup
+as [the handoff study](#rsocket-blocking-handoffs).** Neither experiment
+used worker retries. `repoll` did not remove the blocking thread, and
+moving the existing poller to another CPU had workload-dependent costs.
+
+### Does repoll replace the blocking driver?
+
+No. Ubuntu's installed librdmacm 50 lacks the `repoll` symbols. In v66,
+[`repoll_create`](https://github.com/linux-rdma/rdma-core/blob/v66.0/librdmacm/rsocket.c#L5006-L5056)
+returns a pipe descriptor and starts a monitor thread. The pipe identifies
+the poll set; it does not signal socket readiness. In three RXE trials, a
+peer sent 64 B after 25 ms. Kernel `epoll_wait` on the registered `repoll`
+handle timed out at 150 ms, while `repoll_wait(..., 0)` immediately reported
+the readable stream. Wrapping that handle in Tokio `AsyncFd` would not work.
+
+[`repoll_wait`](https://github.com/linux-rdma/rdma-core/blob/v66.0/librdmacm/rsocket.c#L5291-L5360)
+first calls `rpoll(..., 0)`. If nothing is ready, a blocking caller sleeps
+on a condition variable. The [monitor](https://github.com/linux-rdma/rdma-core/blob/v66.0/librdmacm/rsocket.c#L4908-L4968)
+calls `rpoll(..., -1)` and wakes the caller to scan again. This adds a
+handoff even when the socket set never changes.
+
+To isolate that cost, two native processes exchanged checked 64 B messages
+on one connection, depth one. Each tried `rrecv(MSG_DONTWAIT)` and waited
+only on `EAGAIN`. With one fixed registration, median mean RTT rose from
+43.0 to 82.2 us, p99 from 75.8 to 110.9 us and client CPU from 28.9 to
+51.0 us/echo (`rpoll` vs `repoll`, six alternating pairs, 1,000 warmup
+and 12,000 measured exchanges per trial). Two preliminary readiness probes
+with simultaneous half-close timed out during teardown. The reported
+trials used ordered client-first half-close; the cause was not isolated.
+
+### Tokio blocking comparison
+
+A temporary adapter kept the original waiter, eventfd and snapshot
+ownership rules. It retained registrations across waits, applying only
+interest changes and removing all entries before `rclose`. Both endpoints
+used the same binary with either backend. The worker and polling threads
+shared one logical CPU per endpoint. Cells show **rpoll / repoll** medians
+of four alternating passes, 1 s warmup and 3 s measured.
+
+| Payload B | Connections | Depth | Echoes/s | Client CPU us/op | p99 us |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 1 | 1 | 11,127 / 10,325 | 49.837 / 70.560 | 119.5 / 134.5 |
+| 64 | 1 | 4 | 42,381 / 38,709 | 16.361 / 21.442 | 130 / 154 |
+| 64 | 4 | 4 | 122,330 / 117,078 | 7.848 / 8.513 | 232.5 / 210 |
+| 64 | 16 | 4 | 151,781 / 139,456 | 6.558 / 7.183 | 622.5 / 669.5 |
+| 8192 | 16 | 4 | 62,511 / 58,170 | 14.636 / 16.285 | 2,257 / 2,213 |
+
+At 16 connections and 64 B, the client made 4.36 registration changes
+per wait despite retaining unchanged entries. Each successful
+[`repoll_ctl`](https://github.com/linux-rdma/rdma-core/blob/v66.0/librdmacm/rsocket.c#L5197-L5228)
+signals the monitor's eventfd. The unmodified blocking control delivered
+153,489 echoes/s. Keep `rpoll`: the replacement lost throughput and used
+more CPU at every tested load.
+
+### Moving just the rpoll thread
+
+A separate experiment kept the workers on CPUs 4 and 6 and pinned their
+blocking pollers to **the same logical CPUs / SMT siblings (5, 7) / other
+physical cores (0, 2)**. Depth four, same repeat schedule. The latter two
+cases have a larger logical CPU budget, not a faster single-worker baseline.
+
+| Payload B | Connections | Echoes/s | Client CPU us/op | p99 us |
+|---:|---:|---:|---:|---:|
+| 64 | 1 | 41,847 / 45,013 / 41,638 | 17.030 / 18.937 / 18.973 | 130 / 120.5 / 126.5 |
+| 64 | 4 | 122,446 / 218,297 / 183,211 | 7.819 / 7.436 / 8.233 | 232.5 / 181 / 196.5 |
+| 64 | 16 | 153,194 / 287,068 / 254,684 | 6.539 / 6.017 / 6.479 | 622.5 / 670 / 689 |
+| 8192 | 16 | 62,823 / 57,397 / 56,324 | 14.523 / 16.377 / 15.298 | 2,218 / 2,113 / 2,164 |
+
+At 16 connections and 64 B, sibling placement gained 87% throughput
+and cut CPU/echo by 8%, but client CPU consumption rose from about 1.00
+to 1.73 logical CPUs. P99 rose 7.6% and the median run maximum rose from
+1,392 to 11,127 us. At 8 KiB throughput fell 8.6%. Do not hard-code
+affinity in the library. All 44 adapter and 48 placement trials finished
+without request errors or RXE RNR, retry or out-of-sequence increments.
+
 ## Remote credit WRITEs with local refresh
 
 **2026-12-22 UTC, temporary release builds from `4fd5817`.** Replacing

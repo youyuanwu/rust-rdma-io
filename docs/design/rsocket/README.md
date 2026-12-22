@@ -265,24 +265,32 @@ for the blocking mode's accept timer.
 | `BusyPoll` (opt-in) | The async driver task itself | Bounded `rpoll(fds, n, 0)` scans, then `tokio::task::yield_now().await` |
 
 **Blocking.** `run()` moves the entire poll loop into `spawn_blocking` once,
-not once per socket, operation or wakeup. The async task awaits the blocking
-task's `JoinHandle` and propagates both join failures and polling errors.
-No library-created thread is needed, but the loop occupies a Tokio blocking
+not once per socket, operation or wakeup. The async driver task batches
+stream registrations while awaiting the blocking task's `JoinHandle` and
+propagates both join failures and polling errors. No additional task or
+thread is needed for batching. The poll loop occupies a Tokio blocking
 pool thread for its lifetime, even on a current-thread runtime.
 
 ```text
-Tokio async tasks                         Tokio blocking pool
-  publish interest or shutdown  ------->  one shared rpoll loop
-  signal eventfd                           drain eventfd and rebuild poll set
-  retry nonblocking I/O          <-------  wake ready readers and writers
+Tokio async tasks                           Tokio blocking pool
+  publish stream interest, notify driver
+  yield once, signal eventfd       -------> drain eventfd and rebuild poll set
+  retry nonblocking I/O            <------- wake ready readers and writers
 ```
 
-Publish changes in the registry before signaling the nonblocking `eventfd`.
-The first change sets a shared flag and writes the fd. Other changes while
-the flag is set share that wakeup. The poller drains the fd, then clears the
-flag **before** rebuilding the snapshot. Earlier changes are included in the
-next scan; later changes can signal again. The control fd stays registered
-even when no socket is waiting.
+After a connected stream registers a read or write waiter on `WouldBlock`,
+the first registration notifies the driver. The driver yields once so other
+tasks can join the batch, then clears the batch flag **before** signaling the
+nonblocking `eventfd`. Registrations racing that signal can start a new
+batch. There is no periodic timer, worker-side `rpoll` scan or retry loop.
+Connect, accept, shutdown, deregistration and attempts to use a socket in
+an active poll snapshot bypass batching and signal immediately.
+
+The eventfd has a separate flag. The first signal sets it and writes the
+fd. Other signals while the flag is set share that wakeup. The poller
+drains the fd, then clears the flag **before** rebuilding the snapshot.
+Earlier changes are included in the next scan; later changes can signal
+again. The control fd stays registered even when no socket is waiting.
 
 This wakeup path was verified on the [RXE test host](#compatibility-results).
 With an idle rsocket listener and an ordinary Linux `eventfd` in the same
@@ -533,6 +541,24 @@ counter increments.
   one-connection blocking throughput but reduced it at sixteen. Bypassing
   `rpoll` when only the control fd remained also raised sixteen-connection
   p99 from 669 to 838 us. Neither change was retained.
+
+A [follow-up on blocking handoffs](../../bench/local-rxe-streams.md#rsocket-blocking-handoffs)
+tested bounded read retries on the Tokio worker before registering with
+the blocking poller. At 16 connections and depth four this matched busy-poll
+throughput at 64 B and still parked on idle reads. It increased sparse-load
+CPU and 8 KiB p99, so it remains an experiment, not the default.
+
+[Batching data waiters on Tokio](../../bench/local-rxe-streams.md#batching-rsocket-blocking-signals-on-tokio)
+is the approach used in blocking mode. One scheduler yield before signaling
+improved throughput by 25% at 16 connections, depth four and 64 B, with
+lower p99 and CPU/echo under load. It cost extra CPU at sparse loads.
+Adding a local readiness scan hurt 8 KiB p99 and was not adopted.
+
+The [v66 repoll and CPU placement experiments](../../bench/local-rxe-streams.md#rsocket-repoll-and-blocking-thread-placement)
+also favor keeping `rpoll`. The `repoll` handle did not deliver kernel
+readiness, and its monitor added a thread rather than replacing the
+blocking task. Giving the current poller a second logical CPU helped
+small messages at higher connection counts, but not 8 KiB throughput.
 
 To reproduce, configure the [v66.0 release](https://github.com/linux-rdma/rdma-core/releases/tag/v66.0)
 with CMake `-DIN_PLACE=1 -DNO_MAN_PAGES=1 -DNO_PYVERBS=1 -DCMAKE_BUILD_TYPE=Release`

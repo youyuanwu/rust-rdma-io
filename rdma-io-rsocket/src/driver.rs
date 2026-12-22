@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 /// How a shared rsocket driver waits for readiness.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum RSocketDriverMode {
-    /// Occupy one Tokio blocking-pool thread until shutdown.
+    /// Batch stream waits over one Tokio yield before signaling the blocking-pool thread.
     #[default]
     Blocking,
     /// Poll cooperatively on the runtime worker. Can occupy a full CPU.
@@ -56,6 +56,7 @@ pub struct RSocketHandle(Arc<Shared>);
 struct Shared {
     control: Option<File>,
     signalled: AtomicBool,
+    io_pending: AtomicBool,
     changed: Notify,
     stopped: AtomicBool,
     sources: Mutex<HashMap<i32, Arc<Source>>>,
@@ -152,6 +153,21 @@ impl Shared {
         Ok(())
     }
 
+    fn signal_io(&self) {
+        // Keep the batch open through the yield, even after Notify consumes its permit.
+        if self.control.is_none() || !self.io_pending.swap(true, Ordering::AcqRel) {
+            self.changed.notify_one();
+        }
+    }
+
+    async fn flush_io_batch(&self) {
+        self.changed.notified().await;
+        tokio::task::yield_now().await;
+        // Reopen admission before signaling so a racing waiter can start the next batch.
+        self.io_pending.swap(false, Ordering::AcqRel);
+        self.signal();
+    }
+
     fn signal(&self) {
         if let Some(mut fd) = self.control.as_ref() {
             // Multiple sockets can register before the polling thread runs.
@@ -201,6 +217,7 @@ impl RSocketDriver {
         let shared = Arc::new(Shared {
             control,
             signalled: AtomicBool::new(false),
+            io_pending: AtomicBool::new(false),
             changed: Notify::new(),
             stopped: AtomicBool::new(false),
             sources: Mutex::new(HashMap::new()),
@@ -213,15 +230,20 @@ impl RSocketDriver {
         let shared = &self.0;
         if shared.control.is_some() {
             let driver = shared.clone();
-            return tokio::task::spawn_blocking(move || {
+            let mut poller = tokio::task::spawn_blocking(move || {
                 let mut batch = Batch::default();
                 while !driver.stopped.load(Ordering::Acquire) {
                     batch.poll(&driver)?;
                 }
                 Ok(())
-            })
-            .await
-            .map_err(io::Error::other)?;
+            });
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut poller => return result.map_err(io::Error::other)?,
+                    () = shared.flush_io_batch() => {}
+                }
+            }
         }
 
         let mut batch = Batch::default();
@@ -330,6 +352,44 @@ fn blocking_control_coalesces_a_burst_and_rearms_after_drain() {
     assert_eq!(u64::from_ne_bytes(count), 1);
 }
 
+#[tokio::test]
+async fn stream_waiters_share_one_yield_and_one_control_signal() {
+    let (handle, _driver) = RSocketDriver::new().unwrap();
+    let shared = &handle.0;
+    let mut control = shared.control.as_ref().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut count = [0; size_of::<u64>()];
+
+    shared.signal_io();
+    let mut batch = std::pin::pin!(shared.flush_io_batch());
+    assert!(batch.as_mut().poll(&mut cx).is_pending());
+    shared.signal_io();
+    assert_eq!(
+        control.read(&mut count).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(batch.as_mut().poll(&mut cx).is_ready());
+    control.read_exact(&mut count).unwrap();
+    assert_eq!(u64::from_ne_bytes(count), 1);
+
+    // The second registration joined the batch instead of queuing another one.
+    let mut next = std::pin::pin!(shared.changed.notified());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    shared.signal_io();
+    assert!(next.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn shutdown_bypasses_pending_stream_batch() {
+    let (handle, _driver) = RSocketDriver::new().unwrap();
+    let mut control = handle.0.control.as_ref().unwrap();
+    handle.0.signal_io();
+    handle.shutdown();
+    let mut count = [0; size_of::<u64>()];
+    control.read_exact(&mut count).unwrap();
+    assert_eq!(u64::from_ne_bytes(count), 1);
+}
+
 struct Registration {
     shared: Arc<Shared>,
     source: Arc<Source>,
@@ -366,6 +426,7 @@ impl Registration {
         &self,
         cx: &Context<'_>,
         dir: usize,
+        on_block: fn(&Shared),
         op: impl FnOnce(&mut State) -> io::Result<T>,
     ) -> Poll<io::Result<T>> {
         let mut state = self.source.state.lock().unwrap();
@@ -387,7 +448,7 @@ impl Registration {
             // Registration and the attempt above are serialized with snapshot
             // creation. rpoll checks actual readiness before sleeping.
             state.waiters[dir] = Some(cx.waker().clone());
-            self.shared.signal();
+            on_block(&self.shared);
             return Poll::Pending;
         }
         Poll::Ready(result)
@@ -445,7 +506,7 @@ impl RSocketHandle {
                 return Err(error);
             }
             poll_fn(|cx| {
-                registration.poll(cx, WRITE, |state| {
+                registration.poll(cx, WRITE, Shared::signal, |state| {
                     let events = std::mem::take(&mut state.events);
                     if events == 0 {
                         return Err(io::ErrorKind::WouldBlock.into());
@@ -487,7 +548,7 @@ impl AsyncRSocketListener {
         }
         let _guard = Wait(registration);
         let accept = poll_fn(|cx| {
-            registration.poll(cx, READ, |state| {
+            registration.poll(cx, READ, Shared::signal, |state| {
                 if std::mem::take(&mut state.events)
                     & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)
                     != 0
@@ -565,8 +626,9 @@ impl AsyncRSocketStream {
         dir: usize,
         op: impl FnOnce(&mut RSocketStream) -> io::Result<T>,
     ) -> Poll<io::Result<T>> {
-        self.registration
-            .poll(cx, dir, |state| op(state.stream_for_io()?))
+        self.registration.poll(cx, dir, Shared::signal_io, |state| {
+            op(state.stream_for_io()?)
+        })
     }
 }
 
@@ -603,7 +665,7 @@ impl AsyncWrite for AsyncRSocketStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let source = &self.registration.source;
-        self.registration.poll(cx, WRITE, |state| {
+        self.registration.poll(cx, WRITE, Shared::signal, |state| {
             let stream = state.stream_for_io()?;
             if stream.write_closed || stream.terminal_error.is_some() {
                 return stream.check_error();
