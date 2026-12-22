@@ -238,7 +238,7 @@ v1 had a small throughput and tail-latency advantage.
 This is a comparison of two APIs at the **same application load**, not a
 transport scoreboard. RXE implements RDMA in software on the same host.
 The kernel work measured here is not representative of hardware offload.
-The [single-core MANA comparison](azure-mana-rocev2-small/stream-apis.md)
+The [single-core MANA comparison](azure-mana-rocev2-small/archive/2026-12-19/stream-apis.md)
 covers both the earlier build and a rerun after the receive sizing and FD
 changes below. The v3 timeouts in that rerun did not occur on local RXE.
 
@@ -603,7 +603,7 @@ are not options in `bench-local`.
 **2026-12-19 UTC, `a3fee21` vs `59b9d2f` (merged as `a454d6c`).**
 An event consumes only the emitting CQ's one-shot notification request.
 The driver now leaves the other CQ armed, even if polling already reaped
-its completions. On [MANA](azure-mana-rocev2-small/stream-apis.md#lost-cq-notifications-on-mana),
+its completions. On [MANA](azure-mana-rocev2-small/archive/2026-12-19/stream-apis.md#lost-cq-notifications-on-mana),
 the parent produced 0/27 valid v3 runs, compared with 26/27 before
 drain-first polling and 25/27 after the fix. There is no valid direct
 parent CPU comparison on those hosts.

@@ -2,7 +2,7 @@
 
 **2026-12-21:** All 79 runs completed with 128,743,874 measured requests,
 zero request errors and no recovery reboots. Both hosts returned to their
-idle RDMA resource counts. These runs followed [hardware setup](../../../tests/e2e/azure/README.md),
+idle RDMA resource counts. These runs followed [hardware setup](../../../../../tests/e2e/azure/README.md),
 including raising the benchmark user's locked-memory limit from 8 MiB to
 242,309 KiB. Before that change, 64-connection gRPC setup failed with `ENOMEM`.
 
@@ -42,7 +42,7 @@ so it is excluded from the table.
 ## Selected loads versus the historical scoreboard
 
 The other 49 runs used a 3 s warmup and 10 s measurement. The table compares
-the fastest sample tested here with the fastest [historical sample](../../archive/v1/bench/azure-mana-rocev2-small/scoreboard.md)
+the fastest sample tested here with the fastest [historical sample](../../../../archive/v1/bench/azure-mana-rocev2-small/scoreboard.md)
 for each workload, using the CPU cost of those exact samples. This was not
 a full sweep. The earlier implementation used raw echo rather than a byte
 stream and pinned workers for the 64 B echo and HTTP/1.1 winners. The gaps

@@ -35,9 +35,9 @@ Do not pool their samples.
 - [Fixed-grid and offered-load results](benchv3/results/README.md),
   including the retired pinned polling modes.
 
-Matched **v1 vs v3** studies stay with the current [RXE](../../bench/local-rxe-streams.md#results)
-and [MANA](../../bench/azure-mana-rocev2-small/stream-apis.md) results so
-the baseline and candidate remain together.
+The matched **v1 vs v3** studies keep the baseline and candidate together:
+[RXE](../../bench/local-rxe-streams.md#results) and
+[MANA](../../bench/azure-mana-rocev2-small/archive/2026-12-19/stream-apis.md).
 
 ## Failure analyses
 
