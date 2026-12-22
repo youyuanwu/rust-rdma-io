@@ -25,6 +25,10 @@ ring changes.
 
 ## Where to look next
 
+Focus on changes the library can deliver under the caller's existing build
+settings. Record the build profile for reproducibility, but leave tuning it
+to the consuming application.
+
 - [ ] Establish matched baselines for **dedicated FD, shared FD and busy-poll**.
   Record throughput, tail latency and allocations per completed operation under
   load, and idle CPU with connections open but no traffic. Measure counter
@@ -38,14 +42,13 @@ Profile the current shared-FD path before attributing its costs to the same caus
 
 | Order | Candidate | Evidence and next experiment |
 |---|---|---|
-| 1 | Thin LTO and code generation | Untested. Compare the normal release build with `CARGO_PROFILE_RELEASE_LTO=thin` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` separately, then together. Include build time and binary size. |
-| 2 | Inline small WRITEs | A temporary inline flag on registered payloads gained 1.5% at 16 connections and 3.2% at one. Request capacity at QP creation, use the granted limit, and retain the ordinary path on unsupported devices. Test on hardware; RXE does not model PCIe DMA. |
-| 3 | Fewer locks during submission | Untested. In [ring I/O](../../../rdma-io/src/v3/stream/ring_io.rs), investigate publishing accepted tickets and restoring the sender ledger together. Keep verbs outside the mutex and retain accepted padding on a blocked data post. |
-| 4 | Wake progress on completion | Early registration on the oldest WRITE ticket gained 1.9% at 16 connections and 1.6% at one. Check races with an already completed ticket, a changed waker, blocked writers, refresh and shutdown. [Earlier FD results](../../bench/local-rxe-streams.md#registering-ring-completions-earlier) were workload-dependent. |
-| 5 | Inline directly from caller memory | Untested and distinct from setting the inline flag. Avoid the [gather copy](../../../rdma-io/src/v3/stream/mod.rs) only for eligible synchronous inline posts. Never retain a caller borrow across `Pending` or use it for non-inline DMA. |
+| 1 | Fewer locks during submission | Untested. In [ring I/O](../../../rdma-io/src/v3/stream/ring_io.rs), investigate publishing accepted tickets and restoring the sender ledger together. Keep verbs outside the mutex and retain accepted padding on a blocked data post. |
+| 2 | Wake progress on completion | Early registration on the oldest WRITE ticket gained 1.9% at 16 connections and 1.6% at one. Check races with an already completed ticket, a changed waker, blocked writers, refresh and shutdown. [Earlier FD results](../../bench/local-rxe-streams.md#registering-ring-completions-earlier) were workload-dependent. |
+| 3 | Inline small WRITEs on hardware | [Post-coalescing RXE tests](../../bench/local-rxe-streams.md#inline-writes-after-coalescing) found no general win. At 64 B, 16 connections and shared FD, a 256 B threshold cost read-ring 1.3% and gained credit-ring 2.2%. Keep inline off by default. Test PCIe DMA savings on hardware using the granted QP limit and retaining the ordinary path on unsupported devices. |
+| 4 | Inline directly from caller memory | Untested and distinct from setting the inline flag. Avoid the [gather copy](../../../rdma-io/src/v3/stream/mod.rs) only for eligible synchronous inline posts. Never retain a caller borrow across `Pending` or use it for non-inline DMA. |
 
-The small percentages above are leads from **pre-coalescing** experiments,
-not expected improvements on `main`. Retest each change independently.
+The wakeup figures predate coalescing. Retest each change independently
+on the current baseline.
 
 ### Larger changes require a design first
 
@@ -80,6 +83,13 @@ Do not confuse **batching receive submissions** with **coalescing bytes
 already received**. Only the latter shipped. Credit updates already carry
 the cumulative released count; do not hold the last update waiting for a
 fixed number of new records.
+
+[Remote credit WRITEs with local refresh](../../bench/local-rxe-streams.md#remote-credit-writes-with-local-refresh)
+removed credit receive completions and reposts, but still required one
+outbound WR per update. On shared FD, continuous retries consumed a core
+when the peer stalled, and timer backoff more than doubled p99 at depth
+16. Retain the self-notifying credit SEND unless a new design can wake a
+parked writer without relying on more application traffic or polling.
 
 ## How to evaluate a change
 
