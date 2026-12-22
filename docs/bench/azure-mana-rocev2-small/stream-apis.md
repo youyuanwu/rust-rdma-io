@@ -280,7 +280,7 @@ requests/s. Neither version completed all three credit-ring gRPC runs.
 on v1 and 1,301,774 on v3. The three timeouts produced no measurements.
 Rates are medians of completed runs, with the minimum and maximum in
 parentheses. Change is relative to v1 **within the same row**. The depths
-differ across transports, so this is not a [peak throughput ranking](scoreboard.md).
+differ across transports, so this is not a [peak throughput ranking](../../archive/v1/bench/azure-mana-rocev2-small/scoreboard.md).
 
 | Workload | Transport | In flight | v1 req/s (range) | v3 req/s (range) | Change |
 |---|---|---:|---:|---:|---:|

@@ -200,7 +200,7 @@ The application chooses the [graceful shutdown deadline](teardown.md#shutdown-ap
 It bounds the graceful wait, not the time required for safe reclamation.
 For busy-poll, the driver can run on a dedicated core.
 
-The v1 async QP, CQ and CM wrappers have been retired. Use `QueuePair::send`,
+Use `QueuePair::send`,
 `recv_into`, `read`, `write`, [compare-and-swap and fetch-and-add](operations.md#remote-atomics),
 or submit a typed operation. Only the v3 driver drains its completion queues
 (CQs). Each future waits for its own result, not for the next CQ entry.
@@ -227,29 +227,30 @@ Verbs                post work           dispatch completions
 | [Shutdown and DMA reclamation](teardown.md#shutdown-api) | How do close, abort and last-handle drop affect in-flight work? |
 | [Stream shutdown](stream-shutdown.md) | How can a writer send EOF without interrupting the peer's final response or credit returns? |
 | [Managed streams](managed-streams.md) | How do the stream, connection driver and shared RDMA driver divide I/O and shutdown work? |
-| [Protocol rewrites](transport-migration.md) | How do the three concrete streams implement standard I/O traits and preserve their wire formats? |
+| [Transport comparison](../rdma-transport-comparison.md) | Which native stream or rsocket peer fits my application? |
+| [Stream API and protocols](transport-migration.md) | How do the three concrete streams implement standard I/O traits and preserve their wire formats? |
 | [Ring streams](ring-streams.md) | When may the peer reuse bytes, how do controls progress and what permits reclaiming a grant? |
 | [Registered buffers](registered-buffers.md) | How can applications encode, receive and forward data without staging copies? |
 | [Resource limits and failures](resources.md) | Which limits apply, when is capacity returned, and who sees an error? |
-| [Completion modes](completion-modes.md) | What changes between fd, busy-poll and a future hybrid mode? |
+| [Completion modes](completion-modes.md) | How do dedicated FD, shared FD and busy polling differ? |
+| [Performance roadmap](performance.md) | What shipped, which experiments helped and what should we measure next? |
 | [Execution](execution.md) | How does the application spawn, supervise and shut down the driver? |
 | [Connection termination](execution.md#connection-termination) | How can callers observe a QP failure while the driver keeps running? |
 | [FD readiness](execution.md#fd-readiness-and-runtime-adapters) | Which descriptors need a reactor, and what is runtime-specific? |
 | [Correctness review](open-questions.md#correctness-review) | Which failure cases need design changes or validation before release? |
 
-## Incremental scope
+## Implementation scope
 
-1. **Standalone RDMA library.** Start with reliable-connected (RC) QPs,
+1. **Standalone RDMA library.** Support reliable-connected (RC) QPs,
    registered pools, SEND/RECV and RDMA READ/WRITE in all completion modes.
    A direct caller must be able to connect, exchange data and shut down
    without constructing a transport. Resolve safety and progress for each
    operation before exposing it, not every [open question](open-questions.md)
    before starting the core.
-2. **Transport library.** After Send/Recv, validate the [ring accounting
-   and safety gates](ring-streams.md#safety-and-release-gates). Build credit
-   ring before read ring. Preserve the [wire contract](transport-migration.md#wire-contract)
-   and the [read-ring fast path](ring-streams.md#read-ring-fast-path), not
-   v1 Rust API compatibility.
+2. **Transport library.** SEND/RECV, credit ring and read ring use the public
+   operation API. Changes must meet the [ring accounting and safety gates](ring-streams.md#safety-and-release-gates).
+   Preserve the [wire contract](transport-migration.md#wire-contract)
+   and the [read-ring fast path](ring-streams.md#read-ring-fast-path).
 3. **Further RDMA capabilities.** Evaluate explicit invalidation,
    other QP types and performance extensions on their own merits. They need
    not be used by a transport to belong in the core.

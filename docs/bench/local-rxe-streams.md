@@ -1,4 +1,104 @@
-# Local RXE: v1 vs v3 stream performance and CPU cost
+# Local RXE: stream performance and CPU cost
+
+[Performance roadmap](../design/rdma-io-v3/performance.md) | [Run locally](../../tests/benchv3/README.md#local-rxe-stream-comparison) | [Earlier v1 vs v3 results](#results)
+
+## Shared FD with coalesced rings
+
+**2026-12-21 UTC, [#109](https://github.com/youyuanwu/rust-rdma-io/pull/109)
+working tree after `bb43408`, before changing the benchmark default.**
+Local `rxe0/1`, Ubuntu rdma-core 50, one pinned Tokio worker per endpoint
+(server CPU 4, client CPU 6). Both endpoints used the same release build.
+At 64 B with depth four per connection, each cell gives **dedicated FD /
+shared FD** medians of three alternating pairs (1 s warmup, 2 s measured).
+CPU is client user plus system time per completed echo.
+
+| Transport | Connections | Echoes/s | CPU us/op | p99 us |
+|---|---:|---:|---:|---:|
+| Read-ring | 1 | 62,874 / 62,521 | 10.254 / 10.157 | 99 / 99 |
+| Read-ring | 4 | 167,646.5 / 238,174.5 | 5.897 / 4.073 | 231 / 126 |
+| Read-ring | 16 | 217,066.5 / 274,739 | 4.573 / 3.567 | 777 / 421 |
+| Credit-ring | 1 | 72,554 / 72,300 | 11.440 / 11.687 | 101 / 100 |
+| Credit-ring | 4 | 146,034.5 / 187,366 | 6.704 / 5.230 | 311 / 183 |
+| Credit-ring | 16 | 184,465.5 / 189,329 | 5.367 / 4.986 | 926 / 868 |
+| SEND/RECV | 1 | 72,949 / 72,355.5 | 10.234 / 10.711 | 93 / 95 |
+| SEND/RECV | 4 | 161,749 / 225,569 | 5.997 / 4.322 | 222 / 138 |
+| SEND/RECV | 16 | 186,245.5 / 236,353.5 | 5.262 / 4.099 | 802 / 545 |
+
+At 16 connections and depth **one**, read-ring throughput rose from
+72,708 to 145,122.5 echoes/s. Its p99 fell from 440 to 194 us but the
+median per-run maximum rose from 746 to 5,015 us. At **8 KiB**, depth four
+and 16 connections, all three transports saved 15.6-22.7% client CPU/op
+but gained only 0.6-4.0% throughput. All 90 runs completed without request
+errors or RXE RNR, retry or out-of-sequence increments.
+
+To reproduce the workloads (the runner groups rather than alternates repeats):
+
+```sh
+just bench-local device=rxe0 transport=read-ring,credit-ring,send-recv completion_mode=fd,shared-fd payload=64 connections=1,4,16 in_flight=4 repeats=3 warmup=1 duration=2
+just bench-local device=rxe0 transport=read-ring,credit-ring,send-recv completion_mode=fd,shared-fd payload=64 connections=16 in_flight=1 repeats=3 warmup=1 duration=2
+just bench-local device=rxe0 transport=read-ring,credit-ring,send-recv completion_mode=fd,shared-fd payload=8192 connections=16 in_flight=4 repeats=3 warmup=1 duration=2
+```
+
+## Read-ring vs rsocket client CPU
+
+**2026-12-21 UTC, `bb43408`**, after read coalescing, **before** the
+4 KiB default. Same CPU placement as above, [private librdmacm 66.0](../design/rsocket/README.md#connection-scaling-and-blocking-overhead),
+system verbs and RXE. Both used busy polling, 16 connections and depth four.
+These are illustrative `gprofng` clock profiles, one client run per cell
+(1 s warmup, 5 s measured). Multiply each group's exclusive sample fraction
+by measured client CPU/request. Values are approximate **us/request**;
+inlining and symbol attribution affect the split.
+
+| Client CPU | Read-ring 64 B | rsocket 64 B | Read-ring 1 KiB | rsocket 1 KiB |
+|---|---:|---:|---:|---:|
+| RXE provider and `write` syscall | 1.926 | 1.876 | 1.953 | 1.939 |
+| v3 registry and tickets | 0.327 | - | 0.419 | - |
+| v3 stream | 0.303 | - | 0.392 | - |
+| Other v3 | 0.394 | - | 0.535 | - |
+| Native rsocket and Rust adapter | - | 0.392 | - | 0.452 |
+| Runtime, workload and other symbols | 0.932 | 0.727 | 1.183 | 0.909 |
+| **Total** | **3.881** | **2.995** | **4.482** | **3.300** |
+
+Provider cost was similar at these sizes. The difference was spread over
+operation management, protocol progress and other work, not one expensive
+call. These are not removable-cost estimates. At 1 KiB, the server could
+combine reads but still split replies at 1,500 bytes. In four unprofiled
+rotating repeats (1 s warmup, 3 s measured), raising just the server limit
+to 4,096 increased throughput from 226,885 to 252,841 echoes/s; raising
+only the client limit yielded 227,537. See the [WRITE limit sweep](../design/rdma-io-v3/ring-streams.md#read-ring-write-size).
+
+## Read-ring optimization probes
+
+**2026-12-21 UTC, temporary builds from `de7603c`.** Busy-poll 64 B echo,
+16 connections, depth four, same pinned workers and system RDMA libraries.
+Each change below is relative to its own instrumented control with all
+switches off. Three repeats, 1 s warmup. Do not compare these rates with
+the shared-FD table or add individual deltas.
+
+| Change | Median echoes/s | vs control |
+|---|---:|---:|
+| First control, 2 s measured | 233,836 | - |
+| Combine reads | 267,898 | +14.6% |
+| Defer progress wake to WRITE completion | 238,191 | +1.9% |
+| Inline eligible WRITEs from registered storage | 237,379.5 | +1.5% |
+| Recycle operation cells | 236,508.5 | +1.1% |
+| Notification-driven CM checks with periodic fallback | 230,833.5 | -1.3% |
+| Revised control, 3 s measured | 232,836.7 | - |
+| Batch RECV reposts | 234,515.7 | +0.7% |
+| Group receive processing | 234,421.3 | +0.7% |
+| Both receive changes | 234,053 | +0.5% |
+
+At one connection, inline and deferred wake measured +3.2% and +1.6%
+respectively against the first build's one-connection control. The first
+repost/group prototype mishandled transient admission contention during
+concurrent wrap. Its 24 affected samples were excluded, not treated as a
+speedup. Only the corrected variants appear above. The [standalone
+coalescing results](../design/rsocket/README.md#read-ring-receive-coalescing-vs-rsocket)
+use the uninstrumented benchmark, not these switches.
+
+## Results
+
+### 2026-12-19 — Matched stream echo
 
 **At eight requests in flight, v3 delivered 56% more SEND/RECV echoes and
 37% more read-ring echoes per second than v1, using less client CPU per
@@ -11,10 +111,6 @@ The kernel work measured here is not representative of hardware offload.
 The [single-core MANA comparison](azure-mana-rocev2-small/stream-apis.md)
 covers both the earlier build and a rerun after the receive sizing and FD
 changes below. The v3 timeouts in that rerun did not occur on local RXE.
-
-## Results
-
-### 2026-12-19 — Matched stream echo
 
 - **Date:** 2026-12-19 UTC
 - **Environment:** One Linux x86-64 host, AMD EPYC 7763, 8 logical CPUs,
@@ -489,8 +585,9 @@ Cells show **dedicated / shared** medians of four alternating pairs.
 Shared FD used less CPU in all 16 multi-connection pairs. At 16 × 1,
 p99 improved but median per-run maxima rose from 0.91 to 5.56 ms for
 SEND/RECV and 0.70 to 4.63 ms for read-ring. No request errors or RXE
-retries occurred. Dedicated FD remains the default; the temporary selector
-is not part of the benchmark CLI.
+retries occurred. Dedicated FD was the benchmark default at that revision.
+The [current CLI](../../tests/benchv3/README.md#local-rxe-stream-comparison)
+defaults to shared FD and supports explicit `fd` and `shared-fd` runs.
 
 ## Managed connection drivers
 

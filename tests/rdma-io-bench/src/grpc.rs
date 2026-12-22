@@ -132,7 +132,7 @@ async fn run_channel_clients(
     // payloads (e.g. `conn=8 in_flight=32 payload=1024`) collapses to a
     // low-throughput byte-ring-saturation regime (RDMA-Read head-refresh RTT
     // bubbles); prefer send-recv/credit-ring for large-payload pipelines.
-    // See docs/bugs/read-ring-concurrent-stream-deadlock.md.
+    // See docs/archive/v1/bugs/read-ring-concurrent-stream-deadlock.md.
     let depth = opts.in_flight.max(1);
     let fail_fast = mode == "rh2";
 

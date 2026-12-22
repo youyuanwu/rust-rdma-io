@@ -6,7 +6,7 @@ Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/lin
 > **⚠️ Experimental** — This library is under active development and is not ready for production use.
 > APIs and behavior may change without notice.
 
-> **Primary target:** Azure Guest RDMA over MANA NICs using **Guest RDMA for Azure Boost** (preview). See the [Azure Boost announcement](https://techcommunity.microsoft.com/blog/azurecompute/announcing-public-preview-of-guest-rdma-for-azure-boost/4573027) and the [Azure MANA RoCEv2 benchmarks](docs/bench/azure-mana-rocev2/README.md) for the tested environment and results.
+> **Primary target:** Azure Guest RDMA over MANA NICs using **Guest RDMA for Azure Boost** (preview). See the [Azure Boost announcement](https://techcommunity.microsoft.com/blog/azurecompute/announcing-public-preview-of-guest-rdma-for-azure-boost/4573027) and the [Azure MANA RoCEv2 benchmarks](docs/bench/azure-mana-rocev2-small/README.md) for the tested environment and results.
 
 ## Features
 
@@ -161,27 +161,28 @@ RUST_TEST_THREADS=1 cargo test -p rdma-io-tests -- --nocapture
 
 ## Documentation
 
-Design documents and background research are in [`docs/`](docs/):
+### Current APIs and performance
 
 | Document | Description |
 |---|---|
-| [SafeApi.md](docs/design/SafeApi.md) | Safe API design and RAII ownership model |
-| [RdmaOperations.md](docs/design/RdmaOperations.md) | RDMA verb operations and data path patterns |
+| [Transport comparison](docs/design/rdma-transport-comparison.md) | Choose SEND/RECV, credit-ring, read-ring or experimental rsocket |
 | [rdma-io-v3](docs/design/rdma-io-v3/README.md) | Completion-based operations, drivers and byte streams |
-| [DataPathCopies.md](docs/design/DataPathCopies.md) | Send/recv copy audit of the transport & stream interfaces, and where `Buf`/`Bytes` would help |
-| [quinn-rdma.md](docs/design/quinn-rdma.md) | Historical Quinn and HTTP/3 design |
-| [rdma-transport-comparison.md](docs/design/rdma-transport-comparison.md) | Three-way transport comparison (rdma-io vs msquic vs ring) |
-| [TonicRdmaVsTcpPerformance.md](docs/design/TonicRdmaVsTcpPerformance.md) | Why tonic-over-RDMA trails TCP at low concurrency (root-cause analysis) |
-| [EchoBenchmark.md](docs/design/EchoBenchmark.md) | Historical v1 message echo benchmark |
-| [Testing.md](docs/design/Testing.md) | Test strategy and provider compatibility matrix |
-| [RingBufferStream.md](docs/design/RingBufferStream.md) | Ring buffer stream design (RDMA Write alternative) |
+| [Ring streams](docs/design/rdma-io-v3/ring-streams.md) | Flow control, coalescing, copy-out and memory safety |
+| [Completion modes](docs/design/rdma-io-v3/completion-modes.md) | Dedicated FD, shared CQ sizing and busy polling |
+| [Performance roadmap](docs/design/rdma-io-v3/performance.md) | Shipped optimizations, measured trade-offs and next experiments |
+| [Benchmark results](docs/bench/README.md) | Local RXE and Azure MANA measurements |
+| [Run benchmarks](tests/benchv3/README.md) | Local comparisons and the [fixed-workload grid](docs/benchv3/README.md) |
+| [Validation](docs/design/rdma-io-v3/README.md#validation) | Unit and provider-dependent integration tests |
+
+### Background and archive
+
+| Document | Description |
+|---|---|
+| [RDMA mechanisms](docs/background/RdmaMechanisms.md) | SEND, WRITE, immediate data, READ and completions |
 | [Bindings.md](docs/design/Bindings.md) | Build-time FFI binding generation with bindgen |
 | [siw-vs-rxe.md](docs/background/siw-vs-rxe.md) | Software provider comparison |
 | [msquic-rdma.md](docs/background/msquic-rdma.md) | msquic RDMA transport architecture analysis |
-| [bench/scenarios/grpc.md](docs/bench/scenarios/grpc.md) | gRPC-over-RDMA (`rh2`) vs TCP benchmark scenario + results |
-| [bench/scenarios/h1.md](docs/bench/scenarios/h1.md) | HTTP/1.1 (`rh1`/`tcp1`) benchmark scenario + results |
-| [bench/scenarios/echo.md](docs/bench/scenarios/echo.md) | V3 stream echo vs TCP |
-| [benchv3/README.md](docs/benchv3/README.md) | Fixed-workload benchmark framework (v3) — comparable, reproducible RDMA-vs-TCP grid |
+| [V1 archive](docs/archive/v1/README.md) | Retired APIs, designs, benchmarks, failure analyses and proposals |
 
 ## CI
 

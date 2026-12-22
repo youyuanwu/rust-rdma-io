@@ -5,14 +5,14 @@ numbers live under each environment tree (see the [README](README.md)).
 
 ## What we compare
 
-Three RDMA [`Transport`](../design/rdma-transport-layer.md) implementations against
+Three native [v3 byte streams](../design/rdma-transport-comparison.md) against
 a kernel baseline:
 
 | Transport | One-line |
 |---|---|
 | `send-recv` | Two-sided RDMA SEND/RECV with a per-connection recv-buffer pool |
-| `read-ring` | One-sided RDMA READ ring (busy-poll capable); only doorbell buffers per connection |
-| `credit-ring` | Credit-based ring with explicit credit round-trips |
+| `read-ring` | WRITE_WITH_IMM data; the sender reads the peer's consumed head |
+| `credit-ring` | WRITE_WITH_IMM data; the receiver sends cumulative credits |
 | **kernel baseline** | Raw TCP (`tcp`/`tcp1`) — same application stack over a kernel socket |
 
 The kernel baseline runs the *same* application stack over a kernel socket so the
@@ -23,10 +23,9 @@ comparison isolates the transport, not the framing.
 Each scenario removes or adds layers so a number maps to a specific part of the
 stack:
 
-- **[Echo](scenarios/echo.md)** — calls the `Transport` trait directly (no gRPC /
-  TLS / HTTP): one `send_copy` per request, one recv completion per response.
-  Throughput and latency map 1:1 to transport behaviour — the cleanest view of the
-  raw RDMA data path. Baseline: raw TCP.
+- **[Echo](scenarios/echo.md)** — `stream-echo` counts complete fixed-size
+  replies without gRPC, TLS or HTTP. Reads can split or combine writes;
+  a request need not correspond to one completion. Baseline: raw TCP.
 - **[gRPC](scenarios/grpc.md)** (`rh2`) — tonic over the full **TLS 1.3 + HTTP/2 +
   protobuf + hyper** stack on the RDMA byte stream. HTTP/2 multiplexes many RPCs
   per connection, so both connection count and in-flight streams drive load.
@@ -45,7 +44,7 @@ configuration. The dimensions swept:
 | **Payload size** | 64 B · 8 KiB | message-rate (per-op overhead) vs bandwidth ceiling |
 | **In-flight / pipeline depth** | 1 · 4 · 16 · 64 (echo) | how outstanding requests per connection convert to throughput |
 | **Connection count** | tens → hundreds | fan-out scaling and the high-concurrency flow-control ceiling |
-| **Completion topology** | arm-park · busy-poll · thread-per-core-park | latency vs CPU-cost trade-offs of completion delivery |
+| **Completion mode** | `shared-fd` by default; separate `fd` or echo-only `busy-poll` runs | latency vs CPU-cost trade-offs of completion delivery |
 
 The `in-flight = 1`, small-payload point is the request/response regime the gRPC
 `rh2` path effectively runs in; deep pipelining and connection scaling are where

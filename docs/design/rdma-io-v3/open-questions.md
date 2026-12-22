@@ -33,7 +33,7 @@ implementation or hardware test results. Each blocker applies to the layer named
   not the lifetime of DMA buffers.
 - [x] **High: device faults may not wake the driver.** Chose
   [Option B: integrate device events into the existing driver](execution.md#device-event-handling)
-  in both completion modes, with one consumer per device context.
+  across completion modes, with one consumer per device context.
 - [x] **Driver failure can go unnoticed.** The [startup example](README.md#using-the-core-directly)
   now [supervises the driver](execution.md#driver-supervision) alongside
   application work. The driver can report failure without waiting for an
@@ -95,7 +95,7 @@ implementation or hardware test results. Each blocker applies to the layer named
 - [x] **Single submitter.** Await a successful READ before using its buffer
   for a dependent SEND. Post a WRITE and subsequent WRITE_WITH_IMM in
   sequence on the same RC QP. The RXE immediate-data test checks overlapping
-  writes in that order in both completion modes.
+  writes in that order across completion modes.
 - [ ] Establish ordering for concurrent submitters and any future fenced
   operations. Do not infer posting order from future creation or treat
   notification as proof of exclusive access to the announced bytes.
@@ -145,7 +145,8 @@ implementation or hardware test results. Each blocker applies to the layer named
 ## Multithreaded validation
 
 The [shared execution model](execution.md#multithreaded-execution), direct
-posting and both backpressure APIs are decided. Verify them in both modes:
+posting and both backpressure APIs are decided. Verify them with dedicated
+FD, shared FD and busy polling:
 
 - [ ] Compile-check handle, driver, ticket and lease bounds. Submit on one
   thread, complete on another and drop or collect the ticket on a third.
@@ -171,11 +172,7 @@ posting and both backpressure APIs are decided. Verify them in both modes:
 
 ## Performance experiments
 
-- [ ] Establish fd and busy-poll baselines for throughput, tail latency,
-  idle CPU and allocations per operation. Measure the cost of counters too.
-- [ ] Evaluate batching, inline operations and selective signaling separately.
-  For batching, account for a partially posted prefix. For unsignaled work,
-  prove buffer reclamation on both success and flush before enabling it.
-- [ ] Use the baseline to prioritize hybrid polling, CQ moderation, shared
-  receive queues and NUMA or huge-page pools. None is required for the
-  initial protocol rewrites.
+Use the [performance roadmap](performance.md) for baselines, priorities
+and experiment outcomes. Keep open correctness questions here, including
+the [ordering and progress](#ordering-and-progress) requirements that an
+optimization must satisfy.

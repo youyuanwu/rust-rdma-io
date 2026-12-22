@@ -1,10 +1,10 @@
 # Benchmark methodology
 
 How the benchmarks are run — the fd-limit fix, run parameters, reboot cadence, and
-`TCP_NODELAY` — shared by every scenario and environment. For the design and the
-how-to-run tooling see [../design/EchoBenchmark.md](../design/EchoBenchmark.md),
-`docs/Benchmark.md` in the `rdma-io-bench` repo, and the `rdma-io-benchmarking`
-skill (run and interpretation guidance).
+`TCP_NODELAY` — shared by every scenario and environment. For new runs see
+the [local RXE runner](../../tests/benchv3/README.md#local-rxe-stream-comparison)
+or [two-host procedure](../benchv3/run-procedure.md). The original
+[message echo design](../archive/v1/design/EchoBenchmark.md) applies only to v1.
 
 ## The fd wall (fixed)
 
@@ -31,12 +31,10 @@ before throughput regresses or CM setup starts failing.
 
 ## Reboot cadence and NIC wedges
 
-RDMA runs reboot between sweeps (`just reboot && just prepare-rdma`) because
-back-to-back ring runs progressively wedge the MANA NIC's RDMA-CM. A `fail`/timeout
-on a churned NIC is a **setup wedge, not a code result** — re-run isolated on a
-fresh NIC before concluding. High-fan-out CM-setup flakiness (probabilistic beyond
-a few hundred connections) is likewise a MANA RDMA-CM property, not a data-path
-wall. See the `rdma-io-benchmarking` skill for the full run methodology.
+Earlier MANA sweeps used reboots between workloads after repeated connection
+setup failures. Record the [reboot policy](../benchv3/run-procedure.md#reboot-cadence)
+for each sweep. Report failures separately and repeat them in isolation
+before attributing them to host state or a transport change.
 
 ## TCP_NODELAY
 

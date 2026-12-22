@@ -42,7 +42,7 @@ so it is excluded from the table.
 ## Selected loads versus the historical scoreboard
 
 The other 49 runs used a 3 s warmup and 10 s measurement. The table compares
-the fastest sample tested here with the fastest [historical sample](scoreboard.md)
+the fastest sample tested here with the fastest [historical sample](../../archive/v1/bench/azure-mana-rocev2-small/scoreboard.md)
 for each workload, using the CPU cost of those exact samples. This was not
 a full sweep. The earlier implementation used raw echo rather than a byte
 stream and pinned workers for the 64 B echo and HTTP/1.1 winners. The gaps

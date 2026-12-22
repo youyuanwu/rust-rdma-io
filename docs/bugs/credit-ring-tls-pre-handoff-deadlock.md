@@ -69,7 +69,7 @@ either endpoint. Bounded, lossless read-ahead during blocked writes
   two credits nor a 128-byte buffer is a proven general bound.
 - **Read-ring:** this trace has not been reproduced. It has no record
   credits, but a nearly full ring still requires peer consumption to
-  advance the head. This is not the [historical doorbell stall](read-ring-concurrent-stream-deadlock.md).
+  advance the head. This is not the [historical doorbell stall](../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
 - **SEND/RECV:** this trace has not been reproduced. Exhausting posted
   receives can cause RNR retries on RXE or a connection error on SIW.
 
