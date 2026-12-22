@@ -62,16 +62,11 @@ cargo build -p rdma-io-bench --release
 # Deploy binaries + certs to VMs (generates certs in build/certs/ if missing)
 ./tests/e2e/run_tests.sh playbooks/deploy_bench.yml
 
-# Run a single benchmark
-./tests/e2e/run_bench.sh --mode rh2 --transport send-recv --connections 4 --threads 2
-
-# Run full benchmark matrix
-./tests/e2e/run_bench.sh --matrix
+# Use the local Ansible configuration and libvirt inventory, as in CI
+(cd tests/e2e && python3 ../benchv3/cli.py run --mode rh2 --runner ansible)
 
 # Raw transport bandwidth/latency (perftest + qperf)
 ./tests/e2e/run_tests.sh playbooks/perf_bench.yml
-
-# Results saved to /tmp/bench-*.json
 ```
 
 See [v3 stream benchmarks](#v3-stream-benchmarks) for completion modes and
@@ -80,130 +75,35 @@ for cross-host comparisons.
 
 ### Hardware-sized benchmark collection
 
-Use `just bench-collect` for the [peak-finding workloads](../../docs/bench/README.md).
-It shares the transport mapping and launcher with [bench v3](../benchv3/README.md)
-but does **not** change that tool's fixed-workload grid. It never provisions or
-deploys VMs. Use Linux hosts with Python 3.10+, `lscpu` and the benchmark binaries
-already deployed. Run from the repo root with `build/inventory.json` (Azure:
-`just inventory-refresh`), or export `ANSIBLE_INVENTORY` for another inventory.
+Use the [benchmark CLI](../benchv3/README.md) from the repository root.
+`just bench` uses `build/inventory.json` unless you set `ANSIBLE_INVENTORY`
+or pass `--inventory`. New runs store the plan, hardware, CSV, Markdown
+and validated JSON in a unique directory under `build/bench/`.
 
-```bash
-# Offline preview: assumes one physical core per vCPU; no Ansible or VMs needed.
-just bench-collect dry_run=true vcpus=16 profile=full scenarios=grpc
-
-# Read both hosts and show the upper bound before launching a sweep.
-just bench-collect dry_run=true profile=standard
-just bench-collect profile=smoke
-just bench-collect profile=standard scenarios=echo,grpc
-
-# Identical grid across sizes: set both axes explicitly and disable pruning.
-just bench-collect threads=1 connections=1,4,8 in_flight=1,4 payload=64,8192 \
-    transports=read-ring,tcp adaptive=false repeats=3
-just bench-collect resume=true
-just bench-report build/bench/<environment>/<timestamp>
+```sh
+just bench collect --dry-run --vcpu 1 --profile full
+just bench collect --profile smoke
+just bench collect --comparison fd-compare --scenario grpc
+just bench collect --profile full --sampling exhaustive
+just bench collect --resume latest
+just bench report build/bench/ENVIRONMENT/TIMESTAMP
 ```
-
-| Profile | Defaults |
-|---|---|
-| `smoke` | One 3 s sample after 1 s warmup, 64 B, 1 connection, depth 1, read-ring vs TCP on echo, gRPC and HTTP/1.1 |
-| `standard` (default) | Three 10 s samples after 3 s warmup, 64 B and 8 KiB, all transports, connections up to 4x workers (16x for HTTP/1.1) |
-| `full` | As standard, up to 8x workers (64x for HTTP/1.1), deeper scenario-specific pipelines |
-
-`bench-collect` uses `shared-fd` for all native v3 streams. Select one
-mode per sweep: `completion_mode=fd` for dedicated queues or
-`completion_mode=busy-poll` with `scenarios=echo` for a separate polling
-experiment. TCP is unchanged. A different mode requires a new collection.
-
-Standard and full sweeps can take hours. Start with a dry run. Workers default
-to the smaller logical CPU count across the pair. Override with `threads`.
-HTTP/1.1 always uses depth 1. The collector sets the ring WRITE limit to
-the larger of the 4096-byte default and the payload plus 1024 bytes for gRPC and HTTP framing
-(no allowance for echo). Override with `ring_max_msg`. At 8 KiB, echo
-uses 8192 and framed workloads use 9216. Avoid large fractions of the
-64 KiB ring: the collector rejects ring sizes over 16384. Smaller sizes
-fragment large byte-stream writes rather than truncating them.
-
-Pass `key=value` overrides or `config=path/to/sweep.yaml` (requires `python3-yaml`
-on the controller). CLI values override YAML, which overrides profile defaults.
-Use comma-separated lists on the CLI or YAML lists:
-
-```yaml
-profile: standard
-scenarios: [echo, grpc, http1]
-transports: [send-recv, read-ring, credit-ring, tcp]
-threads: [1, 2]
-connections: [1, 4, 16]
-in_flight: [1, 4, 16]
-payload: [64, 8192]
-duration: 10
-warmup: 3
-repeats: 3
-min_available_mb: 256
-adaptive: true
-patience: 2
-gain_pct: 3
-settle: 0
-reboot: never
-```
-
-- `adaptive=true` stops increasing connections after `patience` consecutive
-  points whose median throughput fails to beat the previous best by more than
-  `gain_pct` percent. Each path, payload, worker count and depth starts afresh.
-  This is a bounded search, not proof of a global maximum. Use `adaptive=false`
-  for an exhaustive run. Optional `ring_max_msg` and `ring_queue_depth` override
-  ring settings (queue depth 0 = automatic).
-- Before each sample both hosts must have `min_available_mb` MiB available.
-  This is a headroom check, not a memory allocation limit. `settle` pauses in
-  seconds. **Reboots are opt-in**: `reboot=sweep` before a new RDMA mode,
-  transport or payload after the first sample; `reboot=each` between all samples.
-  Use only on dedicated VMs; see [MANA recovery](../../docs/bench/methodology.md).
-- `build/bench/<environment>/<UTC timestamp>/` contains `environment.json`,
-  `config.json` (resolved settings and ordered points), `results/<point>-<repeat>.json`
-  (zero-based point, one-based repeat), `status.json`, `summary.csv` and `report.md`.
-  The recorded commit defaults to this Rust checkout's HEAD. Pass `commit=<revision>`
-  if deployed binaries differ. Inventory `bench_sku` overrides Azure size discovery.
-  Unavailable driver/firmware fields are not inferred.
-- A failed play, timeout, bad result or request error stops the run. Inspect
-  Ansible output and `failures.jsonl`; rejected JSON is kept under `failures/`.
-  After recovery use `resume=true` for the latest run in this environment or
-  `resume=<directory>`. Repeat any non-default reboot policy and commit override.
-  Settings, hosts and plan must match. Validated samples are not rerun.
-  See [adding benchmark results](../../docs/bench/README.md#adding-results) when publishing.
-
-`just run-bench` remains independent. `just bench-matrix`, `just echo-matrix`
-and `run_bench.sh --matrix` use the collector's compatibility path: original
-flat filenames and playbook defaults, no hardware probes or adaptive tuning.
-The matrix recipes no longer take `require_mw` or `mw_fallback`; `settle`
-now follows `payload`. `just bench-report` without a directory still summarizes
-flat JSON into Markdown and HTML.
 
 ### V3 stream benchmarks
 
 For single-host RXE iteration without Ansible, see
-[`just bench-local`](../benchv3/README.md#local-rxe-stream-comparison).
+[`just bench run --local`](../benchv3/README.md#local-rxe-stream-comparison).
 
-Deploy the same release build to both hosts. `rh1`, `rh2` and `stream-echo`
-always use v3. The `api_version` selector has been removed.
-Archived v1/v3 collections can still be reported.
+Deploy the same release build to both hosts. Single remote runs use
+Ansible by default. Use `--save-logs` to keep the server and client logs
+and `--rust-log` to select a tracing filter. The playbook waits for the
+server to drain and exit successfully before publishing results.
 
-The stream servers wait for connections without an idle timeout. An RDMA
-accept error ends the run instead of retrying. The [runner](playbooks/bench_run.yml)
-bounds the run, signals the server to drain after the client finishes, and
-writes result JSON only after both processes exit successfully. It collects
-the server log on failure or when `save_logs=true`.
-
-```bash
-just deploy-bench
-just run-bench mode=rh2 transport=send-recv threads=1 connections=1 in_flight=8
-
-for completion in fd shared-fd; do
-    just run-bench mode=stream-echo transport=send-recv \
-        completion_mode="$completion" threads=1 connections=16 in_flight=1 \
-        payload=64 warmup=2 duration=5
-done
-
-just bench-collect profile=smoke per_load=true transports=send-recv \
-    in_flight=8 repeats=3 duration=5 warmup=2
+```sh
+just bench run --runner ansible --mode rh2 --transport send-recv \
+    --in-flight 8 --save-logs --rust-log rdma_io_bench=trace,rdma_io=debug
+just bench run --mode stream-echo --transport rsocket --completion-mode blocking
+just bench run --mode stream-echo --transport rsocket --completion-mode busy-poll
 ```
 
 - V3 uses a routed CM context, one completion driver per process and
@@ -222,10 +122,10 @@ just bench-collect profile=smoke per_load=true transports=send-recv \
   OpenSSL socket-style flush semantics for writes already posted to the NIC; it
   still delegates shutdown to the underlying v3 stream. `stream-echo` compares ordered
   bytes without TLS. The `echo` mode now requires `transport=tcp`.
-- For v3, `run-bench` passes the same completion mode to **both** endpoints.
-  `shared-fd` (benchmark default) uses one CQ pair per driver. `completion_mode=fd`
+- For v3, `bench run` passes the same completion mode to **both** endpoints.
+  `shared-fd` (benchmark default) uses one CQ pair per driver. `--completion-mode fd`
   uses one pair per connection and remains the library default. Both park on
-  notifications. `completion_mode=busy-poll` requires `mode=stream-echo`.
+  notifications. `--completion-mode busy-poll` requires `--mode stream-echo`.
   When invoking the binaries directly, match `--completion-mode`,
   `--connections`, `--in-flight` and ring settings on both ends. Each shared
   CQ must fit the sum of its per-connection queue depths, including the extra
@@ -233,13 +133,16 @@ just bench-collect profile=smoke per_load=true transports=send-recv \
   The benchmark sizes both queues for the requested workload rather than
   using the library's 4096-entry preset. If either queue exceeds device
   capacity, reduce the load or explicitly select `fd` in a separate run.
-  V3 JSON records the effective `completion_mode`; result and log filenames
-  include the mode suffix even when it was selected by default.
+  V3 JSON records the effective `completion_mode`; `plan.json` maps each
+  result's numeric ID to its complete workload.
 - The collector's RDMA `echo` scenario always uses `stream-echo`.
-  TCP remains a separate baseline. `per_load=true` selects the
+  TCP remains a separate baseline. `--per-load` selects the
   per-load stream report instead of a peak summary.
   The stream report shows per-metric medians across repeats at each load. The CSV
-  includes each RDMA sample's `api_version` as metadata.
+  includes `completion_mode` and, for native RDMA, `api_version` as metadata.
+- `--transport rsocket` uses `blocking` by default. Match the mode on both
+  endpoints and check the [librdmacm shutdown caveat](../../docs/design/rsocket/README.md#connection-scaling-and-blocking-overhead)
+  before testing many connections. Client CPU includes the blocking poller.
 - Use `send-recv`, `read-ring` or `credit-ring`. For `send-recv`, match
   `--payload` on **both** `stream-echo` endpoints. The runners pass it to
   both automatically. Slots are `min(payload, 65536)` bytes for echo and
@@ -250,7 +153,7 @@ just bench-collect profile=smoke per_load=true transports=send-recv \
   for both notification windows plus the token, FIN and DRAINED. The benchmark
   default and maximum window of 7 uses 17 receives. The v1 `--require-mw`,
   HTTP/3 and raw RDMA echo paths were removed.
-- On MANA try `transports=read-ring,credit-ring` with the same command. V3
+- On MANA try `just bench collect --transport read-ring,credit-ring`. V3
   uses [CM READ limits](../../docs/design/rdma-io-v3/resources.md) and
   [acknowledged RESET](../../docs/design/rdma-io-v3/teardown.md#safe-public-reclamation)
   when the provider lacks QP queries. A failed setup or driver shutdown is
@@ -268,7 +171,7 @@ a generated inventory instead, run from the repository root:
 
 ```bash
 ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/test_connectivity.yml
-ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_bench.sh --mode rh2 --transport read-ring
+just bench run --inventory build/inventory.json --mode rh2 --transport read-ring
 ```
 
 With a custom inventory, specify a playbook explicitly: the default suite
@@ -280,8 +183,8 @@ RoCEv2 NIC). Supply your own inventory with a `vms` group containing `vm1`
 
 - `rdma_ip` — the address used for RDMA traffic, if different from the SSH
   address (defaults to `ansible_host`).
-- `bench_out_dir` — directory on the controller where `bench_run.yml` writes
-  result JSON (defaults to `/tmp`).
+- `bench_out_dir` — scratch directory on the controller when using
+  `bench_run.yml` directly (defaults to `/tmp`). The CLI manages it automatically.
 
 For hardware hosts, run `playbooks/setup_rdma_hw.yml` instead of
 `playbooks/setup_rdma.yml` (the latter loads the software rxe provider).

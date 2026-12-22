@@ -100,7 +100,7 @@ parked writer without relying on more application traffic or polling.
    the [local runner](../../../tests/benchv3/README.md#local-rxe-stream-comparison):
 
    ```sh
-   just bench-local device=rxe0 transport=read-ring completion_mode=shared-fd connections=1,4,16 in_flight=4 payload=64,1024 repeats=3 warmup=1 duration=3
+   just bench run --local --device rxe0 --transport read-ring --completion-mode shared-fd --connections 1,4,16 --in-flight 4 --payload 64,1024 --repeats 3 --warmup 1 --duration 3
    ```
 
    Repeat the same command on the candidate with `baseline=<baseline-directory>`.

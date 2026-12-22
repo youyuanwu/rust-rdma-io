@@ -1,23 +1,23 @@
-"""Hardware-sized peak sweeps, separate from the fixed v3 grid."""
+"""Plan and execute benchmark samples in a single resumable collection."""
 
-import argparse
 import itertools
 import json
+import os
 import re
-import shlex
-import statistics
 import subprocess
-import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import grid
-import run_matrix
-from collection_report import read_sample, report
+import ssh_runner
+from report import read_sample, report
 
 ROOT = Path(__file__).resolve().parents[2]
+E2E = ROOT / "tests/e2e"
+LOCAL_INVENTORY = E2E / "inventory_local.py"
+PLAYBOOKS = E2E / "playbooks"
 PROFILES = {
     "smoke": dict(duration=3, warmup=1, repeats=1, payload=[64],
                   transports=["read-ring", "tcp"]),
@@ -25,6 +25,7 @@ PROFILES = {
                      transports=["send-recv", "read-ring", "credit-ring", "tcp"]),
 }
 PROFILES["full"] = PROFILES["standard"]
+PROFILES["fixed"] = dict(PROFILES["standard"], repeats=1)
 
 
 def positive(value, name, minimum=1):
@@ -39,44 +40,28 @@ def boolean(value, name):
     return str(value).lower() == "true"
 
 
-def options(args):
-    overrides = {}
-    for arg in args:
-        key, sep, value = arg.partition("=")
-        if not sep or not value or key in overrides:
-            raise ValueError(f"expected a unique key=value, got {arg!r}")
-        overrides[key] = value
-    if "config" in overrides:
-        try:
-            import yaml
-        except ImportError as exc:
-            raise ValueError("YAML configuration requires PyYAML (python3-yaml)") from exc
-        try:
-            config = yaml.safe_load(Path(overrides.pop("config")).read_text())
-        except yaml.YAMLError as exc:
-            raise ValueError(f"invalid YAML: {exc}") from exc
-        if not isinstance(config, dict):
-            raise ValueError("config must be a YAML mapping")
-        overrides = {**config, **overrides}
-    return overrides
-
-
-def settings(overrides, *, local=False):
+def settings(overrides):
     profile = overrides.get("profile", "standard")
     if not isinstance(profile, str) or profile not in PROFILES:
         raise ValueError(f"unknown profile {profile!r}")
-    defaults = dict(profile=profile, scenarios=list(grid.SCENARIOS), adaptive=True, patience=2, gain_pct=3,
+    kind = overrides.get("kind", "regular")
+    if kind not in ("regular", "fd-compare"):
+        raise ValueError("kind must be regular or fd-compare")
+    paired = kind == "fd-compare"
+    fixed = profile == "fixed"
+    defaults = dict(profile=profile, kind=kind, scenarios=list(grid.SCENARIOS),
+                    runner="ansible" if paired else "ssh",
+                    per_load=paired, save_logs=False,
                     reboot="never", settle=0, min_available_mb=256, ring_queue_depth=0,
-                    completion_mode=grid.DEFAULT_COMPLETION_MODE,
                     **PROFILES[profile])
-    axes = ("threads", "connections", "in_flight", "payload")
-    unknown = overrides.keys() - defaults.keys() - set(axes) - {"ring_max_msg", "per_load"}
+    axes = ("threads", "connections", "in_flight", "payload", "rate", "connections_mult")
+    unknown = overrides.keys() - defaults.keys() - set(axes) - {
+        "ring_max_msg", "completion_mode", "sampling", "rust_log", "target_rps"}
     if unknown:
         raise ValueError(f"unknown options: {unknown}")
     cfg = {**defaults, **overrides}
-    choices = {"scenarios": grid.SCENARIOS, "transports": PROFILES["standard"]["transports"]}
-    if local:
-        choices["transports"] = [*choices["transports"], grid.RSOCKET.transport]
+    choices = {"scenarios": grid.SCENARIOS,
+               "transports": [*PROFILES["standard"]["transports"], grid.RSOCKET.transport]}
     for key in (*choices, *axes):
         if key not in cfg:
             continue
@@ -89,30 +74,80 @@ def settings(overrides, *, local=False):
             cfg[key] = list(dict.fromkeys(values))
         if not cfg[key]:
             raise ValueError(f"empty {key}")
-    for key in ("duration", "repeats", "ring_max_msg", "warmup", "settle", "patience", "gain_pct",
-                "min_available_mb", "ring_queue_depth"):
+    for key in ("duration", "repeats", "ring_max_msg", "warmup", "settle",
+                "min_available_mb", "ring_queue_depth", "target_rps"):
         if key in cfg:
-            minimum = 1 if key in ("duration", "repeats", "ring_max_msg", "patience") else 0
+            minimum = 1 if key in ("duration", "repeats", "ring_max_msg", "target_rps") else 0
             cfg[key] = positive(cfg[key], key, minimum)
-    cfg["adaptive"] = boolean(cfg["adaptive"], "adaptive")
-    if "per_load" in cfg:
-        cfg["per_load"] = boolean(cfg["per_load"], "per_load")
+    cfg["save_logs"] = boolean(cfg["save_logs"], "save_logs")
+    cfg["per_load"] = boolean(cfg["per_load"], "per_load")
+    if cfg["runner"] not in ("ssh", "ansible"):
+        raise ValueError("runner must be ssh or ansible")
+    if "rust_log" in cfg and cfg["runner"] != "ansible":
+        raise ValueError("rust_log requires the Ansible runner")
+    staged = not fixed and not paired and cfg["repeats"] > 1 and not cfg["per_load"]
+    cfg.setdefault("sampling", "two-stage" if staged and profile != "smoke" else "exhaustive")
+    if cfg["sampling"] not in ("two-stage", "exhaustive"):
+        raise ValueError("sampling must be two-stage or exhaustive")
+    if cfg["sampling"] == "two-stage" and not staged:
+        raise ValueError("two-stage requires regular peak collection and repeats >= 2")
     if "credit-ring" in cfg["transports"] and cfg["ring_queue_depth"] > 7:
         raise ValueError("v3 credit-ring supports ring_queue_depth <= 7")
-    if cfg["completion_mode"] not in ("shared-fd", "fd", "busy-poll"):
-        raise ValueError("completion_mode must be shared-fd, fd or busy-poll")
-    if cfg["completion_mode"] == "busy-poll" and cfg["scenarios"] != ["echo"]:
-        raise ValueError("busy-poll requires scenarios=echo")
+    mode = cfg.get("completion_mode")
+    if "completion_mode" in cfg and mode not in ("shared-fd", "fd", "blocking", "busy-poll"):
+        raise ValueError("completion_mode must be shared-fd, fd, blocking or busy-poll")
+    if mode in ("busy-poll", "blocking") and cfg["scenarios"] != ["echo"]:
+        raise ValueError(f"{mode} requires scenarios=echo")
+    if fixed:
+        if paired or cfg["per_load"] or cfg["repeats"] != 1 or mode or "rsocket" in cfg["transports"]:
+            raise ValueError("fixed uses one shared-fd or TCP sample per coordinate")
+        if {"threads", "connections", "ring_max_msg", "target_rps"} & cfg.keys() or cfg["ring_queue_depth"]:
+            raise ValueError("fixed determines threads and ring settings; use connections_mult and rate")
+        if not set(cfg["payload"]) <= set(grid.PAYLOADS):
+            raise ValueError("fixed payloads must be 64 or 8192")
+        if not set(cfg.get("connections_mult", [])) <= set(grid.CONNECTION_MULTIPLES):
+            raise ValueError("fixed connections_mult must be 1, 2 or 4")
+        if "rate" in cfg:
+            if len(cfg["scenarios"]) != 1 or cfg["scenarios"][0] not in grid.LOADED_LATENCY_SCENARIOS:
+                raise ValueError("offered load requires exactly one scenario: echo or http1")
+            if len(cfg.get("in_flight", [])) > 1 or len(cfg.get("connections_mult", [])) > 1:
+                raise ValueError("offered load requires a single connection multiple and depth")
+        elif not set(cfg.get("in_flight", [])) <= set(grid.IN_FLIGHTS_ECHO_GRPC):
+            raise ValueError("fixed depths must be 1, 64 or 512")
+    elif "rate" in cfg or "connections_mult" in cfg:
+        raise ValueError("rate and connections_mult require the fixed profile")
+    elif "transports" not in overrides:
+        if paired:
+            cfg["transports"].remove("tcp")
+        elif mode == "blocking":
+            cfg["transports"] = ["rsocket", "tcp"]
+        elif "echo" in cfg["scenarios"] and mode not in ("fd", "shared-fd"):
+            cfg["transports"].append("rsocket")
+    if paired:
+        if mode or {"tcp", "rsocket"}.intersection(cfg["transports"]):
+            raise ValueError("fd-compare requires native transports and selects both FD modes")
+        if not cfg["per_load"]:
+            raise ValueError("fd-compare requires per_load=true for matched loads")
+    if "rsocket" in cfg["transports"] and ("echo" not in cfg["scenarios"] or mode in ("fd", "shared-fd")):
+        raise ValueError("rsocket requires echo and supports only blocking and busy-poll")
+    if mode == "blocking" and set(cfg["transports"]) - {"rsocket", "tcp"}:
+        raise ValueError("blocking requires rsocket")
     if cfg["reboot"] not in ("never", "sweep", "each"):
         raise ValueError("reboot must be never, sweep or each")
     return cfg
 
 
+def playbook(inventory, name, *args):
+    env = None
+    if Path(inventory).resolve() == LOCAL_INVENTORY and "ANSIBLE_CONFIG" not in os.environ:
+        env = dict(os.environ, ANSIBLE_CONFIG=str(E2E / "ansible.cfg"))
+    return subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / name, *args], env=env)
+
+
 def discover(inventory):
     with tempfile.TemporaryDirectory() as tmp:
-        play = ROOT / "tests/e2e/playbooks/bench_facts.yml"
-        subprocess.run(["ansible-playbook", "-i", inventory, str(play),
-                        "-e", json.dumps({"bench_facts_dir": tmp})], check=True)
+        playbook(inventory, "bench_facts.yml", "-e",
+                 json.dumps({"bench_facts_dir": tmp})).check_returncode()
         return {host: json.loads((Path(tmp) / f"{host}.json").read_text())
                 for host in ("vm1", "vm2")}
 
@@ -145,179 +180,213 @@ def connections(cfg, scenario, threads):
     return sorted({1, max(1, threads // 2), *(threads * m for m in multiples)})
 
 
-def plan(cfg, hosts):
+def workloads(cfg, hosts):
     logical = min(h["vcpus"] for h in hosts.values())
-    for scenario in cfg["scenarios"]:
-        for payload in cfg["payload"]:
-            paths = grid.paths_for(scenario)
-            if scenario == "echo" and "rsocket" in cfg["transports"]:
-                paths.append(grid.RSOCKET)
-            for path in paths:
-                if path.transport not in cfg["transports"]:
-                    continue
-                for threads in cfg.get("threads", [logical]):
-                    for depth in depths(cfg, scenario, payload):
-                        for count in connections(cfg, scenario, threads):
-                            point = dict(mode=path.mode, transport=path.transport, payload=payload,
-                                         threads=threads, connections=count, in_flight=depth,
-                                         duration=cfg["duration"], warmup=cfg["warmup"])
-                            if path.transport in grid.RING_TRANSPORTS:
-                                size = payload + (1024 if scenario in grid.FRAMED_SCENARIOS else 0)
-                                size = cfg.get("ring_max_msg", max(4096, size))
-                                if size > 16384:
-                                    raise ValueError(f"unsafe ring size {size} for {scenario} payload {payload}")
-                                point.update(ring_max_msg=size, ring_queue_depth=cfg["ring_queue_depth"])
-                            if point["mode"] in grid.STREAM_MODES and path != grid.RSOCKET:
-                                point["api_version"] = "v3"
-                                point["completion_mode"] = cfg["completion_mode"]
-                                if path.transport == "credit-ring":
-                                    point["ring_queue_depth"] = cfg["ring_queue_depth"] or 7
-                            yield point
+    for scenario, payload in itertools.product(cfg["scenarios"], cfg["payload"]):
+        paths = grid.paths_for(scenario)
+        if scenario == "echo" and "rsocket" in cfg["transports"]:
+            paths.insert(-1, grid.RSOCKET)
+        for path in paths:
+            if path.transport not in cfg["transports"]:
+                continue
+            common = dict(mode=path.mode, transport=path.transport, payload=payload,
+                          duration=cfg["duration"], warmup=cfg["warmup"])
+            if "target_rps" in cfg:
+                if scenario not in grid.LOADED_LATENCY_SCENARIOS:
+                    raise ValueError("target_rps requires echo or HTTP/1.1")
+                common["target_rps"] = cfg["target_rps"]
+            if path.mode in grid.STREAM_MODES and path != grid.RSOCKET:
+                common["api_version"] = "v3"
+            if path.transport in grid.RING_TRANSPORTS:
+                size = payload + (1024 if scenario in grid.FRAMED_SCENARIOS else 0)
+                size = cfg.get("ring_max_msg", max(4096, size))
+                if size > 16384:
+                    raise ValueError(f"unsafe ring size {size} for {scenario} payload {payload}")
+                depth = cfg["ring_queue_depth"] or (7 if path.transport == "credit-ring" else 0)
+                common.update(ring_max_msg=size, ring_queue_depth=depth)
+            for threads in cfg.get("threads", [logical]):
+                for depth, count in itertools.product(depths(cfg, scenario, payload),
+                                                      connections(cfg, scenario, threads)):
+                    yield dict(common, threads=threads, connections=count, in_flight=depth)
 
 
-def launch(launcher, point, directory):
-    variables = {f"bench_{k}": v for k, v in point.items() if k != "api_version"}
-    if directory is not None:
-        variables["bench_out_dir"] = str(directory)
-    return launcher([json.dumps(variables)])
-
-
-def legacy_points(kind, args):
-    """Keep positional recipes and the shell matrix independent of host sizing."""
-    if kind == "shell":
-        modes, transports, counts, workers, duration, payload = args
-        for mode, transport, count, threads in itertools.product(
-                modes.split(), transports.split(), counts.split(), workers.split()):
-            yield dict(mode=mode, transport=transport, connections=count, threads=threads,
-                       duration=duration, payload=payload)
+def plan(cfg, hosts):
+    if cfg["profile"] == "fixed":
+        yield from grid.fixed_points(cfg, min(h["vcpus"] for h in hosts.values()))
         return
-    first, second, cpus, duration, payload, _, _, depth = args
-    shared = dict(connections=cpus, threads=cpus, duration=duration, payload=payload)
-    if kind == "echo":
-        for transport, value in itertools.product(first.split(), second.split()):
-            mode = "echo" if transport == "tcp" else "stream-echo"
-            yield dict(shared, mode=mode, transport=transport, in_flight=value, ring_queue_depth=depth)
-    else:
-        for mode in first.split():
-            for transport in (["tcp"] if mode in ("tcp", "tcp1") else second.split()):
-                yield dict(shared, mode=mode, transport=transport, in_flight=depth)
-
-
-def legacy(args):
-    shell = args.legacy == "shell"
-    output = None if shell else Path(args.output).resolve()
-    points = list(legacy_points(args.legacy, args.options))
-    if not points:
-        raise ValueError("empty matrix")
-    if output:
-        output.mkdir(parents=True, exist_ok=True)
-    settle = 0 if shell else positive(args.options[5], "settle", 0)
-    reboot = not shell and boolean(args.options[6], "reboot_between")
-    launcher = run_matrix.ansible_launcher(args.inventory, run_matrix.DEFAULT_PLAYBOOK)
-    failures = []
-    for i, point in enumerate(points):
-        if i and reboot:
-            subprocess.run(["ansible", "vms", "-i", args.inventory, "-b", "-m", "reboot"], check=True)
-            time.sleep(5)
-        elif i and settle:
-            time.sleep(settle)
-        print("=== " + " ".join(f"{k}={v}" for k, v in point.items()), flush=True)
-        if launch(launcher, point, output):
-            failures.append(point)
-            if shell:
-                break
-    if failures:
-        raise RuntimeError(f"{len(failures)} failed matrix cases: {failures}")
-    print(f"Matrix complete: {len(points)} configurations; results in {output or '/tmp'}/bench-*.json")
-
-
-def run(points, cfg, directory, launcher, reboot):
-    previous = None
-    series = None
-    skipped = []
-    for index, point in enumerate(points):
-        group = (point["mode"], point["transport"], point["payload"])
-        if series != (group, point["threads"], point["in_flight"]):
-            series = (group, point["threads"], point["in_flight"])
-            best, stale = 0, 0
-        if cfg["adaptive"] and stale >= cfg["patience"]:
-            skipped.append(index)
+    requested = cfg.get("completion_mode")
+    if cfg["kind"] == "fd-compare":
+        requested = ("fd", "shared-fd")
+    elif isinstance(requested, str):
+        requested = (requested,)
+    for point in workloads(cfg, hosts):
+        transport = point["transport"]
+        if transport == "tcp":
+            yield point
             continue
-        rates = []
-        for repeat in range(cfg["repeats"]):
-            name = f"{index:05d}-{repeat + 1}"
-            dest = directory / "results" / f"{name}.json"
-            if not dest.exists():
-                print(f"{name} / {len(points)} points: {point}", flush=True)
-                if previous is not None:
-                    boundary = previous != group and point["transport"] != "tcp"
-                    if cfg["reboot"] == "each" or (cfg["reboot"] == "sweep" and boundary):
-                        if reboot():
-                            raise RuntimeError(f"reboot failed before {name}")
-                    elif cfg["settle"]:
-                        time.sleep(cfg["settle"])
-                previous = group
-                with tempfile.TemporaryDirectory(dir=directory) as tmp:
-                    params = dict(point, min_available_mb=cfg["min_available_mb"])
-                    rc = launch(launcher, params, tmp)
-                    files = list(Path(tmp).glob("bench-*.json"))
-                    if rc or len(files) != 1:
-                        raise RuntimeError(f"{name}: Ansible exit {rc}, got {len(files)} result files")
-                    try:
-                        sample = read_sample(files[0], point)
-                    except ValueError as exc:
-                        failed = directory / "failures"
-                        failed.mkdir(exist_ok=True)
-                        files[0].replace(failed / f"{name}-{time.time_ns()}.json")
-                        raise ValueError(f"{name}: {exc}") from exc
-                    files[0].replace(dest)
-            else:
-                sample = read_sample(dest, point)
-            rates.append(sample["throughput_rps"])
-        rate = statistics.median(rates)
-        stale = stale + 1 if rate <= best * (1 + cfg["gain_pct"] / 100) else 0
-        best = max(rate, best)
-    return skipped
+        modes = requested or (("default", "busy-poll") if point["mode"] == "stream-echo" else ("default",))
+        for mode in grid.completion_modes(transport, modes):
+            yield dict(point, completion_mode=mode)
+
+
+def ansible_measure(inventory):
+    def measure(point, directory):
+        variables = {f"bench_{k}": v for k, v in point.items() if k != "api_version"}
+        variables["bench_out_dir"] = str(directory)
+        return playbook(inventory, "bench_run.yml", "-e", json.dumps(variables)).returncode
+
+    return measure
+
+
+def candidate_groups(points):
+    groups = {}
+    for index, point in enumerate(points):
+        key = (point["mode"], point["transport"], point.get("completion_mode"), point["payload"])
+        groups.setdefault(key, []).append(index)
+    return groups.values()
+
+
+def load(point):
+    return (grid.scenario_of(point["mode"], point["transport"]), point["payload"],
+            point["threads"], point["connections"], point["in_flight"])
+
+
+def shortlist(points, rates):
+    selected = set()
+    for indices in candidate_groups(points):
+        selected.update(sorted(indices, key=rates.__getitem__, reverse=True)[:2])
+    loads = {load(points[i]) for i in selected}
+    selected.update(i for i, p in enumerate(points) if p["transport"] == "tcp" and load(p) in loads)
+    return sorted(selected)
+
+
+def run(points, cfg, directory, measure, reboot):
+    previous = None
+
+    def sample(index, repeat):
+        nonlocal previous
+        point = points[index]
+        name = f"{index:05d}-{repeat}"
+        dest = directory / "results" / f"{name}.json"
+        if dest.exists():
+            return read_sample(dest, point)
+        print(f"{name} / {len(points)} points: {point}", flush=True)
+        group = (point["mode"], point["transport"])
+        # The fixed grid alternates payloads within each transport sweep.
+        if cfg["profile"] != "fixed":
+            group += (point["payload"],)
+        if previous is not None:
+            boundary = previous != group and point["transport"] != "tcp"
+            if cfg["reboot"] == "each" or (cfg["reboot"] == "sweep" and boundary):
+                if reboot():
+                    raise RuntimeError(f"reboot failed before {name}")
+            elif cfg["settle"]:
+                time.sleep(cfg["settle"])
+        previous = group
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            try:
+                controls = {k: cfg[k] for k in ("min_available_mb", "save_logs", "rust_log") if k in cfg}
+                rc = measure({**point, **controls}, Path(tmp))
+                files = list(Path(tmp).glob("bench-*.json"))
+                if rc or len(files) != 1:
+                    raise RuntimeError(f"{cfg['runner']} exit {rc}, got {len(files)} result files")
+                result = read_sample(files[0], point)
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                failed = directory / "failures" / f"{name}-{time.time_ns()}"
+                failed.mkdir(parents=True)
+                for artifact in Path(tmp).iterdir():
+                    artifact.replace(failed / artifact.name)
+                error = ValueError if isinstance(exc, ValueError) else RuntimeError
+                raise error(f"{name}: {exc}; see {failed}") from exc
+            files[0].replace(dest)
+            if cfg["save_logs"]:
+                logs = directory / "logs" / name
+                logs.mkdir(parents=True, exist_ok=True)
+                for log in Path(tmp).glob("*.log"):
+                    log.replace(logs / log.name)
+            return result
+
+    if cfg["sampling"] == "two-stage":
+        rates = [sample(i, 1)["throughput_rps"] for i in range(len(points))]
+        confirmed = shortlist(points, rates)
+        print(f"Confirming {len(confirmed)} points, including matched TCP controls", flush=True)
+        for repeat in range(2, cfg["repeats"] + 1):
+            for index in confirmed:
+                sample(index, repeat)
+        return {"skipped": [], "confirmed": confirmed}
+
+    for index in range(len(points)):
+        for repeat in range(1, cfg["repeats"] + 1):
+            sample(index, repeat)
+    return {"skipped": []}
 
 
 def save(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n")
 
 
+def preview(cfg, points):
+    for point in points:
+        print(" ".join(f"{k}={v}" for k, v in point.items()))
+    limit = len(points) * cfg["repeats"]
+    if cfg["sampling"] == "two-stage":
+        groups = candidate_groups(points)
+        top = sum(min(2, len(indices)) for indices in groups)
+        tcp = sum(p["transport"] == "tcp" for p in points)
+        controls = min(tcp, sum(min(2, len(g)) for g in groups if points[g[0]]["transport"] != "tcp"))
+        limit = len(points) + min(len(points), top + controls) * (cfg["repeats"] - 1)
+        print(f"Discovery: {len(points)}; confirm top two per path plus matching TCP controls")
+    print(f"{cfg['runner']}: up to {limit} samples")
+
+
+def execute(directory, config, hosts, start_runner, reboot=None, *, resume=False):
+    if not resume:
+        (directory / "results").mkdir(parents=True)
+        save(directory / "environment.json", hosts)
+        save(directory / "plan.json", config)
+    print(f"Collection: {directory}", flush=True)
+    try:
+        status = run(config["points"], config["settings"], directory, start_runner(), reboot)
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        failure = {"date": datetime.now(timezone.utc).isoformat(), "error": str(exc) or "interrupted"}
+        save(directory / "status.json", failure)
+        with (directory / "failures.jsonl").open("a") as stream:
+            stream.write(json.dumps(failure) + "\n")
+        raise
+    save(directory / "status.json", status)
+    report(directory)
+
+
 def collect(args):
-    overrides = options(args.options)
-    dry = boolean(overrides.pop("dry_run", False), "dry_run")
-    preview = overrides.pop("vcpus", None)
-    resume = overrides.pop("resume", False)
-    resuming = str(resume).lower() != "false"
-    commit = overrides.pop("commit", None) or subprocess.check_output(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
-    if not resuming:
+    overrides = args.options
+    if not args.resume:
+        if Path(args.inventory).resolve() == LOCAL_INVENTORY:
+            overrides.setdefault("runner", "ansible")
         cfg = settings(overrides)
-    output = Path(args.output).resolve()
-    if preview is not None:
-        if not dry:
-            raise ValueError("vcpus is only for offline dry runs")
-        n = positive(preview, "vcpus")
+    if args.vcpu is not None:
+        if not args.dry_run:
+            raise ValueError("--vcpu is only for offline dry runs")
+        n = positive(args.vcpu, "vcpu")
         hosts = {name: dict(vcpus=n, cores=n, sku="preview") for name in ("vm1", "vm2")}
     else:
         hosts = discover(args.inventory)
     slug = "-".join(dict.fromkeys(f"{h['sku']}-{h['vcpus']}cpu" for h in hosts.values()))
-    base = output / re.sub(r"[^a-zA-Z0-9_-]", "-", slug)
+    base = args.output.resolve() / re.sub(r"[^a-zA-Z0-9_-]", "-", slug)
     now = datetime.now(timezone.utc)
     directory = base / now.strftime("%Y%m%dT%H%M%S.%fZ")
-    if resuming:
-        if str(resume).lower() == "true":
-            candidates = sorted(base.glob("*/config.json"))
+    if args.resume:
+        if args.resume == "latest":
+            candidates = sorted(base.glob("*/plan.json"))
             if not candidates:
                 raise ValueError(f"no collection to resume under {base}")
             directory = candidates[-1].parent
         else:
-            directory = Path(resume).resolve()
-        old = json.loads((directory / "config.json").read_text())
+            directory = Path(args.resume).resolve()
+        old = json.loads((directory / "plan.json").read_text())
         original = json.loads((directory / "environment.json").read_text())
         for name, host in hosts.items():
-            if any(host.get(k) != v for k, v in original[name].items() if k != "available_mb"):
+            if name not in original or any(host.get(k) != v for k, v in original[name].items()
+                                           if k != "available_mb"):
                 raise ValueError(f"{name} hardware changed; start a new collection")
         if old["settings"]["reboot"] != "never" and "reboot" not in overrides:
             raise ValueError("explicitly repeat the reboot policy to resume")
@@ -325,55 +394,17 @@ def collect(args):
     points = list(plan(cfg, hosts))
     if not points:
         raise ValueError("no matching workloads")
-    if resuming and (old["commit"] != commit or settings(old["settings"]) != cfg or old["points"] != points):
+    commit = args.commit or subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    if args.resume and (old["commit"] != commit or old["settings"] != cfg or old["points"] != points):
         raise ValueError("commit or plan changed; start a new collection")
-    if dry:
-        for point in points:
-            print(" ".join(f"{k}={v}" for k, v in point.items()))
-        print(f"{slug}: up to {len(points) * cfg['repeats']} samples")
-        return
-    if not resuming:
-        (directory / "results").mkdir(parents=True)
-        save(directory / "environment.json", hosts)
-        save(directory / "config.json", dict(settings=cfg, points=points, commit=commit,
-             date=now.date().isoformat(), command=shlex.join(["just", "bench-collect", *args.options])))
-    print(f"Collection: {directory}", flush=True)
-    launcher = run_matrix.ansible_launcher(args.inventory, run_matrix.DEFAULT_PLAYBOOK)
+    if args.dry_run:
+        return preview(cfg, points)
 
     def reboot():
-        return subprocess.run(["ansible-playbook", "-i", args.inventory,
-                               run_matrix.DEFAULT_REBOOT_PLAYBOOK, "--limit", "vm1:vm2"]).returncode
+        return playbook(args.inventory, "reboot_vms.yml", "--limit", "vm1:vm2").returncode
 
-    try:
-        skipped = run(points, cfg, directory, launcher, reboot)
-    except (RuntimeError, ValueError, OSError, KeyboardInterrupt) as exc:
-        failure = {"date": datetime.now(timezone.utc).isoformat(), "error": str(exc) or "interrupted"}
-        save(directory / "status.json", failure)
-        with (directory / "failures.jsonl").open("a") as stream:
-            stream.write(json.dumps(failure) + "\n")
-        raise
-    save(directory / "status.json", {"skipped": skipped})
-    report(directory)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inventory", default=run_matrix.DEFAULT_INVENTORY)
-    parser.add_argument("--output", default="build/bench")
-    parser.add_argument("--report", type=Path)
-    parser.add_argument("--legacy", choices=("bench", "echo", "shell"), help=argparse.SUPPRESS)
-    parser.add_argument("options", nargs="*", metavar="key=value")
-    args = parser.parse_args()
-    try:
-        if args.report:
-            report(args.report)
-        elif args.legacy:
-            legacy(args)
-        else:
-            collect(args)
-    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
-        sys.exit(f"error: {exc}")
-
-
-if __name__ == "__main__":
-    main()
+    config = dict(settings=cfg, points=points, commit=commit, date=now.date().isoformat(),
+                  command=args.command)
+    runner = ssh_runner.launcher if cfg["runner"] == "ssh" else ansible_measure
+    execute(directory, config, hosts, lambda: runner(args.inventory), reboot, resume=bool(args.resume))

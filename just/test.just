@@ -34,8 +34,7 @@ CM_REPRO_PLAYBOOK := PLAYBOOKS / "perftest_cm_repro.yml"
 
 # Benchmark deploy / run playbooks.
 DEPLOY_BENCH_PLAYBOOK := PLAYBOOKS / "deploy_bench.yml"
-RUN_BENCH_PLAYBOOK := PLAYBOOKS / "bench_run.yml"
-COLLECTOR := RDMA_ROOT / "tests/benchv3/collect.py"
+BENCH_CLI := RDMA_ROOT / "tests/benchv3/cli.py"
 
 # Playbook that builds the rdma-io integration tests and runs them on an RDMA host.
 UNIT_TEST_PLAYBOOK := PLAYBOOKS / "run_unit_tests.yml"
@@ -181,49 +180,7 @@ test-remote *ARGS: inventory
     for kv in {{ARGS}}; do extra+=(-e "test_${kv}"); done
     ansible-playbook -i {{quote(INVENTORY)}} {{UNIT_TEST_PLAYBOOK}} "${extra[@]}"
 
-# Run the gRPC-over-RDMA benchmark between the VMs (uses existing inventory if present).
-# Override any tunable, e.g.: just run-bench mode=rh2 transport=read-ring connections=16 threads=16
-# Debugging: add `save_logs=true` (optionally `rust_log="rdma_io_bench=trace,rdma_io=debug"`)
-# to keep the client/server RUST_LOG output under build/bench/ for one run.
-run-bench *ARGS: inventory
-    #!/usr/bin/env bash
-    set -euo pipefail
-    extra=(-e bench_out_dir={{quote(BENCH_OUT)}})
-    for kv in {{ARGS}}; do extra+=(-e "bench_${kv}"); done
-    ansible-playbook -i {{quote(INVENTORY)}} {{RUN_BENCH_PLAYBOOK}} "${extra[@]}"
-
-# Collect hardware-sized sweeps. Preview offline: just bench-collect dry_run=true vcpus=8
+# Benchmark a single load, collect a sweep, or regenerate a report. See `just bench --help`.
 [positional-arguments]
-bench-collect *ARGS:
-    @python3 {{quote(COLLECTOR)}} --inventory {{quote(env("ANSIBLE_INVENTORY", INVENTORY))}} --output {{quote(BENCH_OUT)}} "$@"
-
-# Run v3 or rsocket stream echo on the local RXE link, without Ansible.
-[positional-arguments]
-bench-local *ARGS: build-bench
-    @python3 {{quote(RDMA_ROOT / "tests/benchv3/local.py")}} --output {{quote(BENCH_OUT)}} "$@"
-
-# Compare modes and transports. `cpus` sets both connections and worker threads.
-# TCP runs once regardless of transport.
-# Between runs, wait `settle` seconds or reboot both VMs with `reboot_between=true`.
-# Example: just bench-matrix "rh2 tcp" "read-ring" 1
-[positional-arguments]
-bench-matrix modes="rh2 tcp" transports="send-recv read-ring credit-ring" cpus="8" duration="10" payload="64" settle="15" reboot_between="false" in_flight="1": inventory
-    @python3 {{quote(COLLECTOR)}} --inventory {{quote(INVENTORY)}} --output {{quote(BENCH_OUT)}} --legacy bench "$@"
-
-# Sweep v3 stream-echo alongside the TCP echo baseline across pipeline depths.
-# Examples:
-#   just echo-matrix                                   # default sweep at 8x8
-#   just echo-matrix "send-recv tcp" "1 8 32" 8 10 1024
-[positional-arguments]
-echo-matrix transports="send-recv read-ring credit-ring tcp" in_flights="1 4 16 64" cpus="8" duration="10" payload="64" settle="15" reboot_between="false" ring_queue_depth="0": inventory
-    @python3 {{quote(COLLECTOR)}} --inventory {{quote(INVENTORY)}} --output {{quote(BENCH_OUT)}} --legacy echo "$@"
-
-# Summarize flat results with charts, or regenerate a collection's CSV and Markdown.
-bench-report collection="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [[ -n {{quote(collection)}} ]]; then
-        python3 {{quote(COLLECTOR)}} --report {{quote(collection)}}
-    else
-        python3 {{quote(E2E / "summarize-bench.py")}} -i {{quote(BENCH_OUT)}} -o {{quote(BENCH_OUT / "bench-report.md")}}
-    fi
+bench *ARGS:
+    @ANSIBLE_INVENTORY={{quote(env("ANSIBLE_INVENTORY", INVENTORY))}} BENCH_OUT={{quote(BENCH_OUT)}} python3 {{quote(BENCH_CLI)}} "$@"

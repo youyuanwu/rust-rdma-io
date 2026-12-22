@@ -78,7 +78,7 @@ class TestExpand(unittest.TestCase):
 
     def test_coordinates_select_transport_without_api_override(self):
         for c in grid.expand(VCPU):
-            self.assertNotIn("bench_api_version", c.bench_vars(10, 3))
+            self.assertEqual(c.point(10, 3).get("api_version"), None if c.transport == "tcp" else "v3")
             if c.scenario == "echo":
                 self.assertEqual(c.mode, "echo" if c.transport == "tcp" else "stream-echo")
 
@@ -125,19 +125,19 @@ class TestExpand(unittest.TestCase):
             if c.payload == 64:
                 self.assertIsNone(c.ring_max_msg)  # never for 64 B
 
-    def test_bench_vars_include_ring_only_when_set(self):
+    def test_point_includes_ring_only_when_set(self):
         big = [
             c
             for c in grid.expand(VCPU, scenarios=["echo"])
             if c.transport == "read-ring" and c.payload == 8192
         ][0]
-        v = big.bench_vars(duration=10, warmup=3)
-        self.assertEqual(v["bench_ring_max_msg"], 8192)
-        self.assertEqual(v["bench_mode"], "stream-echo")
-        self.assertEqual(v["bench_duration"], 10)
-        self.assertEqual(v["bench_warmup"], 3)
+        v = big.point(duration=10, warmup=3)
+        self.assertEqual(v["ring_max_msg"], 8192)
+        self.assertEqual(v["mode"], "stream-echo")
+        self.assertEqual(v["duration"], 10)
+        self.assertEqual(v["warmup"], 3)
         small = [c for c in grid.expand(VCPU, scenarios=["echo"]) if c.payload == 64][0]
-        self.assertNotIn("bench_ring_max_msg", small.bench_vars(10, 3))
+        self.assertNotIn("ring_max_msg", small.point(10, 3))
 
     def test_subset_filters(self):
         coords = grid.expand(
@@ -157,45 +157,6 @@ class TestExpand(unittest.TestCase):
     def test_invalid_vcpu(self):
         with self.assertRaises(ValueError):
             grid.expand(0, scenarios=["echo"])
-
-
-class TestIdentityFilename(unittest.TestCase):
-    def _coord(self, payload=64, in_flight=1, mult=1):
-        return grid.expand(
-            VCPU,
-            scenarios=["echo"],
-            conn_mults=[mult],
-            in_flights=[in_flight],
-            payloads=[payload],
-            path_labels=["read-ring (arm-park)"],
-        )[0]
-
-    def test_payload_makes_names_distinct(self):
-        a = grid.identity_filename(self._coord(payload=64), "20260723T000000Z", "abc", "r1")
-        b = grid.identity_filename(self._coord(payload=8192), "20260723T000000Z", "abc", "r1")
-        self.assertNotEqual(a, b)
-        self.assertIn("64B", a)
-        self.assertIn("8192B", b)
-
-    def test_run_id_makes_names_distinct(self):
-        c = self._coord()
-        a = grid.identity_filename(c, "20260723T000000Z", "abc", "r1")
-        b = grid.identity_filename(c, "20260723T000000Z", "abc", "r2")
-        self.assertNotEqual(a, b)
-
-    def test_coordinate_makes_names_distinct(self):
-        a = grid.identity_filename(self._coord(mult=1), "t", "abc", "r1")
-        b = grid.identity_filename(self._coord(mult=4), "t", "abc", "r1")
-        self.assertNotEqual(a, b)
-
-    def test_slug_is_filesystem_safe(self):
-        name = grid.identity_filename(
-            self._coord(), "20260723T000000Z", "abc123", "run-1"
-        )
-        # No spaces or parens leak from the path label into the filename.
-        self.assertNotIn(" ", name)
-        self.assertNotIn("(", name)
-        self.assertTrue(name.endswith(".json"))
 
 
 class TestOpenLoadBuilders(unittest.TestCase):
@@ -239,28 +200,12 @@ class TestOpenLoadBuilders(unittest.TestCase):
         with self.assertRaises(ValueError):
             grid.expand_loaded_latency(VCPU, "echo", [0])
 
-    def test_bench_vars_include_target_rps_only_when_set(self):
+    def test_point_includes_target_rps_only_when_set(self):
         c = grid.expand_matched_throughput(VCPU, "echo", 42_000)[0]
-        v = c.bench_vars(duration=10, warmup=3)
-        self.assertEqual(v["bench_target_rps"], 42_000)
+        v = c.point(duration=10, warmup=3)
+        self.assertEqual(v["target_rps"], 42_000)
         closed = grid.expand(VCPU, scenarios=["echo"])[0]
-        self.assertNotIn("bench_target_rps", closed.bench_vars(10, 3))
-
-    def test_identity_filename_includes_rps_segment(self):
-        c = grid.expand_matched_throughput(VCPU, "echo", 42_000)[0]
-        name = grid.identity_filename(c, "20260723T000000Z", "abc", "r1")
-        self.assertIn("42000rps", name)
-        closed = grid.expand(VCPU, scenarios=["echo"])[0]
-        self.assertNotIn("rps", grid.identity_filename(closed, "t", "abc", "r1"))
-
-    def test_rate_makes_names_distinct(self):
-        a = grid.expand_matched_throughput(VCPU, "echo", 10_000)[0]
-        b = grid.expand_matched_throughput(VCPU, "echo", 20_000)[0]
-        self.assertNotEqual(
-            grid.identity_filename(a, "t", "c", "r"),
-            grid.identity_filename(b, "t", "c", "r"),
-        )
-
+        self.assertNotIn("target_rps", closed.point(10, 3))
 
 if __name__ == "__main__":
     unittest.main()

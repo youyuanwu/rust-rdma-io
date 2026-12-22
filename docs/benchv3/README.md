@@ -23,8 +23,8 @@ procedure, and the result-table shapes so the dataset can grow without re-decidi
 | Piece | Where | Role |
 | ----- | ----- | ---- |
 | Benchmark binaries (`rdma-bench-client` / `rdma-bench-server`) | [`tests/rdma-io-bench/`](../../tests/rdma-io-bench) | The actual load test across the transports and scenarios. |
-| Orchestration (Ansible playbooks + a launcher) | [`tests/e2e/`](../../tests/e2e) (playbooks + in-repo `run_bench.sh`) | Deploys binaries/certs, launches server+client over the private link, fetches JSON results. bench v3 is **launcher-agnostic** — see [run-procedure › Launchers](run-procedure.md#launchers-pluggable). |
-| Fixed-workload collection tooling | [`tests/benchv3/`](../../tests/benchv3) (`run_matrix.py` + `report.py`) | The primary in-repo launcher: expands the fixed grid, drives each coordinate through the orchestration, saves collision-proof results, and emits the result tables. |
+| Orchestration | [`tests/e2e/`](../../tests/e2e) | Ansible deploys binaries and certificates, discovers hosts and remains available for debugging individual samples. |
+| Benchmark CLI | [`just bench`](../../tests/benchv3/README.md) | Plans each coordinate, runs SSH or Ansible, validates each result, and emits CSV and Markdown tables. |
 | Fixed-workload docs (this tree) | `docs/benchv3/` | Defines the grid, the run procedure, and the result-table scaffolds. |
 
 A run flows: **build** the release binaries → **deploy** them + TLS certs to the two VMs →
@@ -48,12 +48,9 @@ without changing the framework.
 
 To publish a new sweep:
 
-1. Run the grid for the SKU per the [run-procedure](run-procedure.md) (`--threads = nproc`) — the
-   in-repo [`tests/benchv3/run_matrix.py`](../../tests/benchv3/run_matrix.py) drives the whole grid and saves
-   collision-proof results.
-2. Generate the table blocks with [`tests/benchv3/report.py`](../../tests/benchv3/report.py) (paste-ready
-   Table A/B), or copy a blank block from the [results-template](results-template.md) and fill each
-   cell from the client's `--report json` output by hand.
+1. Run `just bench collect --profile fixed` per the [run procedure](run-procedure.md).
+2. Use the generated `report.md` or regenerate it with `just bench report <directory>`.
+   See the [results template](results-template.md) for Table A/B definitions.
 3. State the fixed axes + provenance (SKU, vCPU, duration/warmup, git commit, date) in the table
    caption. Record any unsustainable coordinate as `n/a` / `fail`.
 
@@ -68,5 +65,5 @@ No framework edits are needed — the grid definition and table shapes are reuse
 | [results-template.md](results-template.md) | Reusable blank result tables + how to fill a cell |
 | [V1 results archive](../archive/v1/benchv3/results/README.md) | Historical two-VM measurements and coverage caveats |
 | [run-procedure.md](run-procedure.md) | How to run the grid with the real tooling + caveats |
-| [../../tests/benchv3/README.md](../../tests/benchv3/README.md) | The in-repo grid runner + report generator (`run_matrix.py` / `report.py`) |
+| [Benchmark CLI](../../tests/benchv3/README.md) | Single runs, collections and reporting |
 | [../bench/metrics.md](../bench/metrics.md) | Authoritative metric definitions (req/s, p50/p99 tail latencies, CPU/op, cores busy, peak RSS, Gbps; v3 also reports p95) |

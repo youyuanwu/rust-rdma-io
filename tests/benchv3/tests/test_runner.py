@@ -1,223 +1,167 @@
-"""Unit tests for the run_matrix execution engine using a fake launcher.
+"""Exercise the public CLI without contacting benchmark hosts."""
 
-No real ansible or VMs: the launcher is injected and simulates the playbook by
-writing a dummy ``bench-*.json`` into the given ``bench_out_dir``.
-"""
-
+import csv
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(_HERE))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import grid  # noqa: E402
-import run_matrix  # noqa: E402
-
-
-def _out_dir_from_extra_vars(extra_vars):
-    for kv in extra_vars:
-        if kv.startswith("bench_out_dir="):
-            return kv.split("=", 1)[1]
-    raise AssertionError("bench_out_dir not passed to launcher")
+import cli
+import collect
+import grid
+from test_collect import HOSTS, measure
 
 
-def fake_launcher_ok(extra_vars):
-    """Simulate a successful playbook, including the native completion suffix."""
-    out = _out_dir_from_extra_vars(extra_vars)
-    os.makedirs(out, exist_ok=True)
-    kv = {k: v for k, v in (x.split("=", 1) for x in extra_vars)}
-    suffix = "-" + kv["bench_completion_mode"] if "bench_completion_mode" in kv else ""
-    name = (f"bench-{kv['bench_mode']}-{kv['bench_transport']}-{kv['bench_connections']}conn-"
-            f"{kv['bench_threads']}thr-{kv['bench_in_flight']}if{suffix}.json")
-    with open(os.path.join(out, name), "w") as fh:
-        json.dump({"throughput_rps": 1.0, "vars": kv}, fh)
-    return 0
-
-
-def fail_on_credit_ring(extra_vars):
-    """Succeed except for credit-ring coordinates (simulated failure)."""
-    kv = {k: v for k, v in (x.split("=", 1) for x in extra_vars)}
-    if kv.get("bench_transport") == "credit-ring":
-        return 1  # non-zero, and writes no result file
-    return fake_launcher_ok(extra_vars)
-
-
-def raising_launcher(extra_vars):
-    """Simulate ansible-playbook being unavailable / process-creation failure."""
-    raise OSError("ansible-playbook not found")
-
-
-class TestRunSweep(unittest.TestCase):
+class RunnerTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.common = ["--output", temp.name, "--commit", "test", "--inventory", "inventory"]
+        discovery = patch.object(collect, "discover", return_value=HOSTS)
+        discovery.start()
+        self.addCleanup(discovery.stop)
 
-    def _coords(self, **kw):
-        return grid.expand(64, scenarios=["echo"], **kw)
+    def directory(self):
+        return next(self.root.glob("*/*/plan.json")).parent
 
-    def test_rename_to_identity_and_meta(self):
-        coords = self._coords(conn_mults=[1], in_flights=[1], payloads=[64],
-                              path_labels=["send-recv"])
-        summary = run_matrix.run_sweep(
-            coords, results_dir=self.tmp, duration=10, warmup=3, vcpu=64,
-            launcher=fake_launcher_ok, run_id="testrun", now_fn=lambda: "20260723T000000Z",
-            commit="abc123",
-        )
-        self.assertEqual(summary["succeeded"], 1)
-        self.assertEqual(summary["failed"], 0)
-        files = sorted(os.listdir(self.tmp))
-        results = [f for f in files if f.endswith(".json") and not f.endswith(".meta.json")
-                   and not f.startswith("run-summary")]
-        metas = [f for f in files if f.endswith(".meta.json")]
-        self.assertEqual(len(results), 1)
-        self.assertEqual(len(metas), 1)
-        self.assertTrue(results[0].startswith("bench-echo-send-recv-"))
-        self.assertIn("64B", results[0])
-        # No dummy filename leaks; scratch dir removed.
-        self.assertNotIn("bench-dummy.json", files)
-        self.assertFalse(any(f.startswith(".tmp-") for f in files))
-        # Meta carries duration/warmup/vcpu that the result JSON lacks.
-        with open(os.path.join(self.tmp, metas[0])) as fh:
-            meta = json.load(fh)
-        self.assertEqual(meta["duration"], 10)
-        self.assertEqual(meta["warmup"], 3)
-        self.assertEqual(meta["vcpu"], 64)
+    def test_debug_run_preserves_logs_and_plan(self):
+        def playbook(command, *, env):
+            self.assertIsNone(env)
+            self.assertEqual(command[:3], ["ansible-playbook", "-i", "inventory"])
+            self.assertEqual(command[3].name, "bench_run.yml")
+            point = {k.removeprefix("bench_"): v for k, v in json.loads(command[-1]).items()}
+            self.assertEqual(point["rust_log"], "rdma_io=debug,other=trace")
+            self.assertTrue(point["save_logs"])
+            self.assertEqual(point["completion_mode"], "blocking")
+            self.assertNotIn("api_version", point)
+            out = Path(point["out_dir"])
+            (out / "server.log").write_text("drained")
+            return subprocess.CompletedProcess(command, measure(point, out))
 
-    def test_payload_variants_do_not_collide(self):
-        coords = self._coords(conn_mults=[1], in_flights=[1], payloads=[64, 8192],
-                              path_labels=["read-ring (arm-park)"])
-        run_matrix.run_sweep(
-            coords, results_dir=self.tmp, duration=10, warmup=3, vcpu=64,
-            launcher=fake_launcher_ok, run_id="r", now_fn=lambda: "20260723T000000Z",
-            commit="abc",
-        )
-        results = [f for f in os.listdir(self.tmp)
-                   if f.endswith(".json") and not f.endswith(".meta.json")
-                   and not f.startswith("run-summary")]
-        self.assertEqual(len(results), 2)  # 64B and 8192B, distinct
-        self.assertTrue(any("64B" in f for f in results))
-        self.assertTrue(any("8192B" in f for f in results))
+        with patch.object(subprocess, "run", side_effect=playbook):
+            cli.main(["run", *self.common, "--mode", "stream-echo", "--transport", "rsocket",
+                      "--rust-log", "rdma_io=debug,other=trace", "--save-logs"])
+        root = self.directory()
+        self.assertEqual((root / "logs/00000-1/server.log").read_text(), "drained")
+        self.assertTrue((root / "results/00000-1.json").exists())
+        self.assertIn("rsocket | blocking", (root / "report.md").read_text())
 
-    def test_failure_does_not_abort_and_is_summarized(self):
-        coords = self._coords(conn_mults=[1], in_flights=[1], payloads=[64])
-        summary = run_matrix.run_sweep(
-            coords, results_dir=self.tmp, duration=10, warmup=3, vcpu=64,
-            launcher=fail_on_credit_ring, run_id="r", now_fn=lambda: "t",
-            commit="abc",
-        )
-        # Credit-ring fails, other three paths succeed.
-        self.assertEqual(summary["total"], 4)
-        self.assertEqual(summary["succeeded"], 3)
-        self.assertEqual(summary["failed"], 1)
-        self.assertIn("credit-ring", summary["failed_coordinates"][0]["coordinate"])
-        # Summary persisted to disk.
-        self.assertTrue(os.path.exists(summary["summary_path"]))
+    def test_bundled_inventory_uses_its_ansible_config_unless_overridden(self):
+        args = ["collect", *self.common, "--inventory", str(collect.LOCAL_INVENTORY),
+                "--profile", "smoke", "--scenario", "grpc", "--transport", "tcp"]
 
-    def test_scratch_dirs_cleaned_up(self):
-        coords = self._coords(conn_mults=[1], in_flights=[1], payloads=[64],
-                              path_labels=["send-recv"])
-        run_matrix.run_sweep(
-            coords, results_dir=self.tmp, duration=10, warmup=3, vcpu=64,
-            launcher=fake_launcher_ok, run_id="cleanme", now_fn=lambda: "t", commit="c",
-        )
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, ".tmp-cleanme")))
+        def playbook(command, *, env):
+            self.assertEqual(env["ANSIBLE_CONFIG"], str(collect.E2E / "ansible.cfg"))
+            point = {k.removeprefix("bench_"): v for k, v in json.loads(command[-1]).items()}
+            return subprocess.CompletedProcess(command, measure(point, Path(point["out_dir"])))
 
-    def test_launcher_exception_does_not_abort_sweep(self):
-        coords = self._coords(conn_mults=[1], in_flights=[1], payloads=[64])
-        summary = run_matrix.run_sweep(
-            coords, results_dir=self.tmp, duration=10, warmup=3, vcpu=64,
-            launcher=raising_launcher, run_id="r", now_fn=lambda: "t", commit="c",
-        )
-        # Every coordinate is recorded as failed, none abort, summary persisted.
-        self.assertEqual(summary["failed"], summary["total"])
-        self.assertEqual(summary["succeeded"], 0)
-        self.assertTrue(os.path.exists(summary["summary_path"]))
-        self.assertIn("launcher raised", summary["failed_coordinates"][0]["reason"])
+        with patch.dict(os.environ), patch.object(subprocess, "run", side_effect=playbook) as ansible, \
+                patch.object(collect.ssh_runner, "launcher", return_value=measure) as ssh:
+            os.environ.pop("ANSIBLE_CONFIG", None)
+            cli.main(args)
+            ansible.assert_called_once()
+            ssh.assert_not_called()
+            cli.main([*args, "--runner", "ssh"])
+            ssh.assert_called_once_with(str(collect.LOCAL_INVENTORY))
 
-    def test_identity_filename_carries_mode_and_transport(self):
-        coords = self._coords(conn_mults=[1], in_flights=[1], payloads=[64],
-                              path_labels=["read-ring (arm-park)"])
-        run_matrix.run_sweep(
-            coords, results_dir=self.tmp, duration=10, warmup=3, vcpu=64,
-            launcher=fake_launcher_ok, run_id="r", now_fn=lambda: "t", commit="c",
-        )
-        results = [f for f in os.listdir(self.tmp)
-                   if f.endswith(".json") and not f.endswith(".meta.json")
-                   and not f.startswith("run-summary")]
-        self.assertEqual(len(results), 1)
-        self.assertIn("echo", results[0])
-        self.assertIn("read-ring", results[0])
+    def test_failed_ansible_exit_cannot_publish_json(self):
+        def failed(point, directory):
+            measure(point, directory)
+            (directory / "server.log").write_text("failed")
+            return 2
 
-    def test_duplicate_filters_deduped(self):
-        # Simulate argparse append giving a repeated scenario.
-        import argparse
-        args = argparse.Namespace(
-            vcpu=64, scenario=["echo", "echo"], path_labels=["send-recv"],
-            connections_mult=[1], in_flight=[1], payload=[64],
-        )
-        coords = run_matrix.plan_coordinates(args)
-        self.assertEqual(len(coords), 1)  # not 2
+        with patch.object(collect, "ansible_measure", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "ansible exit 2"):
+                cli.main(["run", *self.common, "--runner", "ansible"])
+        root = self.directory()
+        self.assertFalse(list((root / "results").iterdir()))
+        self.assertTrue(list(root.glob("failures/*/server.log")))
+        with self.assertRaisesRegex(ValueError, "incomplete collection"):
+            cli.main(["report", str(root)])
 
-    def test_loaded_latency_plan_carries_target_rps(self):
-        args = run_matrix.build_parser().parse_args([
-            "--vcpu", "64", "--loaded-latency", "--scenario", "echo",
-            "--rate", "100000", "--rate", "200000", "--payload", "64",
-        ])
-        coords = run_matrix.plan_coordinates(args)
-        self.assertTrue(coords)
-        self.assertEqual({c.target_rps for c in coords}, {100000, 200000})
-        # bench_vars carry bench_target_rps for these coords.
-        v = coords[0].bench_vars(duration=10, warmup=3)
-        self.assertIn("bench_target_rps", v)
+    def test_fixed_grid_has_one_sample_per_cell_and_regenerates_both_tables(self):
+        with patch.object(collect.ssh_runner, "launcher", return_value=measure):
+            cli.main(["collect", *self.common, "--profile", "fixed"])
+        root = self.directory()
+        with (root / "summary.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 168)
+        self.assertEqual(len({r["sample"] for r in rows}), 168)
+        self.assertEqual({r["threads"] for r in rows}, {"8"})
+        self.assertEqual({r["connections"] for r in rows}, {"8", "16", "32"})
+        self.assertEqual({r["completion_mode"] for r in rows}, {"shared-fd", "-"})
+        report = root / "report.md"
+        before = report.read_text()
+        self.assertEqual(before.count("### Table A"), 6)
+        self.assertEqual(before.count("### Table B"), 6)
+        report.unlink()
+        cli.main(["report", str(root)])
+        self.assertEqual(report.read_text(), before)
 
-    def test_matched_throughput_plan_one_rate(self):
-        args = run_matrix.build_parser().parse_args([
-            "--vcpu", "64", "--matched-throughput", "--scenario", "echo",
-            "--rate", "150000", "--payload", "64",
-        ])
-        coords = run_matrix.plan_coordinates(args)
-        self.assertEqual({c.target_rps for c in coords}, {150000})
+    def test_fixed_offered_load_validates_rate_and_keeps_tiers_separate(self):
+        for rates, label in [("100", "matched-throughput"), ("100,200", "loaded-latency")]:
+            with self.subTest(rates=rates), patch.object(collect.ssh_runner, "launcher", return_value=measure):
+                output = self.root / label
+                cli.main(["collect", *self.common, "--output", str(output), "--profile", "fixed",
+                          "--scenario", "echo", "--payload", "64", "--in-flight", "256", "--rate", rates])
+                root = next(output.glob("*/*/plan.json")).parent
+                text = (root / "report.md").read_text()
+                self.assertIn(label, text)
+                self.assertIn("target rps | achieved rps", text)
+                self.assertIn("**in-flight (capacity):** 256", text)
+                points = json.loads((root / "plan.json").read_text())["points"]
+                self.assertEqual(len(points), 4 * len(rates.split(",")))
+                self.assertIn("--target-rps", grid.client_args(points[0]))
+                file = root / "results/00000-1.json"
+                collect.save(file, dict(json.loads(file.read_text()), target_rps=999))
+                with self.assertRaisesRegex(ValueError, "target_rps"):
+                    cli.main(["report", str(root)])
 
-    def test_loaded_latency_requires_supported_scenario(self):
-        args = run_matrix.build_parser().parse_args([
-            "--vcpu", "64", "--loaded-latency", "--scenario", "grpc",
-            "--rate", "100000",
-        ])
-        with self.assertRaises(SystemExit):
-            run_matrix.plan_coordinates(args)
+    def test_fixed_rejects_incompatible_workloads(self):
+        for options in (dict(rate=100, scenarios="grpc"), dict(rate=100, scenarios="echo", in_flight="1,4"),
+                        dict(kind="fd-compare"), dict(transports="rsocket"), dict(connections=2),
+                        dict(connections_mult=3), dict(repeats=2)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                collect.settings(dict(profile="fixed", **options))
 
-    def test_closed_loop_plan_omits_target_rps(self):
-        args = run_matrix.build_parser().parse_args([
-            "--vcpu", "64", "--scenario", "echo", "--connections-mult", "1",
-            "--in-flight", "1", "--payload", "64",
-        ])
-        coords = run_matrix.plan_coordinates(args)
-        self.assertTrue(all(c.target_rps is None for c in coords))
-        self.assertNotIn("bench_target_rps", coords[0].bench_vars(10, 3))
-        for c in coords:
-            expected = None if c.transport == "tcp" else "shared-fd"
-            self.assertEqual(c.bench_vars(10, 3).get("bench_completion_mode"), expected)
+    def test_reboot_requires_cli_opt_in_even_on_resume(self):
+        config = self.root / "sweep.yaml"
+        config.write_text("profile: smoke\nscenarios: grpc\nreboot: each\n")
+        args = ["collect", *self.common, "--config", str(config)]
+        with patch.object(collect.ssh_runner, "launcher", return_value=measure), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as reboot:
+            with self.assertRaisesRegex(ValueError, "--reboot"):
+                cli.main(args)
+            cli.main([*args, "--reboot", "never"])
+            reboot.assert_not_called()
+            cli.main([*args, "--reboot", "each"])
+            reboot.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "repeat the reboot policy"):
+                cli.main(["collect", *self.common, "--resume", "latest"])
 
-    def test_loaded_latency_forwards_in_flight_capacity(self):
-        args = run_matrix.build_parser().parse_args([
-            "--vcpu", "64", "--loaded-latency", "--scenario", "echo",
-            "--rate", "100000", "--payload", "64", "--in-flight", "256",
-        ])
-        coords = run_matrix.plan_coordinates(args)
-        self.assertTrue(coords)
-        self.assertTrue(all(c.in_flight == 256 for c in coords))
+    def test_fixed_sweep_reboots_only_when_entering_another_rdma_path(self):
+        args = ["collect", *self.common, "--profile", "fixed", "--scenario", "echo",
+                "--connections-mult", "1", "--in-flight", "1,64"]
+        with patch.object(collect.ssh_runner, "launcher", return_value=measure), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as reboot:
+            cli.main(args)
+            reboot.assert_not_called()
+            cli.main([*args, "--reboot", "sweep"])
+            self.assertEqual(reboot.call_count, 2)
 
-    def test_loaded_latency_rejects_multiple_in_flight(self):
-        args = run_matrix.build_parser().parse_args([
-            "--vcpu", "64", "--loaded-latency", "--scenario", "echo",
-            "--rate", "100000", "--in-flight", "64", "--in-flight", "128",
-        ])
-        with self.assertRaises(SystemExit):
-            run_matrix.plan_coordinates(args)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_exhaustive_reboots_only_between_new_samples(self):
+        cfg = collect.settings(dict(profile="smoke", scenarios="grpc", connections="1,2", reboot="each"))
+        points = list(collect.plan(cfg, HOSTS))
+        (self.root / "results").mkdir()
+        reboot = Mock(return_value=0)
+        collect.run(points, cfg, self.root, measure, reboot)
+        self.assertEqual(reboot.call_count, 3)
+        collect.run(points, cfg, self.root, measure, reboot)
+        self.assertEqual(reboot.call_count, 3)

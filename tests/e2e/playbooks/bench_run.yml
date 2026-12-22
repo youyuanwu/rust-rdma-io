@@ -17,10 +17,11 @@
   vars:
     # Allow setup time per connection.
     client_timeout: "{{ (bench_duration | default(10) | int) + (bench_warmup | default(5) | int) + 30 + (bench_connections | default(1) | int) }}"
+    rsocket: "{{ bench_transport | default('send-recv') == 'rsocket' }}"
     stream_completion: >-
-      {{ bench_completion_mode | default('shared-fd')
+      {{ bench_completion_mode | default('blocking' if rsocket else 'shared-fd')
          if bench_mode | default('rh2') in ['rh1', 'rh2', 'stream-echo']
-         and bench_transport | default('send-recv') in ['send-recv', 'read-ring', 'credit-ring']
+         and bench_transport | default('send-recv') in ['send-recv', 'read-ring', 'credit-ring', 'rsocket']
          else '' }}
     stream_suffix: "{{ '-' ~ stream_completion if stream_completion else '' }}"
     stream_args: >-
@@ -42,11 +43,13 @@
           - bench_require_mw is undefined and bench_mw_fallback is undefined
           - bench_api_version is undefined
 
-    - name: Validate explicit native stream completion mode
+    - name: Validate stream completion mode for the selected transport
       ansible.builtin.assert:
         that:
-          - stream_completion in ['fd', 'shared-fd'] or (stream_completion == 'busy-poll' and bench_mode | default('rh2') == 'stream-echo')
-      when: bench_completion_mode is defined
+          - not rsocket or bench_mode | default('rh2') == 'stream-echo'
+          - stream_completion != 'busy-poll' or bench_mode | default('rh2') == 'stream-echo'
+          - stream_completion in (['blocking', 'busy-poll'] if rsocket else ['fd', 'shared-fd', 'busy-poll'])
+      when: bench_completion_mode is defined or rsocket
 
     - name: Stop any existing server
       ansible.builtin.shell: &stop_server |
@@ -73,7 +76,7 @@
         # are not capped by the default nofile=1024 (each RDMA conn uses ~3 fds).
         ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
         echo $$ > /tmp/bench-server.pid
-        RUST_LOG="{{ bench_rust_log | default('info') }}" \
+        RUST_LOG={{ bench_rust_log | default('info') | quote }} \
         RUST_BACKTRACE=1 \
         exec ~/bin/rdma-bench-server \
           --bind "{{ rdma_ip | default(ansible_host) }}:50051" \
@@ -101,7 +104,7 @@
           delegate_to: vm2
           ansible.builtin.shell: |
             ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
-            RUST_LOG="{{ bench_rust_log | default('info') }}" \
+            RUST_LOG={{ bench_rust_log | default('info') | quote }} \
             RUST_BACKTRACE=1 \
             ~/bin/rdma-bench-client \
               --connect "{{ hostvars['vm1'].rdma_ip | default(hostvars['vm1'].ansible_host) }}:50051" \
@@ -144,6 +147,16 @@
             bench_result is skipped or bench_result is failed or
             server_stop.rc != 0 or server_exit.rc | default(-1) != 0
 
+        - name: Preserve client diagnostics even when the benchmark fails
+          ansible.builtin.copy:
+            content: "{{ bench_result.stderr }}"
+            dest: "{{ bench_out_dir | default('/tmp') }}/client-{{ bench_mode | default('rh2') }}-{{ bench_transport | default('send-recv') }}-{{ bench_in_flight | default(1) }}if{{ stream_suffix }}.log"
+            mode: '0600'
+          delegate_to: localhost
+          when:
+            - bench_result.stderr is defined
+            - bench_save_logs | default(false) | bool or bench_result is failed or server_exit.rc | default(-1) != 0
+
         - name: Require successful server shutdown before publishing results
           ansible.builtin.assert:
             that:
@@ -152,7 +165,7 @@
               - server_exit.rc | default(-1) == 0
             fail_msg: "Benchmark server failed (rc={{ server_exit.rc | default('unknown') }}). {{ server_stop.stderr | default('See server log.', true) }}"
 
-    - name: Require the requested completion mode before saving native results
+    - name: Require the requested completion mode before saving stream results
       ansible.builtin.assert:
         that:
           - (bench_result.stdout | from_json).completion_mode == stream_completion
@@ -174,17 +187,6 @@
     - name: Display results
       ansible.builtin.debug:
         msg: "{{ bench_result.stdout }}"
-
-    # Opt-in (save_logs=true): keep the client's stderr (RUST_LOG output) for
-    # debugging. Combine with e.g. rust_log="rdma_io_bench=trace,rdma_io=debug"
-    # to capture data-path errors such as the ring send-queue ENOMEM.
-    - name: Save client log to controller
-      ansible.builtin.copy:
-        content: "{{ bench_result.stderr }}"
-        dest: "{{ bench_out_dir | default('/tmp') }}/client-{{ bench_mode | default('rh2') }}-{{ bench_transport | default('send-recv') }}-{{ bench_in_flight | default(1) }}if{{ stream_suffix }}.log"
-        mode: '0644'
-      delegate_to: localhost
-      when: bench_save_logs | default(false) | bool
 
     - name: Remove server log after successful run
       ansible.builtin.file:
