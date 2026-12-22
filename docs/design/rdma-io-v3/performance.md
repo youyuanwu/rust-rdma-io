@@ -19,7 +19,7 @@ are historical, not a list of outstanding v3 tasks.
 
 These are **separate local RXE comparisons**. Do not add the percentages or
 compare old dedicated-FD results to a new shared-FD run as if only the code
-changed. The [earlier MANA tests](../../bench/azure-mana-rocev2-small/stream-apis.md#2026-12-19-dedicated-vs-shared-fd)
+changed. The [earlier MANA tests](../../bench/azure-mana-rocev2-small/archive/2026-12-19/stream-apis.md#2026-12-19-dedicated-vs-shared-fd)
 also found benefits from sharing at high connection counts, but predate the
 ring changes.
 

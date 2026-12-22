@@ -26,8 +26,9 @@ historical v1 measurements; match the API, completion mode and workload.
 
 - [Local RXE: stream performance and CPU cost](local-rxe-streams.md) — depth sweeps, receive retries, FD notifications and CPU profiles.
 - [Native v3 vs rsocket](../design/rsocket/README.md#tokio-stream-echo-vs-v3) — matched echo loads, native library versions and shutdown limitations.
-- [Single-core Azure MANA: stream APIs](azure-mana-rocev2-small/stream-apis.md) — stream echo, gRPC and HTTP/1.1 on two VMs.
-- [Ubuntu 26.04 on Azure MANA](azure-mana-rocev2-small/ubuntu-26-04.md) — matched OS comparison and selected v3 results.
+- [Single-core Azure MANA: v3 vs TCP](azure-mana-rocev2-small/scoreboard.md) — full Ubuntu 26.04 sweep with dedicated and shared FD.
+- [Archived stream API comparison](azure-mana-rocev2-small/archive/2026-12-19/stream-apis.md) — stream echo, gRPC and HTTP/1.1 on two VMs.
+- [Archived Ubuntu 26.04 comparison](azure-mana-rocev2-small/archive/2026-12-21/ubuntu-26-04.md) — matched OS comparison and selected v3 results.
 
 ## Adding results
 

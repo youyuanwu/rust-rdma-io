@@ -6,10 +6,10 @@
 echo by 31-34% and increased throughput by 40-43% over dedicated FD.**
 At one connection the two modes used almost the same CPU. At four,
 sharing saved about 5% CPU but did not improve median throughput.
-The [RXE results](../local-rxe-streams.md#public-sharedfd-implementation)
+The [RXE results](../../../local-rxe-streams.md#public-sharedfd-implementation)
 also show better scaling with more connections, but not the same gains.
 
-Two [single-core MANA VMs](README.md), `e2d8cec` plus the benchmark selector,
+Two [single-core MANA VMs](../../../../archive/v1/bench/azure-mana-rocev2-small/README.md), `e2d8cec` plus the benchmark selector,
 same release binaries on both hosts. One Tokio worker per endpoint, 64 B
 payload, 2 s warmup, 5 s measured. Each load ran four passes in order
 **v1 / v3 FD / v3 SharedFd**, reversed on even passes. Each triple below
@@ -96,7 +96,7 @@ done
 
 Use a fresh output directory per attempt. Repeat for the loads above with
 `transport=send-recv|read-ring`, `mode=stream-echo|rh2|rh1`. Both endpoints
-use the same mode. [Shared CQ budgets](../../design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues)
+use the same mode. [Shared CQ budgets](../../../../design/rdma-io-v3/completion-modes.md#sizing-shared-fd-queues)
 sum the per-QP depths: at 64 × 1, 128 send and 512 receive entries for
 SEND/RECV, 1,088 each for read-ring. Server logs confirmed the mode and
 budgets. SHA-256 on both VMs:
@@ -106,11 +106,11 @@ budgets. SHA-256 on both VMs:
 
 ## 2026-12-19: per-CQ notification tracking
 
-**Date:** 2026-12-19 UTC · **Environment:** [Two Standard_F1als_v7 VMs](README.md) ·
+**Date:** 2026-12-19 UTC · **Environment:** [Two Standard_F1als_v7 VMs](../../../../archive/v1/bench/azure-mana-rocev2-small/README.md) ·
 **Commit:** `a3fee21` plus the uncommitted per-CQ fix (`a3fee21-fd-tracking`).
 
 **V3 went from 0/27 to 25/27 valid runs, with no client timeouts.** The
-[FD driver](../../design/rdma-io-v3/completion-modes.md) still drains before
+[FD driver](../../../../design/rdma-io-v3/completion-modes.md) still drains before
 arming, but it now tracks outstanding notification requests independently
 for each CQ. This release build used no watchdog, instrumentation or
 provider-specific workaround.
@@ -158,7 +158,7 @@ failures. The local `build/stream-apis-fd-track/attempts.csv` indexes all
 
 ## 2026-12-19: after receive sizing and FD notification changes
 
-**Date:** 2026-12-19 UTC · **Environment:** [Two Standard_F1als_v7 VMs](README.md) ·
+**Date:** 2026-12-19 UTC · **Environment:** [Two Standard_F1als_v7 VMs](../../../../archive/v1/bench/azure-mana-rocev2-small/README.md) ·
 **Commit:** `a3fee21` · **Control:** `b990e50`
 
 **On `a3fee21`, v1 completed 27/27 attempts and v3 completed 0/27.**
@@ -178,8 +178,8 @@ server exit check (work completion status 21, vendor error 1023).
 Two extra v3 SEND/RECV echo probes on `a3fee21` timed out at about 10 s:
 one immediately after rebooting both VMs and one after restoring `a3fee21`
 following the control. All three identical control probes completed.
-The only Rust differences between these builds were in [CQ polling](../../../rdma-io/src/v3/completion.rs)
-and [FD notifications](../../../rdma-io/src/v3/completion/fd.rs). The
+The only Rust differences between these builds were in [CQ polling](../../../../../rdma-io/src/v3/completion.rs)
+and [FD notifications](../../../../../rdma-io/src/v3/completion/fd.rs). The
 [notification investigation](#lost-cq-notifications-on-mana) below isolates
 the stall from the change to SEND/RECV queue sizes.
 
@@ -256,7 +256,7 @@ just BENCH_OUT="$PWD/build/stream-apis-a3fee21" bench-collect profile=smoke api_
 ```
 
 After the collector stopped at the first failure, a local driver ran the
-remaining points individually through the same [playbook](../../../tests/e2e/playbooks/bench_run.yml).
+remaining points individually through the same [playbook](../../../../../tests/e2e/playbooks/bench_run.yml).
 The client VM was restarted before deployment to recover SSH. Both VMs
 were restarted between SEND/RECV and ring tests for the isolation probe.
 The control used the same v3 points on both peers. No failed measurement
@@ -265,7 +265,7 @@ all 81 scheduled attempts; the two extra probes are excluded.
 
 ## 2026-12-18: before receive sizing and FD notification changes
 
-**Date:** 2026-12-18 UTC · **Environment:** [Two Standard_F1als_v7 VMs](README.md) ·
+**Date:** 2026-12-18 UTC · **Environment:** [Two Standard_F1als_v7 VMs](../../../../archive/v1/bench/azure-mana-rocev2-small/README.md) ·
 **Commit:** `614e1f3` plus the uncommitted stream benchmark, provider and server changes.
 
 At one connection, **v3 used more client CPU per request** in every comparison
@@ -280,7 +280,7 @@ requests/s. Neither version completed all three credit-ring gRPC runs.
 on v1 and 1,301,774 on v3. The three timeouts produced no measurements.
 Rates are medians of completed runs, with the minimum and maximum in
 parentheses. Change is relative to v1 **within the same row**. The depths
-differ across transports, so this is not a [peak throughput ranking](../../archive/v1/bench/azure-mana-rocev2-small/scoreboard.md).
+differ across transports, so this is not a [peak throughput ranking](../../../../archive/v1/bench/azure-mana-rocev2-small/scoreboard.md).
 
 | Workload | Transport | In flight | v1 req/s (range) | v3 req/s (range) | Change |
 |---|---|---:|---:|---:|---:|
@@ -313,7 +313,7 @@ The credit-ring gRPC row describes only the completed runs.
 | HTTP/1.1 | Credit-ring | 13.120 / 22.469 | 0.036 / 0.072 | 379 / 309 | 389 / 324 | 16.5 / 16.7 |
 
 - **Credit-ring echo:** all three v1 runs had a maximum latency of about
-  1.31 s. The v3 maxima were below 1.7 ms. The [CPU sampler](../../../tests/rdma-io-bench/src/metrics.rs)
+  1.31 s. The v3 maxima were below 1.7 ms. The [CPU sampler](../../../../../tests/rdma-io-bench/src/metrics.rs)
   recorded zero CPU ticks in all three stalled v1 windows, so CPU cost is
   marked `n/r`, not interpreted as zero work.
 - **Credit-ring gRPC:** two v1 attempts and one v3 attempt hit the 38 s
@@ -335,7 +335,7 @@ window of seven on both endpoints. Matching application load does not imply
 identical hardware queue sizes: v3 SEND/RECV used the default 16-entry QP
 queues with the v1 buffer counts.
 
-The [runner](../../../tests/e2e/playbooks/bench_run.yml) checked server exit
+The [runner](../../../../../tests/e2e/playbooks/bench_run.yml) checked server exit
 before publishing client JSON. No reboots or adaptive pruning were used.
 Each configuration had three attempts, counting timeouts. These short,
 sequential runs characterize this load only.
