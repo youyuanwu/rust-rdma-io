@@ -11,7 +11,7 @@ Each peak uses one clean sample and its own metrics. Summary throughput compares
 ## TCP echo shutdown
 
 The TCP server logged 80 `Broken pipe` warnings near shutdown in 23 of
-72 TCP samples, all at depths 64, 256 or 512. The [TCP echo client](../../../../tests/rdma-io-bench/src/echo.rs)
+72 TCP samples, all at depths 64, 256 or 512. The [TCP echo client](../../../../../../tests/rdma-io-bench/src/echo.rs)
 stops reading at the deadline without draining outstanding replies.
 Both processes exited successfully and the client reported zero request
 errors. The table retains completed requests from these runs; it does not

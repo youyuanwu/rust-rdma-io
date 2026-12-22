@@ -2,7 +2,7 @@
 
 **All 1,860 scheduled samples completed** on 2026-12-21–22 UTC: 810 dedicated FD, 780 SharedFd and 270 TCP. One connection timeout required a recovery reboot of both VMs and a retry.
 
-[Environment, grid and exclusions](README.md) · [Previous scoreboard](../../archive/v1/bench/azure-mana-rocev2-small/scoreboard.md)
+[Environment, grid and exclusions](README.md) · [Previous scoreboard](../../../../archive/v1/bench/azure-mana-rocev2-small/scoreboard.md)
 
 Ubuntu 26.04.1 LTS, `ba1e3d7`, one worker per host. The clients recorded 1,581,702,904 measured requests with zero request errors in accepted samples. See [TCP echo shutdown warnings](echo/message-rate-64b.md#tcp-echo-shutdown) and the [rejected attempt](#rejected-attempts). The fixed CPU board reuses gRPC samples.
 
