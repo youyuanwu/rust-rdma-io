@@ -7,7 +7,7 @@ The tests retry **setup with a fresh CM ID**, not the whole test.
 
 ## Symptoms
 
-The following x86 SIW jobs reported `EADDRINUSE` (Linux errno 98):
+The following SIW jobs reported `EADDRINUSE` (Linux errno 98):
 
 - [cm_loopback_send_recv](https://github.com/youyuanwu/rust-rdma-io/actions/runs/48716929462/job/149753634631)
   failed at `rdma_connect` after address and route resolution succeeded.
@@ -17,9 +17,14 @@ The following x86 SIW jobs reported `EADDRINUSE` (Linux errno 98):
 - [send_collection_wakes_only_a_blocked_writer](https://github.com/youyuanwu/rust-rdma-io/actions/runs/50731072188/job/156544853742)
   failed at listener creation in a library unit test, before exercising
   writer wakeups. Retrying only in the integration crate missed this path.
+- [busy_poll_streams](https://github.com/youyuanwu/rust-rdma-io/actions/runs/50970941570/job/157355909133)
+  failed on ARM during the second rsocket connection setup on repetition
+  three. The [async rsocket tests](../../rdma-io-tests/tests/rsocket_async_tests.rs)
+  now retry listener creation and outgoing connections independently.
+  A client retry leaves the same accept pending and the first pair intact.
 
 The CI logs did not record which socket held the port. The experiments below
-reproduced the failure mechanism, not the exact socket history of either job.
+reproduced the failure mechanism, not the exact socket history of those jobs.
 
 ## Why SIW is different
 
@@ -72,6 +77,16 @@ For example, the kernel traced `cma_connect_iw -> iw_cm_connect ->
 siw_connect -> inet_bind`. TCP rejected source port `54764`, still in
 `TIME_WAIT` from a connection to `20001`. The retry used source port `35905`
 and reached the **same** SIW listener on `54410`.
+
+### Async rsocket regression check
+
+In an x86-64 guest with the ARM job's kernel version and rdma-core
+`61.0-2ubuntu3`, we narrowed the ephemeral range to `40000-42047` and
+held 300 unrelated TCP connections open. Before the fix, two of eight
+suite runs failed, including `busy_poll_streams` at the second connection.
+With setup retries, all eight runs passed. All nine failed kernel binds
+matched occupied TCP ports and triggered retries (five listener binds and
+four outgoing connections). The two runs used independently selected ports.
 
 ## Why retry setup
 

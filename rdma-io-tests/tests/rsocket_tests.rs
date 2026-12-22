@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 
 #[path = "support/rsocket.rs"]
 mod support;
-use support::isolated;
+use support::{connect_to, isolated};
 
 fn listener() -> RSocketListener {
     retry_addr_in_use_sync("rsocket bind", || Ok(RSocketListener::bind(bind_addr())?)).unwrap()
@@ -17,10 +17,6 @@ fn listener() -> RSocketListener {
 fn connect(listener: &RSocketListener) -> RSocketStream {
     let addr = connect_addr_for(Some(listener.local_addr().unwrap()));
     connect_to(addr)
-}
-
-fn connect_to(addr: SocketAddr) -> RSocketStream {
-    retry_addr_in_use_sync("rsocket connect", || Ok(RSocketStream::connect(addr)?)).unwrap()
 }
 
 unsafe extern "C" {

@@ -3,23 +3,38 @@
 #[path = "support/rsocket.rs"]
 mod support;
 
-use rdma_io_rsocket::{RSocketDriver, RSocketDriverMode, RSocketStream};
+use futures_util::TryFutureExt;
+use rdma_io_rsocket::{
+    AsyncRSocketListener, AsyncRSocketStream, RSocketDriver, RSocketDriverMode, RSocketHandle,
+};
 use rdma_io_tests::require_software_rdma;
-use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for};
+use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for, retry_addr_in_use};
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use support::isolated;
+use support::{connect_to, isolated};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
+
+async fn listen(handle: &RSocketHandle) -> (AsyncRSocketListener, SocketAddr) {
+    let listener = retry_addr_in_use("rsocket bind", || handle.bind(bind_addr()).err_into())
+        .await
+        .unwrap();
+    let addr = connect_addr_for(Some(listener.local_addr()));
+    (listener, addr)
+}
+
+async fn connect(handle: &RSocketHandle, addr: SocketAddr) -> rdma_io::Result<AsyncRSocketStream> {
+    retry_addr_in_use("rsocket connect", || handle.connect(addr).err_into()).await
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn exercise(mode: RSocketDriverMode) {
     let (handle, driver) = RSocketDriver::with_mode(mode).unwrap();
     let progress = tokio::spawn(driver.run());
-    let mut listener = handle.bind(bind_addr()).await.unwrap();
-    let addr = connect_addr_for(Some(listener.local_addr()));
+    let (mut listener, addr) = listen(&handle).await;
     assert!(
         timeout(Duration::from_millis(10), listener.accept())
             .await
@@ -27,12 +42,12 @@ async fn exercise(mode: RSocketDriverMode) {
     );
 
     let (mut client, (mut server, peer)) =
-        tokio::try_join!(handle.connect(addr), listener.accept()).unwrap();
+        tokio::try_join!(connect(&handle, addr), listener.accept().err_into()).unwrap();
     assert_eq!(client.local_addr(), peer);
     assert_eq!(client.peer_addr(), server.local_addr());
 
     let (mut other, (mut sibling, _)) =
-        tokio::try_join!(handle.connect(addr), listener.accept()).unwrap();
+        tokio::try_join!(connect(&handle, addr), listener.accept().err_into()).unwrap();
     let pending = tokio::spawn(async move { other.read_u8().await.unwrap() });
 
     // Leave a stale read waiter on a live stream, then use its other direction.
@@ -104,10 +119,9 @@ fn cancelled_read_lets_busy_driver_park() {
         runtime.block_on(async {
             let (handle, driver) = RSocketDriver::with_mode(RSocketDriverMode::BusyPoll).unwrap();
             let progress = tokio::spawn(driver.run());
-            let mut listener = handle.bind(bind_addr()).await.unwrap();
-            let addr = connect_addr_for(Some(listener.local_addr()));
+            let (mut listener, addr) = listen(&handle).await;
             let (mut client, (mut server, _)) =
-                tokio::try_join!(handle.connect(addr), listener.accept()).unwrap();
+                tokio::try_join!(connect(&handle, addr), listener.accept().err_into()).unwrap();
             tokio::select! {
                 biased;
                 _ = client.read_u8() => panic!("unexpected read completion"),
@@ -164,12 +178,11 @@ fn delayed_connection_wakes_idle_listener() {
             .block_on(async {
                 let (handle, driver) = RSocketDriver::new().unwrap();
                 let progress = tokio::spawn(driver.run());
-                let mut listener = handle.bind(bind_addr()).await.unwrap();
-                let addr = connect_addr_for(Some(listener.local_addr()));
+                let (mut listener, addr) = listen(&handle).await;
                 let connect = async {
                     sleep(Duration::from_millis(120)).await;
                     tokio::task::spawn_blocking(move || {
-                        let client = RSocketStream::connect(addr).unwrap();
+                        let client = connect_to(addr);
                         (client, std::time::Instant::now())
                     })
                     .await
