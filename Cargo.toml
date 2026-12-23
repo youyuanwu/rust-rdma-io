@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rdma-io", "rdma-io-sys", "rdma-io-rsocket", "rdma-io-tests", "rdma-io-tonic", "tests/rdma-io-bench"]
+members = ["rdma-io", "rdma-io-sys", "rdma-io-rsocket", "rdma-io-tests", "rdma-io-tonic"]
 
 package.edition = "2024"
 package.license = "MIT"
@@ -26,7 +26,6 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 futures-io = "0.3"
 futures-util = { version = "0.3", features = ["io"] }
 tokio = { version = "1", features = ["net", "time"] }
-tokio-util = { version = "0.7", features = ["compat"] }
 tokio-stream = "0.1"
 
 # gRPC / HTTP

@@ -494,7 +494,7 @@ Stop admission, release application owners and collect both sets of
 results while continuing to drive the transport. Only the `RdmaDriver`
 owner decides when to shut it down or escalate to driver-wide abort and
 join it. A failed connection must not automatically abort unrelated QPs.
-The [benchmark's deadline and failure policy](../../../tests/rdma-io-bench/src/streams.rs)
+The [benchmark's deadline and failure policy](https://github.com/youyuanwu/net-bench/blob/41f14ace1bf5050cdfdabea71110f33ee465bc4c/crates/rdma-bench/src/streams.rs)
 is one example, not a library default.
 
 ## Migration and integration boundaries
@@ -509,7 +509,7 @@ is one example, not a library default.
   `Connected`, connection factories and OpenSSL's posted-write flush
   behavior in the [tonic adapter](../../../rdma-io-tonic/src/stream.rs).
   Do not weaken the generic stream's flush contract.
-- Keep [terminal gRPC accept errors](../../../tests/rdma-io-bench/src/grpc.rs)
+- Keep [terminal gRPC accept errors](https://github.com/youyuanwu/net-bench/blob/41f14ace1bf5050cdfdabea71110f33ee465bc4c/crates/rdma-bench/src/grpc.rs)
   and TLS, RPC and application outcomes separate from transport results.
   A successful drain cannot synthesize TLS `close_notify` or prove that a
   framework completed successfully.

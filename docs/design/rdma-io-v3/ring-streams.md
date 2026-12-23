@@ -253,8 +253,8 @@ At 1 KiB, 4 KiB gained 11.1% busy and 15.9% FD over 1,500 bytes;
 doubling the limit again gave no clear improvement. For 4 KiB busy,
 throughput rose 67.5% but p99 increased from 3,581 to 4,147 us. Only
 the forced 1,500-byte limit with 8 KiB payloads recorded RXE RNR, retry
-and out-of-sequence increments (230 each). The [collector](../../../tests/e2e/README.md#v3-stream-benchmarks)
-already uses at least 8 KiB for that payload. These are software-provider
+and out-of-sequence increments (230 each). The [adaptive sizing policy](https://github.com/youyuanwu/net-bench#adaptive-native-ring-sizing)
+uses at least 8 KiB for that payload. These are software-provider
 results, not hardware predictions.
 
 ### Credit-ring WRITE size and coalescing

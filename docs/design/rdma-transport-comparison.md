@@ -35,9 +35,9 @@ instead of trying to recover WR boundaries from a stream.
 | Write pressure | Wait for local send capacity; peer needs posted receives | Wait for both byte space and record credits | Pipeline within cached space while at most one head READ is outstanding |
 | End of stream | Zero-byte SEND for FIN; acceptor returns DRAINED | FIN and DRAINED control SENDs, then finish probe | FIN control SENDs, then finish probe |
 
-The [benchmark](../../tests/e2e/README.md#v3-stream-benchmarks) sizes
-queues for the workload. Its seven-credit window and depth-derived
-read-ring pipeline are not the library defaults.
+[net-bench](https://github.com/youyuanwu/net-bench#adaptive-native-ring-sizing)
+uses a seven-credit window and a read-ring pipeline of 43 by default.
+Adaptive sizing derives the read-ring pipeline from the workload instead.
 
 ### What a ring does and does not save
 
@@ -76,7 +76,8 @@ direction usable. Bound setup, shutdown and driver joins with deadlines.
 from the protocol. Dedicated `Fd` is the library default and isolates CQ
 failures per QP. `SharedFd` and `SharedFdSized` batch completions across
 QPs and park when idle, but share a capacity budget and failure domain.
-The native benchmark defaults to workload-sized `shared-fd`. `BusyPoll`
+The `rdma` flavor uses dedicated FD; `rdma-shared-fd` sizes the shared
+queues for the workload. `BusyPoll`
 also shares queues but keeps polling while idle. Compare modes at the
 same load, not across different connection counts.
 
