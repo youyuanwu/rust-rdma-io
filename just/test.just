@@ -32,15 +32,11 @@ PERF_BENCH_PLAYBOOK := PLAYBOOKS / "perf_bench.yml"
 # Stock-perftest reproduction of the MANA rdma_cm connection hang.
 CM_REPRO_PLAYBOOK := PLAYBOOKS / "perftest_cm_repro.yml"
 
-# Benchmark deploy / run playbooks.
+# Deploy the Rust endpoints for E2E smoke tests.
 DEPLOY_BENCH_PLAYBOOK := PLAYBOOKS / "deploy_bench.yml"
-BENCH_CLI := RDMA_ROOT / "tests/benchv3/cli.py"
 
 # Playbook that builds the rdma-io integration tests and runs them on an RDMA host.
 UNIT_TEST_PLAYBOOK := PLAYBOOKS / "run_unit_tests.yml"
-
-# Directory (controller-side) where bench result JSON is collected.
-BENCH_OUT := justfile_directory() / "build/bench"
 
 _require-location:
     @if [ -z {{quote(trim(LOCATION))}} ]; then echo "Set AZURE_LOCATION to the target Azure region." >&2; exit 1; fi
@@ -179,8 +175,3 @@ test-remote *ARGS: inventory
     extra=()
     for kv in {{ARGS}}; do extra+=(-e "test_${kv}"); done
     ansible-playbook -i {{quote(INVENTORY)}} {{UNIT_TEST_PLAYBOOK}} "${extra[@]}"
-
-# Benchmark a single load, collect a sweep, or regenerate a report. See `just bench --help`.
-[positional-arguments]
-bench *ARGS:
-    @ANSIBLE_INVENTORY={{quote(env("ANSIBLE_INVENTORY", INVENTORY))}} BENCH_OUT={{quote(BENCH_OUT)}} python3 {{quote(BENCH_CLI)}} "$@"

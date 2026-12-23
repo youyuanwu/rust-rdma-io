@@ -528,9 +528,10 @@ Then request driver shutdown and check its join and return value. The
 [benchmark](../../../tests/rdma-io-bench/src/streams.rs) joins connection
 drivers before successful RDMA driver shutdown.
 Each endpoint reports its own workload, transport and driver outcomes.
-The [benchmark runner](../../../tests/e2e/playbooks/bench_run.yml), not
-either stream, requires success from both endpoints before publishing
-the result. A missing endpoint result fails the run.
+The [endpoint smoke test](../../../tests/e2e/playbooks/bench_smoke.yml)
+and [net-bench](https://github.com/youyuanwu/net-bench), not either
+stream, require success from both endpoints. A missing endpoint result
+fails the run.
 
 ## Deadlines and escalation
 

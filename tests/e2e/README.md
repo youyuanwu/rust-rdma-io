@@ -46,11 +46,15 @@ sudo apt install -y ansible
 | `rdma_ping_test.yml` | Cross-node rping (server on VM1, client on VM2) |
 | `run_tests.yml` | Full suite: setup + connectivity + rping |
 | `deploy_bench.yml` | Generate certs, copy benchmark binaries to VMs |
-| `bench_facts.yml` | Read benchmark host topology, memory, OS, RDMA and SKU metadata |
-| `bench_run.yml` | Parameterized gRPC benchmark: server on VM1, client on VM2 |
+| `bench_smoke.yml` | Check the release binaries over v3 gRPC or stream echo, including server shutdown |
 | `perf_bench.yml` | Bandwidth/latency micro-benchmark: perftest (`ib_write_bw`/`ib_write_lat`) + qperf (`tcp_bw`/`tcp_lat`) |
 
-## Benchmarking
+## Benchmark smoke tests
+
+Use [net-bench](https://github.com/youyuanwu/net-bench) for local RXE runs,
+hardware comparisons, collections and reporting. This repository owns the
+[Rust binaries](../rdma-io-bench) and tests them directly, without checking
+out a second repository. On the QEMU pair:
 
 ```bash
 # Build release binaries
@@ -62,49 +66,23 @@ cargo build -p rdma-io-bench --release
 # Deploy binaries + certs to VMs (generates certs in build/certs/ if missing)
 ./tests/e2e/run_tests.sh playbooks/deploy_bench.yml
 
-# Use the local Ansible configuration and libvirt inventory, as in CI
-(cd tests/e2e && python3 ../benchv3/cli.py run --mode rh2 --runner ansible)
+# Exercise each CI case using the bundled Ansible config and libvirt inventory
+./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=rh2
+./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=stream-echo
 
 # Raw transport bandwidth/latency (perftest + qperf)
 ./tests/e2e/run_tests.sh playbooks/perf_bench.yml
 ```
 
-See [v3 stream benchmarks](#v3-stream-benchmarks) for completion modes and
-queue sizing, or the [fixed-workload grid](../../docs/benchv3/README.md)
-for cross-host comparisons.
-
-### Hardware-sized benchmark collection
-
-Use the [benchmark CLI](../benchv3/README.md) from the repository root.
-`just bench` uses `build/inventory.json` unless you set `ANSIBLE_INVENTORY`
-or pass `--inventory`. New runs store the plan, hardware, CSV, Markdown
-and validated JSON in a unique directory under `build/bench/`.
-
-```sh
-just bench collect --dry-run --vcpu 1 --profile full
-just bench collect --profile smoke
-just bench collect --comparison fd-compare --scenario grpc
-just bench collect --profile full --sampling exhaustive
-just bench collect --resume latest
-just bench report build/bench/ENVIRONMENT/TIMESTAMP
-```
+Both smoke cases use SEND/RECV, SharedFd, one worker, one connection and
+one 64-byte request in flight. They require a nonempty, error-free JSON
+measurement and a clean exit from both processes. They do not rank
+performance, apply throughput thresholds or create benchmark archives.
 
 ### V3 stream benchmarks
 
-For single-host RXE iteration without Ansible, see
-[`just bench run --local`](../benchv3/README.md#local-rxe-stream-comparison).
-
-Deploy the same release build to both hosts. Single remote runs use
-Ansible by default. Use `--save-logs` to keep the server and client logs
-and `--rust-log` to select a tracing filter. The playbook waits for the
-server to drain and exit successfully before publishing results.
-
-```sh
-just bench run --runner ansible --mode rh2 --transport send-recv \
-    --in-flight 8 --save-logs --rust-log rdma_io_bench=trace,rdma_io=debug
-just bench run --mode stream-echo --transport rsocket --completion-mode blocking
-just bench run --mode stream-echo --transport rsocket --completion-mode busy-poll
-```
+Use the same release build on both hosts. The following settings describe
+the binaries themselves, not net-bench's named flavor defaults.
 
 - V3 uses a routed CM context, one completion driver per process and
   a supervised handoff per connection, including protocol progress for
@@ -122,7 +100,7 @@ just bench run --mode stream-echo --transport rsocket --completion-mode busy-pol
   OpenSSL socket-style flush semantics for writes already posted to the NIC; it
   still delegates shutdown to the underlying v3 stream. `stream-echo` compares ordered
   bytes without TLS. The `echo` mode now requires `transport=tcp`.
-- For v3, `bench run` passes the same completion mode to **both** endpoints.
+- For v3, pass the same completion mode to **both** endpoints.
   `shared-fd` (benchmark default) uses one CQ pair per driver. `--completion-mode fd`
   uses one pair per connection and remains the library default. Both park on
   notifications. `--completion-mode busy-poll` requires `--mode stream-echo`.
@@ -133,13 +111,7 @@ just bench run --mode stream-echo --transport rsocket --completion-mode busy-pol
   The benchmark sizes both queues for the requested workload rather than
   using the library's 4096-entry preset. If either queue exceeds device
   capacity, reduce the load or explicitly select `fd` in a separate run.
-  V3 JSON records the effective `completion_mode`; `plan.json` maps each
-  result's numeric ID to its complete workload.
-- The collector's RDMA `echo` scenario always uses `stream-echo`.
-  TCP remains a separate baseline. `--per-load` selects the
-  per-load stream report instead of a peak summary.
-  The stream report shows per-metric medians across repeats at each load. The CSV
-  includes `completion_mode` and, for native RDMA, `api_version` as metadata.
+  V3 JSON records the effective `completion_mode` and `api_version`.
 - `--transport rsocket` uses `blocking` by default. Match the mode on both
   endpoints and check the [librdmacm shutdown caveat](../../docs/design/rsocket/README.md#connection-scaling-and-blocking-overhead)
   before testing many connections. Client CPU includes the blocking poller.
@@ -153,7 +125,7 @@ just bench run --mode stream-echo --transport rsocket --completion-mode busy-pol
   for both notification windows plus the token, FIN and DRAINED. The benchmark
   default and maximum window of 7 uses 17 receives. The v1 `--require-mw`,
   HTTP/3 and raw RDMA echo paths were removed.
-- On MANA try `just bench collect --transport read-ring,credit-ring`. V3
+- On MANA, v3
   uses [CM READ limits](../../docs/design/rdma-io-v3/resources.md) and
   [acknowledged RESET](../../docs/design/rdma-io-v3/teardown.md#safe-public-reclamation)
   when the provider lacks QP queries. A failed setup or driver shutdown is
@@ -171,7 +143,7 @@ a generated inventory instead, run from the repository root:
 
 ```bash
 ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/test_connectivity.yml
-just bench run --inventory build/inventory.json --mode rh2 --transport read-ring
+ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=rh2
 ```
 
 With a custom inventory, specify a playbook explicitly: the default suite
@@ -179,12 +151,8 @@ installs software RXE. Deploy the benchmark binaries before running a benchmark.
 
 The playbooks also work against non-libvirt hosts (e.g. cloud VMs with a real
 RoCEv2 NIC). Supply your own inventory with a `vms` group containing `vm1`
-(server) and `vm2` (client). Two optional per-host vars:
-
-- `rdma_ip` — the address used for RDMA traffic, if different from the SSH
-  address (defaults to `ansible_host`).
-- `bench_out_dir` — scratch directory on the controller when using
-  `bench_run.yml` directly (defaults to `/tmp`). The CLI manages it automatically.
+(server) and `vm2` (client). Set `rdma_ip` per host if the RDMA address
+differs from `ansible_host`.
 
 For hardware hosts, run `playbooks/setup_rdma_hw.yml` instead of
 `playbooks/setup_rdma.yml` (the latter loads the software rxe provider).

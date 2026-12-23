@@ -457,7 +457,7 @@ with `completion_mode=blocking,busy-poll`.
 Blocking rsocket used more client CPU per request than native v3 FD at
 every tested load.** These results are not hardware RDMA measurements.
 
-On 2026-12-21, revision `2a90be2`, the [local runner](../../../tests/benchv3/README.md#local-rxe-stream-comparison)
+On 2026-12-21, revision `2a90be2`, the [local runner](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/README.md#local-rxe-stream-comparison)
 used the same release `stream-echo` workload for all four transports on
 the [RXE host](#compatibility-results) (AMD EPYC 7763). Each endpoint ran
 one Tokio worker on the multithread runtime. The server process was pinned

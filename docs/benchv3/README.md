@@ -1,5 +1,8 @@
 # rdma-io-bench v3 — fixed-workload benchmark framework
 
+> Historical grid and commands for the [original runner](https://github.com/youyuanwu/rust-rdma-io/tree/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3).
+> Use [net-bench](https://github.com/youyuanwu/net-bench) for new collections.
+
 This directory documents **how the `rdma-io-bench` RDMA-vs-TCP benchmark is run as a fixed
 workload grid, and how results are organized over time**. It is the framework glue tying the
 benchmark binaries, the orchestration, and the curated result tables together — modeled on the
@@ -24,13 +27,13 @@ procedure, and the result-table shapes so the dataset can grow without re-decidi
 | ----- | ----- | ---- |
 | Benchmark binaries (`rdma-bench-client` / `rdma-bench-server`) | [`tests/rdma-io-bench/`](../../tests/rdma-io-bench) | The actual load test across the transports and scenarios. |
 | Orchestration | [`tests/e2e/`](../../tests/e2e) | Ansible deploys binaries and certificates, discovers hosts and remains available for debugging individual samples. |
-| Benchmark CLI | [`just bench`](../../tests/benchv3/README.md) | Plans each coordinate, runs SSH or Ansible, validates each result, and emits CSV and Markdown tables. |
+| Benchmark CLI | [`just bench`](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/README.md) | Plans each coordinate, runs SSH or Ansible, validates each result, and emits CSV and Markdown tables. |
 | Fixed-workload docs (this tree) | `docs/benchv3/` | Defines the grid, the run procedure, and the result-table scaffolds. |
 
 A run flows: **build** the release binaries → **deploy** them + TLS certs to the two VMs →
 **run** each grid coordinate (server on `vm1`, client on `vm2`, `--report json`) → **collect** the
 result JSON to the control node under collision-proof names → **generate** the result tables with
-the in-repo [`tests/benchv3/`](../../tests/benchv3) runner + report (or transcribe by hand). See the
+the original `tests/benchv3/` runner + report (or transcribe by hand). See the
 [run-procedure](run-procedure.md) for the exact commands.
 
 ## Design principle: fixed workload, repeated across SKUs
@@ -65,5 +68,5 @@ No framework edits are needed — the grid definition and table shapes are reuse
 | [results-template.md](results-template.md) | Reusable blank result tables + how to fill a cell |
 | [V1 results archive](../archive/v1/benchv3/results/README.md) | Historical two-VM measurements and coverage caveats |
 | [run-procedure.md](run-procedure.md) | How to run the grid with the real tooling + caveats |
-| [Benchmark CLI](../../tests/benchv3/README.md) | Single runs, collections and reporting |
+| [Original benchmark CLI](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/README.md) | Single runs, collections and reporting |
 | [../bench/metrics.md](../bench/metrics.md) | Authoritative metric definitions (req/s, p50/p99 tail latencies, CPU/op, cores busy, peak RSS, Gbps; v3 also reports p95) |
