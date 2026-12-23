@@ -45,44 +45,45 @@ sudo apt install -y ansible
 | `setup_rdma_hw.yml` | **Hardware RDMA (e.g. Azure RoCEv2):** install the RDMA userspace stack (no rxe) |
 | `rdma_ping_test.yml` | Cross-node rping (server on VM1, client on VM2) |
 | `run_tests.yml` | Full suite: setup + connectivity + rping |
-| `deploy_bench.yml` | Generate certs, copy benchmark binaries to VMs |
-| `bench_smoke.yml` | Check the release binaries over v3 gRPC or stream echo, including server shutdown |
+| `deploy_e2e.yml` | Install the cross-VM test and generate a server certificate |
+| `stream_smoke.yml` | Verify v3 TLS gRPC or stream echo and both endpoints' shutdown |
 | `perf_bench.yml` | Bandwidth/latency micro-benchmark: perftest (`ib_write_bw`/`ib_write_lat`) + qperf (`tcp_bw`/`tcp_lat`) |
 
-## Benchmark smoke tests
+## Cross-VM stream tests
 
-Use [net-bench](https://github.com/youyuanwu/net-bench) for local RXE runs,
-hardware comparisons, collections and reporting. This repository owns the
-[Rust binaries](../rdma-io-bench) and tests them directly, without checking
-out a second repository. On the QEMU pair:
+CI builds the [rdma-e2e example](../../rdma-io-tests/examples/rdma-e2e.rs)
+from the library checkout under test. It needs neither a benchmark crate
+nor a second checkout. On the QEMU pair:
 
 ```bash
-# Build release binaries
-cargo build -p rdma-io-bench --release
+# Build the release test
+just build-e2e
 
 # Setup RDMA on VMs (load rxe module, create rxe0 device)
 ./tests/e2e/run_tests.sh playbooks/setup_rdma.yml
 
-# Deploy binaries + certs to VMs (generates certs in build/certs/ if missing)
-./tests/e2e/run_tests.sh playbooks/deploy_bench.yml
+# Install the test under ~/rdma-e2e on both guests
+./tests/e2e/run_tests.sh playbooks/deploy_e2e.yml
 
 # Exercise each CI case using the bundled Ansible config and libvirt inventory
-./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=rh2
-./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=stream-echo
+./tests/e2e/run_tests.sh playbooks/stream_smoke.yml -e stream_mode=grpc
+./tests/e2e/run_tests.sh playbooks/stream_smoke.yml -e stream_mode=echo
 
 # Raw transport bandwidth/latency (perftest + qperf)
 ./tests/e2e/run_tests.sh playbooks/perf_bench.yml
 ```
 
-Both smoke cases use SEND/RECV, SharedFd, one worker, one connection and
-one 64-byte request in flight. They require a nonempty, error-free JSON
-measurement and a clean exit from both processes. They do not rank
-performance, apply throughput thresholds or create benchmark archives.
-The guest limits the client to 46 seconds plus a five-second kill grace;
-Ansible also bounds the client task to 60 seconds. On Linux the server
-host needs Python 3.9+ and `pidfd_open` (kernel 5.3+). The test checks
-the server executable and per-run log before signaling it. A server that
-does not drain within ten seconds is forcibly stopped and fails the test.
+Each case opens one SEND/RECV connection with SharedFd queues sized for
+depth one. Echo checks 32 distinct 64-byte requests and replies, then EOF.
+gRPC checks 32 unary replies over TLS using the integration suite's Greeter.
+Deployment generates a one-day test certificate with OpenSSL on `vm1`;
+only the certificate goes to `vm2`. Redeploy to renew it.
+
+Both processes must report success after connection and driver shutdown
+and exit with status zero. Each has a 40-second Rust deadline and a guest
+timeout of 46 seconds plus a five-second kill grace. Ansible also bounds
+the client task to 60 seconds and waits for server exit on failure.
+For performance measurements use [net-bench](https://github.com/youyuanwu/net-bench).
 
 ### V3 stream benchmarks
 
@@ -148,11 +149,11 @@ a generated inventory instead, run from the repository root:
 
 ```bash
 ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/test_connectivity.yml
-ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=rh2
+ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/stream_smoke.yml -e stream_mode=grpc
 ```
 
 With a custom inventory, specify a playbook explicitly: the default suite
-installs software RXE. Deploy the benchmark binaries before running a benchmark.
+installs software RXE. Run `just deploy-e2e` before the stream tests.
 
 The playbooks also work against non-libvirt hosts (e.g. cloud VMs with a real
 RoCEv2 NIC). Supply your own inventory with a `vms` group containing `vm1`

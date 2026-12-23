@@ -141,7 +141,7 @@ jobs:
           done
         timeout-minutes: 30
 
-  build-bench:
+  build-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -163,16 +163,15 @@ jobs:
         with:
           cache: true
 
-      - name: Build bench release
-        run: cargo build -p rdma-io-bench --release
+      - name: Build cross-VM stream test
+        run: cargo build --locked --release -p rdma-io-tests --example rdma-e2e
 
-      - name: Upload bench artifacts
+      - name: Upload cross-VM stream test
         uses: actions/upload-artifact@v7
         with:
-          name: bench-binaries
-          path: |
-            target/release/rdma-bench-server
-            target/release/rdma-bench-client
+          name: rdma-e2e
+          path: target/release/examples/rdma-e2e
+          if-no-files-found: error
           retention-days: 1
 
   qemu-rdma-test:
@@ -214,45 +213,42 @@ jobs:
       - name: Run E2E tests
         run: sg libvirt -c "./tests/e2e/run_tests.sh"
 
-      - name: Wait for bench artifacts
+      - name: Wait for cross-VM stream test artifact
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "Waiting for bench-binaries artifact..."
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           for i in $(seq 1 120); do
-            ARTIFACTS=$(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts --jq '.artifacts[].name' 2>/dev/null || echo "")
-            if echo "$ARTIFACTS" | grep -q "bench-binaries"; then
-              echo "Artifact ready!"
+            artifacts=$(gh api "$run/artifacts" --jq '.artifacts[] | select(.expired == false) | .name')
+            if grep -Fxq 'rdma-e2e' <<< "$artifacts"; then
+              echo "rdma-e2e artifact ready"
               exit 0
             fi
-            BUILD_STATUS=$(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs --jq '.jobs[] | select(.name == "build-bench") | .conclusion' 2>/dev/null | head -1)
-            if [ "$BUILD_STATUS" = "failure" ] || [ "$BUILD_STATUS" = "cancelled" ]; then
-              echo "build-bench job failed!"
+            conclusion=$(gh api "$run/jobs" --jq '.jobs[] | select(.name == "build-e2e" and .status == "completed") | .conclusion')
+            if [[ -n "$conclusion" && "$conclusion" != success ]]; then
+              echo "::error::build-e2e ended with $conclusion"
               exit 1
             fi
-            echo "  Attempt $i/120: waiting... (build-bench: ${BUILD_STATUS:-running})"
+            echo "Attempt $i/120: waiting for rdma-e2e"
             sleep 10
           done
-          echo "Timeout waiting for artifact"
+          echo "::error::Timed out waiting for rdma-e2e"
           exit 1
 
-      - name: Download bench artifacts
+      - name: Download cross-VM stream test
         uses: actions/download-artifact@v8
         with:
-          name: bench-binaries
-          path: target/release/
-        timeout-minutes: 30
+          name: rdma-e2e
+          path: target/release/examples/
 
-      - name: Deploy bench to VMs
-        run: |
-          chmod +x target/release/rdma-bench-server target/release/rdma-bench-client
-          sg libvirt -c "./tests/e2e/run_tests.sh playbooks/deploy_bench.yml"
+      - name: Deploy cross-VM stream test
+        run: sg libvirt -c "./tests/e2e/run_tests.sh playbooks/deploy_e2e.yml"
 
-      - name: Run v3 gRPC smoke test
-        run: sg libvirt -c "./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=rh2"
+      - name: Verify TLS gRPC over SharedFd SEND/RECV
+        run: sg libvirt -c "./tests/e2e/run_tests.sh playbooks/stream_smoke.yml -e stream_mode=grpc"
 
-      - name: Run v3 stream echo smoke test
-        run: sg libvirt -c "./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=stream-echo"
+      - name: Verify byte echo over SharedFd SEND/RECV
+        run: sg libvirt -c "./tests/e2e/run_tests.sh playbooks/stream_smoke.yml -e stream_mode=echo"
 
       - name: Destroy VMs
         if: always()

@@ -32,8 +32,8 @@ PERF_BENCH_PLAYBOOK := PLAYBOOKS / "perf_bench.yml"
 # Stock-perftest reproduction of the MANA rdma_cm connection hang.
 CM_REPRO_PLAYBOOK := PLAYBOOKS / "perftest_cm_repro.yml"
 
-# Deploy the Rust endpoints for E2E smoke tests.
-DEPLOY_BENCH_PLAYBOOK := PLAYBOOKS / "deploy_bench.yml"
+# Deploy the cross-VM stream test.
+DEPLOY_E2E_PLAYBOOK := PLAYBOOKS / "deploy_e2e.yml"
 
 # Playbook that builds the rdma-io integration tests and runs them on an RDMA host.
 UNIT_TEST_PLAYBOOK := PLAYBOOKS / "run_unit_tests.yml"
@@ -154,17 +154,17 @@ cm-repro *ARGS: inventory
     for kv in {{ARGS}}; do extra+=(-e "${kv}"); done
     ansible-playbook -i {{quote(INVENTORY)}} {{CM_REPRO_PLAYBOOK}} "${extra[@]}"
 
-# Build the rdma-io-bench server/client binaries (release).
-build-bench:
+# Build the cross-VM stream test (release).
+build-e2e:
     #!/usr/bin/env bash
     set -euo pipefail
     [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
     cd {{quote(RDMA_ROOT)}}
-    cargo build --release -p rdma-io-bench
+    cargo build --locked --release -p rdma-io-tests --example rdma-e2e
 
-# Deploy the benchmark binaries and TLS certs to the VMs (builds first).
-deploy-bench: inventory build-bench
-    ansible-playbook -i {{quote(INVENTORY)}} {{DEPLOY_BENCH_PLAYBOOK}}
+# Deploy the stream test to both VMs (builds first).
+deploy-e2e: inventory build-e2e
+    ansible-playbook -i {{quote(INVENTORY)}} {{DEPLOY_E2E_PLAYBOOK}}
 
 # Build the rdma-io integration tests and run them on a remote RDMA host.
 # Runs on a single host (single-process loopback tests), default vm1.

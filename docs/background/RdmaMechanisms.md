@@ -315,7 +315,7 @@ poller. It can share a pair of queues across many connections. Busy
 polling checks bounded batches and yields, but can occupy a full worker
 even when idle. FD drivers drain completions, arm, recheck and park.
 Both modes still pay for dispatch, scheduling and stream copies. See the
-[measured CPU breakdown](../bench/local-rxe-streams.md#read-ring-vs-rsocket-client-cpu).
+[measured CPU breakdown](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#read-ring-vs-rsocket-client-cpu).
 
 ## How this library's transports map to the mechanisms
 

@@ -1,6 +1,6 @@
 # Choosing an RDMA byte stream
 
-[v3 API](rdma-io-v3/README.md) | [Wire formats](rdma-io-v3/transport-migration.md#wire-contract) | [Performance roadmap](rdma-io-v3/performance.md) | [Benchmarks](../bench/README.md)
+[v3 API](rdma-io-v3/README.md) | [Wire formats](rdma-io-v3/transport-migration.md#wire-contract) | [Performance roadmap](rdma-io-v3/performance.md) | [Benchmarks](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/README.md)
 
 Choose the protocol **at both endpoints**. The three native v3 streams and
 librdmacm rsocket expose ordered bytes, but are not wire-compatible with
