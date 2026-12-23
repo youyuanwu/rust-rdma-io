@@ -391,7 +391,9 @@ Use checked arithmetic and validate the resulting QP, operation and
 aggregate shared-FD budgets on both endpoints. Reject overflow at setup.
 For example, two seven-record windows need 17 receives, not 16. Grow the
 RQ rather than shrink the window. Account for the new depths in the
-[benchmark reservations](../../../tests/rdma-io-bench/src/streams.rs).
+[benchmark reservations][supervisor].
+
+[supervisor]: https://github.com/youyuanwu/net-bench/blob/41f14ace1bf5050cdfdabea71110f33ee465bc4c/crates/rdma-bench/src/streams.rs
 Size the explicit receive pool as well as the RQ. Both rings use a single
 32-byte setup receive and one-byte notification slots on both endpoints.
 One registered byte suffices for either ring marker.
@@ -477,7 +479,7 @@ Keep the RDMA
 driver and both peers' protocol progress alive during the entire exchange.
 
 For HTTP/TLS the caller drives a supervisor concurrently. The
-[benchmark supervisor](../../../tests/rdma-io-bench/src/streams.rs) uses
+[benchmark supervisor][supervisor] uses
 one Tokio `JoinSet` entry per admitted transport, bounded by `--connections`.
 The task ID identifies the connection; completed tasks are checked before
 admitting reconnects. The caller-owned task drives protocol progress
@@ -505,11 +507,11 @@ TLS success. Preserve the adapter's [posted-write BIO flush](../../../rdma-io-to
 shutdown must still await actual completions.
 
 The HTTP/TLS owner reports its result independently, even if the transport
-has already drained. For [HTTP/1.1](../../../tests/rdma-io-bench/src/h1.rs),
+has already drained. For [HTTP/1.1](https://github.com/youyuanwu/net-bench/blob/41f14ace1bf5050cdfdabea71110f33ee465bc4c/crates/rdma-bench/src/h1.rs),
 retain and join client connection drivers and server handlers instead of
 detaching them. Propagate handshake, request/body and connection errors
 rather than only tracing them. A panic, cancellation or missing expected
-result fails the run. For [tonic](../../../tests/rdma-io-bench/src/grpc.rs),
+result fails the run. For [tonic](https://github.com/youyuanwu/net-bench/blob/41f14ace1bf5050cdfdabea71110f33ee465bc4c/crates/rdma-bench/src/grpc.rs),
 retain incoming, TLS, server and RPC results where exposed. Fail the run on
 any observed error, including errors captured directly at the TLS owner.
 `tonic-tls` 0.7.1 logs handshake failures and continues accepting without
@@ -525,7 +527,7 @@ and concurrently collect their results and protocol results.
 Never wait for all owners to exit before driving connections. Release a
 reservation only when its required results have been accounted for.
 Then request driver shutdown and check its join and return value. The
-[benchmark](../../../tests/rdma-io-bench/src/streams.rs) joins connection
+[benchmark][supervisor] joins connection
 drivers before successful RDMA driver shutdown.
 Each endpoint reports its own workload, transport and driver outcomes.
 The [cross-VM stream test](../../../tests/e2e/playbooks/stream_smoke.yml)

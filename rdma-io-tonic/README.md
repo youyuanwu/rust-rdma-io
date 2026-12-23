@@ -139,7 +139,7 @@ peer FIN. Its result establishes local transport retirement, not HTTP or
 TLS success.
 Bound the entire wait, including adapter release. Join the tasks before
 driver shutdown, checking both join and protocol results; dropping a live
-protocol future aborts its connection. See the [benchmark](../tests/rdma-io-bench/src/streams.rs)
+protocol future aborts its connection. See the [benchmark supervisor](https://github.com/youyuanwu/net-bench/blob/41f14ace1bf5050cdfdabea71110f33ee465bc4c/crates/rdma-bench/src/streams.rs)
 for error propagation and bounded setup and shutdown.
 
 ### TLS (mTLS with OpenSSL)

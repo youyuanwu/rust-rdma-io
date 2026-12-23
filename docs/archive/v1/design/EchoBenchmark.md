@@ -199,8 +199,8 @@ per response, and closing the semaphore stops the writer at the deadline.
 
 ## 5. Metrics and reporting
 
-Both paths reuse [`BenchMetrics`](../../../../tests/rdma-io-bench/src/metrics.rs) /
-[`BenchResult`](../../../../tests/rdma-io-bench/src/report.rs). Each connection records
+Both paths reuse [`BenchMetrics`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/tests/rdma-io-bench/src/metrics.rs) /
+[`BenchResult`](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/tests/rdma-io-bench/src/report.rs). Each connection records
 into its own `hdrhistogram`; the per-connection histograms are merged at the end
 into throughput + p50/p95/p99/p999/min/max/avg, reported with `mode = "echo"`
 and `transport = send-recv | read-ring | credit-ring | tcp`.

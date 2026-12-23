@@ -448,10 +448,11 @@ those costs for [one connection](#tokio-stream-echo-vs-v3) and
 ## Tokio stream echo vs v3
 
 The `default` in the historical commands below meant dedicated `fd` for
-native v3 and `blocking` for rsocket. Current native benchmarks default to
-`shared-fd`. To repeat the original modes on current binaries, run the
-native transports with `completion_mode=fd,busy-poll` and rsocket separately
-with `completion_mode=blocking,busy-poll`.
+native v3 and `blocking` for rsocket. Run those commands at the recorded
+revisions, not in this checkout. For new comparisons use the
+[net-bench flavors](https://github.com/youyuanwu/net-bench#comparisons-scaling-and-experiments)
+`rdma`, `rdma-busy`, `rdma-send`, `rdma-send-busy`, `rdma-credit`,
+`rdma-credit-busy`, `rsocket` and `rsocket-busy`.
 
 **On local RXE, busy polling made rsocket competitive for small echoes.
 Blocking rsocket used more client CPU per request than native v3 FD at

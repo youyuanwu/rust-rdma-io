@@ -204,7 +204,7 @@ Pattern / invariants:
 
 A deep transport pipeline only fills if the application keeps multiple requests
 outstanding. The gRPC client's `--in-flight N`
-([client.rs](../../../../tests/rdma-io-bench/src/client.rs)) now spawns `N` concurrent
+([client.rs](https://github.com/youyuanwu/rust-rdma-io/blob/a2874d0c3895355baf20eded1c21bcbae597becf/tests/rdma-io-bench/src/client.rs)) now spawns `N` concurrent
 request loops per connection (each an independent `say_hello` loop sharing the
 connection's `Channel`); h2 multiplexes them as concurrent streams over the one
 RDMA connection. The server takes a matching `--in-flight` to size its stream
@@ -291,7 +291,7 @@ At 64 B all transports are close (read-ring is actually *fastest*, ~47k); at
 8 KiB read-ring drops to ~10k while credit-ring and send-recv hold ~17k. Two
 factors:
 
-1. **The bench builds both rings with `::datagram()`** ([client.rs](../../../../tests/rdma-io-bench/src/client.rs)),
+1. **The bench builds both rings with `::datagram()`** ([client.rs](https://github.com/youyuanwu/rust-rdma-io/blob/a2874d0c3895355baf20eded1c21bcbae597becf/tests/rdma-io-bench/src/client.rs)),
    which sets `max_message_size = 1500`. The ring `send_copy` clamps every send
    to 1500 B, so an 8 KiB payload becomes ~6 RDMA messages. send-recv uses
    `::stream()` (64 KiB buffer) → one send. This hits *both* rings equally.
