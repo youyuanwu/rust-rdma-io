@@ -100,7 +100,7 @@ The channel is shared, but notification requests are per CQ. Consuming an
 event clears only that CQ's request, even if the associated completion was
 already reaped. Neither polling a completion nor forcing a recheck consumes
 a request. This avoids rearming an idle queue when only its peer fired,
-which can [lose notifications on MANA](../../bench/azure-mana-rocev2-small/archive/2026-12-19/stream-apis.md#lost-cq-notifications-on-mana).
+which can [lose notifications on MANA](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/azure-mana-rocev2-small/2026-12-19/stream-apis.md#lost-cq-notifications-on-mana).
 
 **Busy-poll: shared CQ per driver.** One driver polls both
 CQs without arming notifications, routes batches by `qp_num` to each QP's

@@ -1,10 +1,10 @@
 # v3 stream performance roadmap
 
-[v3 design](README.md) | [Choose a transport](../rdma-transport-comparison.md) | [RXE measurements](../../bench/local-rxe-streams.md) | [Run benchmarks](https://github.com/youyuanwu/net-bench)
+[v3 design](README.md) | [Choose a transport](../rdma-transport-comparison.md) | [RXE measurements](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md) | [Run benchmarks](https://github.com/youyuanwu/net-bench)
 
 **Baseline: [#109](https://github.com/youyuanwu/rust-rdma-io/pull/109), `31c5a4f` (2026-12-21).**
 Track performance work here. Put full measurements, commands and environment
-details in [benchmarks](../../bench/README.md), and correctness blockers in
+details in [benchmarks](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/README.md), and correctness blockers in
 [open questions](open-questions.md). The [retired v1 proposals](../../archive/v1/README.md#retired-proposals)
 are historical, not a list of outstanding v3 tasks.
 
@@ -15,11 +15,11 @@ are historical, not a list of outstanding v3 tasks.
 | [Read-ring receive coalescing](../rsocket/README.md#read-ring-receive-coalescing-vs-rsocket) | At 16 connections, depth four and 64 B, throughput rose 14.6% in busy-poll and 22.3% in dedicated FD. A longer single-connection FD check lost 4.5%. |
 | [4 KiB default WRITE limit](ring-streams.md#read-ring-write-size) | At 1 KiB and the same load, read-ring gained 11.1% busy and 15.9% FD over the 1,500 B limit. At 4 KiB, throughput improved but busy-poll p99 rose. This is a per-WR limit, not the MTU. |
 | [Credit-ring coalescing and 4 KiB WRITEs](ring-streams.md#credit-ring-write-size-and-coalescing) | With seven credits, the combined changes gained 18.6% busy and 21.7% FD at 64 B. The default four-slot send pool now uses 16 KiB. Each record still consumes one credit. |
-| [Shared FD preset](completion-modes.md#sizing-shared-fd-queues) and [benchmark default](../../bench/local-rxe-streams.md#shared-fd-with-coalesced-rings) | The library still defaults to dedicated FD. Native benchmarks reserve the aggregate depths explicitly. At 16 connections and depth four, sharing increased 64 B throughput by 26.6% for read-ring, 2.6% for credit-ring and 26.9% for SEND/RECV. |
+| [Shared FD preset](completion-modes.md#sizing-shared-fd-queues) and [RXE measurements](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#shared-fd-with-coalesced-rings) | The library still defaults to dedicated FD. Native benchmarks reserve the aggregate depths explicitly. At 16 connections and depth four, sharing increased 64 B throughput by 26.6% for read-ring, 2.6% for credit-ring and 26.9% for SEND/RECV. |
 
 These are **separate local RXE comparisons**. Do not add the percentages or
 compare old dedicated-FD results to a new shared-FD run as if only the code
-changed. The [earlier MANA tests](../../bench/azure-mana-rocev2-small/archive/2026-12-19/stream-apis.md#2026-12-19-dedicated-vs-shared-fd)
+changed. The [earlier MANA tests](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/azure-mana-rocev2-small/2026-12-19/stream-apis.md#2026-12-19-dedicated-vs-shared-fd)
 also found benefits from sharing at high connection counts, but predate the
 ring changes.
 
@@ -34,7 +34,7 @@ to the consuming application.
   load, and idle CPU with connections open but no traffic. Measure counter
   overhead by repeating the same runs with counters disabled.
 
-The [busy-poll profiles](../../bench/local-rxe-streams.md#read-ring-vs-rsocket-client-cpu)
+The [busy-poll profiles](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#read-ring-vs-rsocket-client-cpu)
 point to per-operation work above the provider for small messages. This is
 not a general ranking: read-ring already led rsocket for 8 KiB echoes at 16
 connections in the [matched comparison](../rsocket/README.md#read-ring-receive-coalescing-vs-rsocket).
@@ -43,8 +43,8 @@ Profile the current shared-FD path before attributing its costs to the same caus
 | Order | Candidate | Evidence and next experiment |
 |---|---|---|
 | 1 | Fewer locks during submission | Untested. In [ring I/O](../../../rdma-io/src/v3/stream/ring_io.rs), investigate publishing accepted tickets and restoring the sender ledger together. Keep verbs outside the mutex and retain accepted padding on a blocked data post. |
-| 2 | Wake progress on completion | Early registration on the oldest WRITE ticket gained 1.9% at 16 connections and 1.6% at one. Check races with an already completed ticket, a changed waker, blocked writers, refresh and shutdown. [Earlier FD results](../../bench/local-rxe-streams.md#registering-ring-completions-earlier) were workload-dependent. |
-| 3 | Inline small WRITEs on hardware | [Post-coalescing RXE tests](../../bench/local-rxe-streams.md#inline-writes-after-coalescing) found no general win. At 64 B, 16 connections and shared FD, a 256 B threshold cost read-ring 1.3% and gained credit-ring 2.2%. Keep inline off by default. Test PCIe DMA savings on hardware using the granted QP limit and retaining the ordinary path on unsupported devices. |
+| 2 | Wake progress on completion | Early registration on the oldest WRITE ticket gained 1.9% at 16 connections and 1.6% at one. Check races with an already completed ticket, a changed waker, blocked writers, refresh and shutdown. [Earlier FD results](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#registering-ring-completions-earlier) were workload-dependent. |
+| 3 | Inline small WRITEs on hardware | [Post-coalescing RXE tests](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#inline-writes-after-coalescing) found no general win. At 64 B, 16 connections and shared FD, a 256 B threshold cost read-ring 1.3% and gained credit-ring 2.2%. Keep inline off by default. Test PCIe DMA savings on hardware using the granted QP limit and retaining the ordinary path on unsupported devices. |
 | 4 | Inline directly from caller memory | Untested and distinct from setting the inline flag. Avoid the [gather copy](../../../rdma-io/src/v3/stream/mod.rs) only for eligible synchronous inline posts. Never retain a caller borrow across `Pending` or use it for non-inline DMA. |
 
 The wakeup figures predate coalescing. Retest each change independently
@@ -68,7 +68,7 @@ on the current baseline.
 
 ## Experiments not adopted
 
-[Diagnostic runs](../../bench/local-rxe-streams.md#read-ring-optimization-probes)
+[Diagnostic runs](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#read-ring-optimization-probes)
 used the same instrumented build with switches off as the control. At 16
 connections, 64 B and depth four:
 
@@ -84,7 +84,7 @@ already received**. Only the latter shipped. Credit updates already carry
 the cumulative released count; do not hold the last update waiting for a
 fixed number of new records.
 
-[Remote credit WRITEs with local refresh](../../bench/local-rxe-streams.md#remote-credit-writes-with-local-refresh)
+[Remote credit WRITEs with local refresh](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#remote-credit-writes-with-local-refresh)
 removed credit receive completions and reposts, but still required one
 outbound WR per update. On shared FD, continuous retries consumed a core
 when the peer stalled, and timer backoff more than doubled p99 at depth

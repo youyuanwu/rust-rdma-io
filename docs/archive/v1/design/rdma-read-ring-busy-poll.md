@@ -611,7 +611,7 @@ shaped the code (`rdma-io-busy`):
 - **Bench integration.** `--mode echo-busy` / `rh1-busy` / `rh1-park` select the busy topology (N
   pinned `current_thread` cores) in the same `rdma-bench-{client,server}` executables; a single
   `--threads` knob is the per-process CPU budget in both modes. Results (`throughput_rps`, p50/p99,
-  `cpu_us_per_op`) are recorded under `docs/bench/` with the reboot-between methodology. Busy-poll
+  `cpu_us_per_op`) are in the [v1 busy-poll results](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/v1/azure-mana-rocev2/echo/busy-poll.md) with the reboot-between methodology. Busy-poll
   trades CPU for latency, so `cpu_us_per_op` is the honest cost axis (a pinned core runs ~100% under
   load).
 

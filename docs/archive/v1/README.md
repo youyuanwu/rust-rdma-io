@@ -9,7 +9,7 @@ when a source file no longer exists.
 For current work, start with the [v3 API](../../design/rdma-io-v3/README.md),
 [stream comparison](../../design/rdma-transport-comparison.md),
 [performance roadmap](../../design/rdma-io-v3/performance.md) or
-[benchmark guide](../../bench/README.md).
+[benchmark guide](https://github.com/youyuanwu/net-bench).
 
 ## Designs and implementations
 
@@ -29,15 +29,15 @@ counted messages; today's `stream-echo` counts complete byte-stream replies.
 Do not pool their samples.
 
 - [Message echo design](design/EchoBenchmark.md) and [tonic vs TCP analysis](design/TonicRdmaVsTcpPerformance.md).
-- [Peak-finding collection protocol](bench/collection.md) and Azure MANA
-  scoreboards: [64 vCPUs](bench/azure-mana-rocev2/README.md) and
-  [one vCPU](bench/azure-mana-rocev2-small/README.md).
-- [Fixed-grid and offered-load results](benchv3/results/README.md),
+- [Peak-finding collection protocol](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/v1/collection.md) and Azure MANA
+  scoreboards: [64 vCPUs](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/v1/azure-mana-rocev2/scoreboard.md) and
+  [one vCPU](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/v1/azure-mana-rocev2-small/scoreboard.md).
+- [Fixed-grid and offered-load results](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/v1/fixed-grid/README.md),
   including the retired pinned polling modes.
 
 The matched **v1 vs v3** studies keep the baseline and candidate together:
-[RXE](../../bench/local-rxe-streams.md#results) and
-[MANA](../../bench/azure-mana-rocev2-small/archive/2026-12-19/stream-apis.md).
+[RXE](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#results) and
+[MANA](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/azure-mana-rocev2-small/2026-12-19/stream-apis.md).
 
 ## Failure analyses
 

@@ -542,19 +542,19 @@ counter increments.
   `rpoll` when only the control fd remained also raised sixteen-connection
   p99 from 669 to 838 us. Neither change was retained.
 
-A [follow-up on blocking handoffs](../../bench/local-rxe-streams.md#rsocket-blocking-handoffs)
+A [follow-up on blocking handoffs](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#rsocket-blocking-handoffs)
 tested bounded read retries on the Tokio worker before registering with
 the blocking poller. At 16 connections and depth four this matched busy-poll
 throughput at 64 B and still parked on idle reads. It increased sparse-load
 CPU and 8 KiB p99, so it remains an experiment, not the default.
 
-[Batching data waiters on Tokio](../../bench/local-rxe-streams.md#batching-rsocket-blocking-signals-on-tokio)
+[Batching data waiters on Tokio](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#batching-rsocket-blocking-signals-on-tokio)
 is the approach used in blocking mode. One scheduler yield before signaling
 improved throughput by 25% at 16 connections, depth four and 64 B, with
 lower p99 and CPU/echo under load. It cost extra CPU at sparse loads.
 Adding a local readiness scan hurt 8 KiB p99 and was not adopted.
 
-The [v66 repoll and CPU placement experiments](../../bench/local-rxe-streams.md#rsocket-repoll-and-blocking-thread-placement)
+The [v66 repoll and CPU placement experiments](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#rsocket-repoll-and-blocking-thread-placement)
 also favor keeping `rpoll`. The `repoll` handle did not deliver kernel
 readiness, and its monitor added a thread rather than replacing the
 blocking task. Giving the current poller a second logical CPU helped

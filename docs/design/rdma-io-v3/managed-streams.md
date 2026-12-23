@@ -573,7 +573,7 @@ evidence that a delayed driver is free under other scheduling conditions.
 
 ### Implementation checks
 
-The [matched RXE comparison](../../bench/local-rxe-streams.md#managed-connection-drivers)
+The [matched RXE comparison](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#managed-connection-drivers)
 uses the previous direct and handoff paths as baselines. It separates
 production throughput, CPU and latency from instrumented driver wakeups
 and slot recycling. The [shutdown tests](stream-shutdown.md#implemented-streams)

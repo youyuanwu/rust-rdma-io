@@ -6,7 +6,7 @@ Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/lin
 > **⚠️ Experimental** — This library is under active development and is not ready for production use.
 > APIs and behavior may change without notice.
 
-> **Primary target:** Azure Guest RDMA over MANA NICs using **Guest RDMA for Azure Boost** (preview). See the [Azure Boost announcement](https://techcommunity.microsoft.com/blog/azurecompute/announcing-public-preview-of-guest-rdma-for-azure-boost/4573027) and the [Azure MANA RoCEv2 benchmarks](docs/bench/azure-mana-rocev2-small/README.md) for the tested environment and results.
+> **Primary target:** Azure Guest RDMA over MANA NICs using **Guest RDMA for Azure Boost** (preview). See the [Azure Boost announcement](https://techcommunity.microsoft.com/blog/azurecompute/announcing-public-preview-of-guest-rdma-for-azure-boost/4573027) and the [Azure MANA RoCEv2 benchmarks](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/azure-mana-rocev2-small/README.md) for the tested environment and results.
 
 ## Features
 
@@ -170,7 +170,7 @@ RUST_TEST_THREADS=1 cargo test -p rdma-io-tests -- --nocapture
 | [Ring streams](docs/design/rdma-io-v3/ring-streams.md) | Flow control, coalescing, copy-out and memory safety |
 | [Completion modes](docs/design/rdma-io-v3/completion-modes.md) | Dedicated FD, shared CQ sizing and busy polling |
 | [Performance roadmap](docs/design/rdma-io-v3/performance.md) | Shipped optimizations, measured trade-offs and next experiments |
-| [Benchmark results](docs/bench/README.md) | Local RXE and Azure MANA measurements |
+| [Benchmark results](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/README.md) | Local RXE and Azure MANA measurements |
 | [Run benchmarks](https://github.com/youyuanwu/net-bench) | Standalone collection and reporting; [endpoint smoke tests](tests/e2e/README.md#benchmark-smoke-tests) remain here |
 | [Validation](docs/design/rdma-io-v3/README.md#validation) | Unit and provider-dependent integration tests |
 

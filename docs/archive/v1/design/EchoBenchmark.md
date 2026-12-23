@@ -1,7 +1,7 @@
 # Direct Transport Echo Benchmark (`--mode echo`)
 
 **Status**: Historical v1 [implementation](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/tests/rdma-io-bench/src/echo.rs).
-For current runs see [v3 stream echo](../../../bench/scenarios/echo.md).
+For current runs see [net-bench](https://github.com/youyuanwu/net-bench).
 
 **Purpose**: Measure raw transport request/response performance without the tonic/gRPC stack.
 
@@ -282,4 +282,4 @@ just run-bench mode=echo transport=read-ring in_flight=64 payload=64 \
 
 The measured findings — the ring in-flight ceiling, CPU-efficiency and depth
 scaling, the read-ring / TCP throughput ceilings, and the 2026-07-07
-re-validation — have moved to [../bench/scenarios/echo.md](../../../bench/scenarios/echo.md).
+re-validation — are in the [v1 Azure MANA results](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/v1/azure-mana-rocev2/README.md#results).
