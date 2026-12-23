@@ -175,7 +175,6 @@ jobs:
           retention-days: 1
 
   qemu-rdma-test:
-    needs: build-e2e
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -213,6 +212,28 @@ jobs:
 
       - name: Run E2E tests
         run: sg libvirt -c "./tests/e2e/run_tests.sh"
+
+      - name: Wait for cross-VM stream test artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          for i in $(seq 1 120); do
+            artifacts=$(gh api "$run/artifacts" --jq '.artifacts[] | select(.expired == false) | .name')
+            if grep -Fxq 'rdma-e2e' <<< "$artifacts"; then
+              echo "rdma-e2e artifact ready"
+              exit 0
+            fi
+            conclusion=$(gh api "$run/jobs" --jq '.jobs[] | select(.name == "build-e2e" and .status == "completed") | .conclusion')
+            if [[ -n "$conclusion" && "$conclusion" != success ]]; then
+              echo "::error::build-e2e ended with $conclusion"
+              exit 1
+            fi
+            echo "Attempt $i/120: waiting for rdma-e2e"
+            sleep 10
+          done
+          echo "::error::Timed out waiting for rdma-e2e"
+          exit 1
 
       - name: Download cross-VM stream test
         uses: actions/download-artifact@v8
