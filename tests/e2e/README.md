@@ -78,6 +78,11 @@ Both smoke cases use SEND/RECV, SharedFd, one worker, one connection and
 one 64-byte request in flight. They require a nonempty, error-free JSON
 measurement and a clean exit from both processes. They do not rank
 performance, apply throughput thresholds or create benchmark archives.
+The guest limits the client to 46 seconds plus a five-second kill grace;
+Ansible also bounds the client task to 60 seconds. On Linux the server
+host needs Python 3.9+ and `pidfd_open` (kernel 5.3+). The test checks
+the server executable and per-run log before signaling it. A server that
+does not drain within ten seconds is forcibly stopped and fails the test.
 
 ### V3 stream benchmarks
 

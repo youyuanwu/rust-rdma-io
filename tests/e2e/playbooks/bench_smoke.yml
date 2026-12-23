@@ -59,22 +59,41 @@
 
             - name: Run the benchmark client
               delegate_to: vm2
+              timeout: 60
               ansible.builtin.command: >-
                 timeout -k 5 46 bin/rdma-bench-client --connect {{ address | quote }} {{ common }}
                 --warmup 5 --duration 10 --report json
               register: client
               changed_when: false
           always:
-            - name: Request shutdown of this run's server only
-              ansible.builtin.shell: |
-                set -eu
-                pid=$(cat {{ work.path | quote }}/pid)
-                test "$(readlink "/proc/$pid/exe")" = "$HOME/bin/rdma-bench-server"
-                kill "$pid"
+            - name: Drain this run's server or terminate it and fail the smoke test
+              ansible.builtin.command:
+                argv:
+                  - python3
+                  - -c
+                  - |
+                    import os, select, signal, sys
+                    from pathlib import Path
+
+                    work = Path(sys.argv[1])
+                    pid = int((work / "pid").read_text())
+                    proc = Path("/proc") / str(pid)
+                    # Pin the process before checking its executable and this run's log.
+                    with os.fdopen(os.pidfd_open(pid), "rb") as server:
+                        if not ((proc / "exe").samefile(Path.home() / "bin/rdma-bench-server")
+                                and (proc / "fd/1").samefile(work / "server.log")):
+                            sys.exit("refusing to stop an unrelated process")
+                        signal.pidfd_send_signal(server.fileno(), signal.SIGTERM)
+                        if not select.select([server], [], [], 10)[0]:
+                            signal.pidfd_send_signal(server.fileno(), signal.SIGKILL)
+                            if not select.select([server], [], [], 5)[0]:
+                                sys.exit("could not confirm server exit after SIGKILL")
+                            sys.exit("server drain timed out; forced termination")
+                  - "{{ work.path }}"
               register: stop
               failed_when: false
 
-            - name: Wait for the server to drain
+            - name: Confirm the server job has exited
               ansible.builtin.async_status:
                 jid: "{{ job.ansible_job_id }}"
               register: server
@@ -88,18 +107,26 @@
                 jid: "{{ job.ansible_job_id }}"
                 mode: cleanup
 
-            - name: Check server diagnostics and exit status
+            - name: Read server diagnostics
               ansible.builtin.command: cat {{ work.path | quote }}/server.log
               changed_when: false
               register: log
-              failed_when: >-
-                log.rc != 0 or stop.rc != 0 or server.rc | default(-1) != 0 or
-                'shutdown signal received; draining connections' not in log.stdout
+
+            - name: Require a clean server shutdown
+              ansible.builtin.assert:
+                that:
+                  - stop.rc == 0
+                  - server.rc | default(-1) == 0
+                  - "'shutdown signal received; draining connections' in log.stdout"
+                fail_msg: >-
+                  Server exit {{ server.rc | default('unknown') }}.
+                  {{ stop.stderr | default('') }} {{ log.stdout }}
       always:
         - name: Remove the private server directory
           ansible.builtin.file:
             path: "{{ work.path }}"
             state: absent
+          when: job.ansible_job_id is not defined or server.finished | default(false) | bool
 
     - name: Require a valid measurement of the requested stream
       vars:
