@@ -75,7 +75,7 @@ with free RAM. `just prepare-rdma` raises the benchmark login's allowance
 to one eighth of guest RAM if lower. Check `ulimit -l` in a fresh SSH session
 (the value is in KiB).
 
-## Benchmark
+## Benchmark smoke test
 
 `just deploy-bench` builds locally. The x86-64 release binaries built on
 Ubuntu 24.04 work on the Ubuntu 26.04 x86-64 guests after `just prepare-rdma`;
@@ -83,15 +83,14 @@ the VMs do not need a Rust toolchain.
 
 ```sh
 just deploy-bench
-just bench run --mode rh2 --transport read-ring --runner ansible --save-logs
-just bench run --mode tcp
-just bench collect --profile smoke
+ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=rh2
+ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=stream-echo
 ```
 
-For [hardware-sized sweeps](../README.md#hardware-sized-benchmark-collection),
-preview `just bench collect --dry-run --vcpu 1 --profile full` (replace 1
-with your vCPU count). Each run creates a separate archive under `build/bench/`.
-Use `just bench report <directory>` to regenerate a report.
+For performance collections and reporting, use
+[net-bench](https://github.com/youyuanwu/net-bench). It accepts the same
+inventory via `ANSIBLE_INVENTORY` (use an absolute path). Deploy its pinned
+benchmark pairs from that checkout before comparing backends.
 
 For other targets, see the [E2E playbooks and local setup](../README.md).
 

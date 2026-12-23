@@ -1,9 +1,8 @@
 # Benchmark methodology
 
 How the benchmarks are run — the fd-limit fix, run parameters, reboot cadence, and
-`TCP_NODELAY` — shared by every scenario and environment. For new runs see
-the [local RXE runner](../../tests/benchv3/README.md#local-rxe-stream-comparison)
-or [two-host procedure](../benchv3/run-procedure.md). The original
+`TCP_NODELAY` — for the historical results here. For new local RXE and
+two-host runs see [net-bench](https://github.com/youyuanwu/net-bench). The original
 [message echo design](../archive/v1/design/EchoBenchmark.md) applies only to v1.
 
 ## The fd wall (fixed)
@@ -16,7 +15,7 @@ raise the soft limit to match — the connection counts in these docs are theref
 
 - **`tests/e2e/playbooks/setup_rdma_hw.yml`** writes
   `/etc/security/limits.d/99-rdma-bench.conf` (persistent soft+hard `nofile`).
-- **`tests/e2e/playbooks/bench_run.yml`** runs `ulimit -n "$(ulimit -Hn)"` before
+- The [original benchmark playbook](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/e2e/playbooks/bench_run.yml) ran `ulimit -n "$(ulimit -Hn)"` before
   launching the client and server (guaranteed at launch, independent of
   pam_limits on the non-interactive Ansible session).
 

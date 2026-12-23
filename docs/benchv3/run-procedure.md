@@ -1,6 +1,9 @@
 # Fixed-workload benchmark procedure
 
-Use the [benchmark CLI](../../tests/benchv3/README.md) with `--profile fixed`
+> Historical commands for the original runner, not the current checkout.
+> Use [net-bench](https://github.com/youyuanwu/net-bench) for new measurements.
+
+Use the [benchmark CLI](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/README.md) with `--profile fixed`
 to collect the [cross-host grid](scenario-matrix.md) and produce
 [Table A and Table B](results-template.md). This is not a peak search.
 
@@ -50,7 +53,7 @@ QEMU inventory. For Ansible diagnostics pass
 failed coordinate, use `just bench run` with its exact `--mode`,
 `--transport`, `--threads`, `--connections`, `--in-flight`, `--payload`,
 `--duration` and `--warmup`. Ansible also remains available directly via
-the [benchmark playbook](../../tests/e2e/playbooks/bench_run.yml).
+the [benchmark playbook](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/e2e/playbooks/bench_run.yml).
 
 ## Reboot cadence
 

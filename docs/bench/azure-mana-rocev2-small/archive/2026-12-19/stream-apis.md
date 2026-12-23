@@ -256,7 +256,7 @@ just BENCH_OUT="$PWD/build/stream-apis-a3fee21" bench-collect profile=smoke api_
 ```
 
 After the collector stopped at the first failure, a local driver ran the
-remaining points individually through the same [playbook](../../../../../tests/e2e/playbooks/bench_run.yml).
+remaining points individually through the same [playbook](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/e2e/playbooks/bench_run.yml).
 The client VM was restarted before deployment to recover SSH. Both VMs
 were restarted between SEND/RECV and ring tests for the isolation probe.
 The control used the same v3 points on both peers. No failed measurement
@@ -335,7 +335,7 @@ window of seven on both endpoints. Matching application load does not imply
 identical hardware queue sizes: v3 SEND/RECV used the default 16-entry QP
 queues with the v1 buffer counts.
 
-The [runner](../../../../../tests/e2e/playbooks/bench_run.yml) checked server exit
+The [runner](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/e2e/playbooks/bench_run.yml) checked server exit
 before publishing client JSON. No reboots or adaptive pruning were used.
 Each configuration had three attempts, counting timeouts. These short,
 sequential runs characterize this load only.

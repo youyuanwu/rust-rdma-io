@@ -13,7 +13,7 @@ exchanges passed before measurement.
 ## Method
 
 The run lasted **2 h 45 min 33 s** (19:44:32–22:30:05 UTC). The local
-controller used the [collector](../../../../tests/benchv3/README.md) with
+controller used the [collector](https://github.com/youyuanwu/rust-rdma-io/blob/475d8125dc53da5e8d70cd61ce18a1eb10ab9aaf/tests/benchv3/README.md) with
 the following base plan. This preview **does not apply the exclusions below**:
 
 ```sh

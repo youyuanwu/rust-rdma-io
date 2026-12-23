@@ -2,8 +2,8 @@
 
 Use `--mode stream-echo` with `send-recv`, `read-ring` or `credit-ring` for
 [v3 RDMA streams](../../../tests/e2e/README.md#v3-stream-benchmarks).
-The [regular two-host sweep](../../../tests/e2e/README.md#hardware-sized-benchmark-collection)
-compares native shared FD and [rsocket](../../design/rsocket/README.md)
+The [historical two-host sweep](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/README.md#collections)
+compared native shared FD and [rsocket](../../design/rsocket/README.md)
 blocking against busy-poll on each transport. Use `--mode echo --transport tcp`
 for the single kernel baseline. All paths echo bytes without TLS, gRPC or HTTP framing.
 
@@ -23,8 +23,7 @@ Do not combine those measurements with current results. `echo-busy` and
   [../methodology.md](../methodology.md) · [../metrics.md](../metrics.md)
 - **Design:** [v3 streams](../../design/rdma-transport-comparison.md) and
   [historical v1 echo](../../archive/v1/design/EchoBenchmark.md).
-- **How to run:** [local RXE](../../../tests/benchv3/README.md#local-rxe-stream-comparison)
-  or [two-host benchmarks](../../../tests/e2e/README.md#v3-stream-benchmarks).
+- **How to run:** [net-bench](https://github.com/youyuanwu/net-bench) for local RXE or two hosts.
 - **Measured results:** [local RXE](../local-rxe-streams.md) and
   [Azure MANA](../azure-mana-rocev2-small/README.md).
 - **Other scenarios**: [gRPC](grpc.md) · [HTTP/1.1](h1.md)

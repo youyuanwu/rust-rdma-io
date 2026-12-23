@@ -21,7 +21,7 @@ HTTP-2 layer — see
 
 - **Strategy / methodology / metrics**: [../strategy.md](../strategy.md) ·
   [../methodology.md](../methodology.md) · [../metrics.md](../metrics.md)
-- **How to run:** [v3 stream benchmarks](../../../tests/e2e/README.md#v3-stream-benchmarks)
-  and [fixed-workload grid](../../benchv3/run-procedure.md).
+- **How to run:** [net-bench](https://github.com/youyuanwu/net-bench) or
+  [endpoint smoke tests](../../../tests/e2e/README.md#benchmark-smoke-tests).
 - **Measured results:** [Azure MANA](../azure-mana-rocev2-small/README.md).
 - **Other scenarios**: [echo](echo.md) · [HTTP/1.1](h1.md)

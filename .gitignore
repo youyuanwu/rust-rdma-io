@@ -2,3 +2,5 @@ target
 build
 .paw
 .vscode
+/tests/benchv3/results/
+/tests/benchv3/**/__pycache__/

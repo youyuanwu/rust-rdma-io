@@ -1,6 +1,6 @@
 # v3 stream performance roadmap
 
-[v3 design](README.md) | [Choose a transport](../rdma-transport-comparison.md) | [RXE measurements](../../bench/local-rxe-streams.md) | [Run benchmarks](../../../tests/benchv3/README.md)
+[v3 design](README.md) | [Choose a transport](../rdma-transport-comparison.md) | [RXE measurements](../../bench/local-rxe-streams.md) | [Run benchmarks](https://github.com/youyuanwu/net-bench)
 
 **Baseline: [#109](https://github.com/youyuanwu/rust-rdma-io/pull/109), `31c5a4f` (2026-12-21).**
 Track performance work here. Put full measurements, commands and environment
@@ -97,13 +97,14 @@ parked writer without relying on more application traffic or polling.
    actual queue settings. Keep one pinned Tokio worker per endpoint for
    local comparisons. Treat `current_thread` and multi-worker runs separately.
 2. Compare a clean baseline and candidate under identical loads. Start with
-   the [local runner](../../../tests/benchv3/README.md#local-rxe-stream-comparison):
+   [net-bench](https://github.com/youyuanwu/net-bench). Check out the
+   revision under test in its `rdma-io` submodule before each collection:
 
    ```sh
-   just bench run --local --device rxe0 --transport read-ring --completion-mode shared-fd --connections 1,4,16 --in-flight 4 --payload 64,1024 --repeats 3 --warmup 1 --duration 3
+   just bench collect --local --device rxe0 --flavor rdma-shared-fd --connections 1,4,16 --in-flight 4 --payload 64,1024 --repeats 3 --warmup 1 --duration 3
    ```
 
-   Repeat the same command on the candidate with `baseline=<baseline-directory>`.
+   Repeat the command on the candidate and compare the two archives.
    Check depth one and 8 KiB separately. Use explicit `fd` and `busy-poll`
    controls when testing scheduling. For implementation-only comparisons
    pin `ring_max_msg` and `ring_queue_depth` if defaults changed.
@@ -119,7 +120,7 @@ parked writer without relying on more application traffic or polling.
    [DMA retirement rules](teardown.md#what-proves-local-completion).
    Inline source reuse does not retire a WR. Exercise [cancellation, flush,
    wrap and teardown tests](README.md#validation) before benchmarking.
-5. Confirm changes that depend on hardware behavior with the [two-host
-   grid](../../benchv3/README.md), including application workloads where
+5. Confirm changes that depend on hardware behavior with a two-host
+   collection, including application workloads where
    relevant. Record regressions as well as gains, link the evidence here,
    and move the item to the shipped or not-adopted section.

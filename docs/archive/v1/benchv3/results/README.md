@@ -1,9 +1,9 @@
 # V1 transport results on the bench v3 grid
 
 **Archived July 2026 measurements.** The grid predates the `rdma_io::v3`
-API. For new runs see the [current benchmark framework](../../../../benchv3/README.md).
+API. For new runs see [net-bench](https://github.com/youyuanwu/net-bench).
 
-Real bench v3 numbers collected with the in-repo [`tests/benchv3/`](../../../../../tests/benchv3) runner +
+Real bench v3 numbers collected with the original [`tests/benchv3/`](https://github.com/youyuanwu/rust-rdma-io/tree/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3) runner +
 report generator, on a two-VM Azure RoCEv2 setup. Each file below is generated verbatim by
 `report.py --all` (one file per scenario × payload) and lightly annotated; the table shapes and
 metric definitions are fixed by the [scenario matrix](../../../../benchv3/scenario-matrix.md) and

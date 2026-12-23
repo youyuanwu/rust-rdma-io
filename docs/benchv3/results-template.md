@@ -177,7 +177,7 @@ Every table cell traces back to one client-side JSON result. To re-run a cell, r
 fixed axes + commit and re-issue the matching command per the [run-procedure](run-procedure.md),
 pinned to the recorded `git commit`.
 
-The [CLI](../../tests/benchv3/README.md) assigns each run a new directory.
+The [original CLI](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/README.md) assigns each run a new directory.
 Find the coordinate in `plan.json` and look up its zero-based point index
 and one-based repeat in `results/` or `summary.csv`. The fixed profile
 records one measurement per coordinate.

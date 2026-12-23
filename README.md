@@ -171,7 +171,7 @@ RUST_TEST_THREADS=1 cargo test -p rdma-io-tests -- --nocapture
 | [Completion modes](docs/design/rdma-io-v3/completion-modes.md) | Dedicated FD, shared CQ sizing and busy polling |
 | [Performance roadmap](docs/design/rdma-io-v3/performance.md) | Shipped optimizations, measured trade-offs and next experiments |
 | [Benchmark results](docs/bench/README.md) | Local RXE and Azure MANA measurements |
-| [Run benchmarks](tests/benchv3/README.md) | Local comparisons and the [fixed-workload grid](docs/benchv3/README.md) |
+| [Run benchmarks](https://github.com/youyuanwu/net-bench) | Standalone collection and reporting; [endpoint smoke tests](tests/e2e/README.md#benchmark-smoke-tests) remain here |
 | [Validation](docs/design/rdma-io-v3/README.md#validation) | Unit and provider-dependent integration tests |
 
 ### Background and archive

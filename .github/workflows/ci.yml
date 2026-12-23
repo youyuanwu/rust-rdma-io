@@ -248,11 +248,11 @@ jobs:
           chmod +x target/release/rdma-bench-server target/release/rdma-bench-client
           sg libvirt -c "./tests/e2e/run_tests.sh playbooks/deploy_bench.yml"
 
-      - name: Run benchmark (rh2)
-        run: sg libvirt -c "cd tests/e2e && python3 ../benchv3/cli.py run --runner ansible --mode rh2"
+      - name: Run v3 gRPC smoke test
+        run: sg libvirt -c "./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=rh2"
 
       - name: Run v3 stream echo smoke test
-        run: sg libvirt -c "cd tests/e2e && python3 ../benchv3/cli.py run --runner ansible --mode stream-echo"
+        run: sg libvirt -c "./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=stream-echo"
 
       - name: Destroy VMs
         if: always()

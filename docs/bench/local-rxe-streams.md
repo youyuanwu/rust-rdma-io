@@ -1,6 +1,6 @@
 # Local RXE: stream performance and CPU cost
 
-[Performance roadmap](../design/rdma-io-v3/performance.md) | [Run locally](../../tests/benchv3/README.md#local-rxe-stream-comparison) | [Earlier v1 vs v3 results](#results)
+[Performance roadmap](../design/rdma-io-v3/performance.md) | [Run locally](https://github.com/youyuanwu/net-bench) | [Earlier v1 vs v3 results](#results)
 
 ## rsocket blocking handoffs
 
@@ -529,7 +529,7 @@ requests in flight, not QP depth. SEND/RECV used 64 KiB slots. Rings used
 1,500-byte messages, a read-ring pipeline of `max(16, 2 * depth)` or a
 credit window of seven.
 
-The [local runner](../../tests/benchv3/README.md#local-rxe-stream-comparison)
+The [local runner](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/README.md#local-rxe-stream-comparison)
 reversed API order on alternate repeats. Each cell is the median of three
 runs with 2 s warmup and 5 s measurement. Paired cells are **v1 / v3**.
 CPU is client user plus system time per completed request, including the
@@ -670,7 +670,7 @@ changing ownership, cancellation or result accounting.
 
 ### When to recheck the completion queues
 
-Two independent experiments used the [local runner's](../../tests/benchv3/local.py)
+Two independent experiments used the [local runner's](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/local.py)
 v3 read-ring workload on CPUs 4 and 6. Each compared an unmodified release
 build, an instrumented control and two variants. Four repeats per depth
 rotated the order of the four builds/settings, with 1 s warmup and 3 s
@@ -988,8 +988,8 @@ Shared FD used less CPU in all 16 multi-connection pairs. At 16 × 1,
 p99 improved but median per-run maxima rose from 0.91 to 5.56 ms for
 SEND/RECV and 0.70 to 4.63 ms for read-ring. No request errors or RXE
 retries occurred. Dedicated FD was the benchmark default at that revision.
-The [current CLI](../../tests/benchv3/README.md#local-rxe-stream-comparison)
-defaults to shared FD and supports explicit `fd` and `shared-fd` runs.
+The [later CLI](https://github.com/youyuanwu/rust-rdma-io/blob/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/benchv3/README.md#local-rxe-stream-comparison)
+defaulted to shared FD and supported explicit `fd` and `shared-fd` runs.
 
 ## Managed connection drivers
 

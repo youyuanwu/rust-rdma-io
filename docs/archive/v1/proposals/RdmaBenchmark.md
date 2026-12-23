@@ -2,7 +2,7 @@
 
 gRPC benchmark binary pair for cross-node performance testing over RDMA.
 
-**Archived v1 proposal.** See the [current benchmark guide](../../../../tests/benchv3/README.md).
+**Archived v1 proposal.** See the [current benchmark guide](https://github.com/youyuanwu/net-bench).
 
 **Status:** Phase 1 implemented (TLS mode). See `tests/rdma-io-bench/`.
 
