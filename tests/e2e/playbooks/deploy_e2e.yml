@@ -1,0 +1,54 @@
+---
+- name: Deploy the cross-VM stream test
+  hosts: vm1:vm2
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Create a private test directory
+      ansible.builtin.file:
+        path: ~/rdma-e2e
+        state: directory
+        mode: '0700'
+
+    - name: Install the release test executable
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../../target/release/examples/rdma-e2e"
+        dest: ~/rdma-e2e/rdma-e2e
+        mode: '0700'
+
+    - name: Generate the test certificate and keep its key on the server
+      ansible.builtin.command:
+        chdir: ~/rdma-e2e
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -newkey
+          - rsa:2048
+          - -nodes
+          - -days
+          - '1'
+          - -keyout
+          - key.pem
+          - -out
+          - cert.pem
+          - -subj
+          - /CN=rdma-e2e
+          - -addext
+          - subjectAltName=DNS:rdma-e2e
+          - -addext
+          - basicConstraints=critical,CA:FALSE
+      when: inventory_hostname == 'vm1'
+
+    - name: Read only the public certificate
+      ansible.builtin.slurp:
+        src: ~/rdma-e2e/cert.pem
+      register: certificate
+      when: inventory_hostname == 'vm1'
+
+    - name: Trust the server certificate on the client
+      ansible.builtin.copy:
+        content: "{{ hostvars['vm1'].certificate.content | b64decode }}"
+        dest: ~/rdma-e2e/cert.pem
+        mode: '0600'
+      when: inventory_hostname == 'vm2'

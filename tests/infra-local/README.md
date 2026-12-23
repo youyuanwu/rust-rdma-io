@@ -56,9 +56,7 @@ just build-rxe
 ```
 
 Software emulation (`--no-kvm`) uses a Haswell CPU model with AVX support.
-Native crypto dependencies in the CI benchmark binaries can require AVX;
-older models such as Nehalem cause an illegal-instruction crash during H3
-server startup. KVM continues to use host-passthrough.
+KVM uses host-passthrough.
 
 ## Connecting to VMs
 
@@ -91,4 +89,4 @@ TF_VAR_vm_memory_mb=4096 TF_VAR_vm_vcpus=4 ./tests/infra-local/scripts/start-vm.
 ## Design Documents
 
 - [QEMU Test Infrastructure](../../docs/design/Internal/QemuTestInfra.md)
-- [RDMA benchmark endpoint smoke tests](../e2e/README.md#benchmark-smoke-tests)
+- [Cross-VM RDMA stream tests](../e2e/README.md#cross-vm-stream-tests)

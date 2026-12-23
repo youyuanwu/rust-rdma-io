@@ -1,0 +1,85 @@
+---
+- name: Require both hosts and a supported stream test
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Check inventory and mode before starting either endpoint
+      ansible.builtin.assert:
+        that:
+          - "'vm1' in groups['vms'] and 'vm2' in groups['vms']"
+          - stream_mode in ['grpc', 'echo']
+
+- name: Verify one SharedFd SEND/RECV connection across hosts
+  hosts: vm1
+  gather_facts: false
+  vars:
+    address: "{{ hostvars['vm1'].rdma_ip | default(hostvars['vm1'].ansible_host) }}:50051"
+  tasks:
+    - name: Allocate a private server log
+      ansible.builtin.tempfile:
+        state: file
+      register: log
+
+    - name: Run both endpoints and wait for natural shutdown
+      block:
+        - name: Start a bounded single-connection server
+          ansible.builtin.shell:
+            chdir: ~/rdma-e2e
+            cmd: >-
+              exec timeout -k 5 46 ./rdma-e2e server {{ stream_mode | quote }}
+              {{ address | quote }} > {{ log.path | quote }} 2>&1
+          async: 65
+          poll: 0
+          register: job
+
+        - name: Wait for readiness and verify the client
+          block:
+            - name: Wait for the listener without consuming its connection
+              ansible.builtin.wait_for:
+                path: "{{ log.path }}"
+                search_regex: "listening {{ stream_mode }} {{ address | regex_escape }}"
+                timeout: 20
+
+            - name: Verify responses and client shutdown
+              delegate_to: vm2
+              timeout: 60
+              ansible.builtin.command:
+                chdir: ~/rdma-e2e
+                argv: [timeout, -k, '5', '46', ./rdma-e2e, client, "{{ stream_mode }}", "{{ address }}"]
+              changed_when: false
+              register: client
+              failed_when: client.rc != 0 or client.stdout != 'passed client ' ~ stream_mode
+          always:
+            - name: Wait for the server to exit even if the client failed
+              ansible.builtin.async_status:
+                jid: "{{ job.ansible_job_id }}"
+              register: server
+              until: server.finished | default(false) | bool
+              retries: 55
+              delay: 1
+              failed_when: false
+
+            - name: Read server diagnostics
+              ansible.builtin.command:
+                argv: [cat, "{{ log.path }}"]
+              changed_when: false
+              register: output
+
+            - name: Require successful server and driver shutdown
+              ansible.builtin.assert:
+                that:
+                  - server.rc | default(-1) == 0
+                  - "('passed server ' ~ stream_mode) in output.stdout_lines"
+                fail_msg: "Server exit {{ server.rc | default('unknown') }}: {{ output.stdout }}"
+      always:
+        - name: Remove the completed job record
+          ansible.builtin.async_status:
+            jid: "{{ job.ansible_job_id }}"
+            mode: cleanup
+          when: server.finished | default(false) | bool
+
+        - name: Remove the log only after the server has stopped
+          ansible.builtin.file:
+            path: "{{ log.path }}"
+            state: absent
+          when: job.ansible_job_id is not defined or server.finished | default(false) | bool

@@ -47,7 +47,7 @@ back up any data and recreate the VMs, retaining the NICs and public IPs.
 Detached OS disks remain billable. Reapply the template's NIC settings and
 verify `enableGuestRdma` is `true` on both NICs: an active link in the guest
 alone does not confirm cross-VM RDMA. Verify the new SSH host keys before
-reconnecting, then rerun `just prepare-rdma` and `just deploy-bench`.
+reconnecting, then rerun `just prepare-rdma` and `just deploy-e2e`.
 
 ## Connect and test
 
@@ -75,16 +75,16 @@ with free RAM. `just prepare-rdma` raises the benchmark login's allowance
 to one eighth of guest RAM if lower. Check `ulimit -l` in a fresh SSH session
 (the value is in KiB).
 
-## Benchmark smoke test
+## Cross-VM stream tests
 
-`just deploy-bench` builds locally. The x86-64 release binaries built on
+`just deploy-e2e` builds locally. The x86-64 release tests built on
 Ubuntu 24.04 work on the Ubuntu 26.04 x86-64 guests after `just prepare-rdma`;
 the VMs do not need a Rust toolchain.
 
 ```sh
-just deploy-bench
-ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=rh2
-ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/bench_smoke.yml -e bench_mode=stream-echo
+just deploy-e2e
+ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/stream_smoke.yml -e stream_mode=grpc
+ANSIBLE_INVENTORY=build/inventory.json ./tests/e2e/run_tests.sh playbooks/stream_smoke.yml -e stream_mode=echo
 ```
 
 For performance collections and reporting, use
