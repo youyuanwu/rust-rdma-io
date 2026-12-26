@@ -19,6 +19,12 @@ token layout identifies the offset-only doorbell format. The
 [shutdown controls](stream-shutdown.md#ring-finish-barrier) add no work
 requests during ordinary data transfer.
 
+Both streams use [ordered completion lanes](operation-ownership.md#ordered-completion-lanes)
+for WRITEs and notification RECVs. The send lane holds `send_pipeline`
+or `send_window` entries; the receive lane holds `D` notifications, not
+the token. At defaults these are 43/44 for read-ring and 32/66 for
+credit-ring. These are result slots, not additional QP or CQ reservations.
+
 **The [read-ring fast path](#read-ring-fast-path) is fixed for performance.**
 The rewrite changes ownership and completion handling, not the transfer
 direction, flow-control algorithm or pipelining. Solve memory safety within
@@ -61,7 +67,7 @@ The third is a memory-safety obligation even if both queues are empty.
 1. Use a dedicated RC QP and PD. On each prepared QP, post an explicit
    token RECV **first**, then `D` explicit notification RECVs, all before
    connect/accept. This closes the interval in which a fast peer could
-   write immediately after receiving our token. Keep tickets in post order.
+   write immediately after receiving our token. Keep notification keys in post order.
    Managed message pools do not accept remote-write notifications.
 2. Check [effective QP limits](resources.md#capabilities-and-admission)
    before publication. Require immediate data on this connection and one
@@ -82,7 +88,7 @@ The third is a memory-safety obligation even if both queues are empty.
    (minimum one byte for credit ring, two for read ring), four-byte control alignment, disjoint
    address ranges and distinct keys.
    The read ring requires matching native byte order. Retain early
-   notification tickets but do not interpret them before setup succeeds.
+   notification results but do not interpret them before setup succeeds.
 
 Tokens advertise **bytes**, not a receive depth. For the first version use
 matching out-of-band limits per direction. For credit ring, `W_ab` is the
@@ -148,7 +154,7 @@ including padding.
 
 ## Receive ownership
 
-Process explicit RECV tickets in order. A `RemoteWrite` must have the
+Process explicit RECV results in order. A `RemoteWrite` must have the
 expected 32-bit offset in the immediate word, a completion length of at most 65,535,
 and a checked, nonoverlapping range within the local ring. Padding is
 valid only at a nonzero tail and skips a suffix of at most 65,535 bytes. Only credit
@@ -304,8 +310,8 @@ Polling only `read` and `write` is insufficient when both applications
 stop polling reads under write pressure.
 
 - The writer posts payloads and padding. Transfer **already submitted**
-  tickets to bounded protocol state, not unposted operations to a worker.
-  Reserve room for each ticket before posting. Progress collects tickets,
+  keys to bounded protocol state, not unposted operations to a worker.
+  Reserve room for each key before posting. Progress collects results,
   records failures and wakes writers and flush waiters.
 - Progress owns notification reposts, credit SENDs and control completions.
   The [read-ring writer](../../../rdma-io/src/v3/stream/read.rs) posts a

@@ -52,8 +52,8 @@ on the current baseline.
 
 ### Larger changes require a design first
 
-- **Stream completions:** compare preallocated, generation-checked slots and
-  batched result delivery with the [generic ticket lifecycle](operation-ownership.md).
+- **Stream completions:** the rings now use [preallocated result lanes](operation-ownership.md#ordered-completion-lanes)
+  with existing generation-checked routing. Test batched result delivery separately.
   Separately test combining protocol progress with completion dispatch.
   Both are proposals, not a reason to expose driver internals to streams or
   to remove the general-purpose operation API.

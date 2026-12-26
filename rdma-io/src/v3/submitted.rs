@@ -48,15 +48,7 @@ impl<Op: Operation> Complete for OpCell<Op> {
                 return Err(Error::ConnectionFault("duplicate operation completion"));
             };
             let waker = waker.take();
-            let result = if wc.is_success() {
-                Ok(wc)
-            } else {
-                Err(Error::WorkCompletion {
-                    status: wc.status_raw(),
-                    vendor_err: wc.vendor_err(),
-                })
-            };
-            state.completion = Completion::Ready(Terminal(result));
+            state.completion = Completion::Ready(Terminal::from_wc(wc));
             waker
         };
         if let Some(waker) = waker {

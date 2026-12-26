@@ -210,7 +210,7 @@ impl ReadRingStream {
         };
         let send_ring = RegisteredBufRanges::new(qp.pd(), remote.capacity())?;
         let notifications = Notifications::new(&qp, receives, role, remote_control, token);
-        let shared = Shared::new(qp, grant, control, false, tx, rx, config.send_pipeline);
+        let shared = Shared::new(qp, grant, control, false, tx, rx, config.send_pipeline)?;
         let stream = Self {
             shared: shared.clone(),
             remote,

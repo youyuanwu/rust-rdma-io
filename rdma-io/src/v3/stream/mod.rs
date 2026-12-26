@@ -1,4 +1,4 @@
-//! Byte streams built on the public v3 operation API.
+//! Byte streams built on v3 operations and connection-owned progress.
 
 mod credit;
 mod lifecycle;

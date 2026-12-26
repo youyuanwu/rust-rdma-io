@@ -180,7 +180,7 @@ impl CreditRingStream {
         let (remote, remote_control) = decode_credit_token(token.as_slice())?;
         let tx = CreditWindow::new(remote.capacity(), config.send_window)?;
         let notifications = Notifications::new(&qp, receives, role, remote_control, token);
-        let shared = Shared::new(qp, grant, control, true, tx, rx, config.send_window);
+        let shared = Shared::new(qp, grant, control, true, tx, rx, config.send_window)?;
         let stream = Self {
             shared: shared.clone(),
             remote,

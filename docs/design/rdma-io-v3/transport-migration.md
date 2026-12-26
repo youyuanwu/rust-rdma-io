@@ -223,7 +223,10 @@ message. The next data starts at offset zero.
 
 The [ring stream design](ring-streams.md) specifies setup, flow control,
 ownership and release requirements for both rings.
-The transport library uses the same public v3 API as a direct RDMA caller.
+The transport library uses the same operations as a direct RDMA caller.
+For ring WRITEs and notification RECVs, an internal QP adapter returns
+[ordered keys](operation-ownership.md#ordered-completion-lanes) instead of
+independent futures.
 The driver owns submission capacity, WR IDs, CQ dispatch and DMA lifetimes.
 It delivers a receive event but does not know whether its immediate value
 means a credit, a doorbell or padding. The transport interprets that event
@@ -253,8 +256,8 @@ is independent of the caller-spawned RDMA driver.
 - Exercise all three concrete streams through the same generic I/O tests.
   Check partial reads, writes larger than one transfer and ordered delivery
   across transfer boundaries with both the futures and Tokio traits.
-- Implement each protocol using only public v3 operations, buffers and
-  connection APIs. No transport may poll a hardware CQ or inspect private
+- Use v3 operations, buffers and QP submission for every protocol.
+  No transport may poll a hardware CQ or inspect private
   driver state.
 - Check encoding and decoding against fixed wire fixtures independent of
   the new encoder. Cover both tokens, immediate words, padding, credit
