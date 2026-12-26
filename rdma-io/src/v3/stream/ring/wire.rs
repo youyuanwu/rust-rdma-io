@@ -2,7 +2,7 @@ use crate::v3::{RemoteAccess, RemoteRegion};
 use crate::{Error, Result};
 
 pub(super) fn check_capacity(capacity: usize, gap: usize) -> Result<()> {
-    if capacity <= gap || capacity > 1 << 16 {
+    if capacity <= gap || capacity > super::MAX_RING_CAPACITY {
         return Err(Error::InvalidArg("invalid ring capacity".into()));
     }
     Ok(())
@@ -17,8 +17,8 @@ pub(super) fn check_credit_window(capacity: usize, window: usize) -> Result<()> 
 }
 
 pub const TOKEN_SIZE: usize = 32;
-const CREDIT_TAG: u8 = 3;
-const READ_TAG: u8 = 4;
+const CREDIT_TAG: u8 = 5;
+const READ_TAG: u8 = 6;
 
 fn check_grants(tag: u8, ring: RemoteRegion, control: RemoteRegion) -> Result<()> {
     check_capacity(ring.capacity(), usize::from(tag == READ_TAG))?;
@@ -107,9 +107,9 @@ impl RingWrite {
         self.len
     }
 
-    /// Raw verbs bits; do not byte-swap this value.
+    /// Raw byte offset. The remote WRITE completion supplies the byte count.
     pub fn immediate(self) -> u32 {
-        ((self.offset as u32) << 16) | self.len as u32
+        self.offset as u32
     }
 
     pub(super) fn span(self, capacity: usize) -> usize {

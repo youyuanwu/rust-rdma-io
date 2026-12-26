@@ -125,8 +125,8 @@ deadline. Use the caller's runtime to bound the wait for the peer token.
 A terminal connection event interrupts token exchange even if a SEND or
 RECV completion cannot be delivered.
 A timeout around `accept` also includes idle listener time.
-The default ring is 65,536 bytes with a [4,096-byte outbound WRITE limit](ring-streams.md#credit-ring-write-size-and-coalescing)
-and four records in each direction. Match each `send_window` to the peer's
+The default ring is 131,072 bytes with a [4,096-byte outbound WRITE limit](ring-streams.md#credit-ring-write-size-and-coalescing)
+and 32 records in each direction. Match each `send_window` to the peer's
 `recv_window`. Capacities may differ; writes use the peer's token.
 The [notification budgets](ring-streams.md#setup-and-receive-budgets)
 must fit before connecting. Unsupported configurations never switch protocols.
@@ -148,7 +148,7 @@ application reads must eventually return byte and record capacity.
 [`ReadRingStream`](../../../rdma-io/src/v3/stream/read.rs) has the same
 connect/accept, caller timeout and shutdown pattern as the credit ring.
 Use `ReadRingConfig` and drive the returned `ReadRingDriver` separately
-from the RDMA driver and application reads. The default ring holds 65,536
+from the RDMA driver and application reads. The default ring holds 131,072
 bytes, with a [4,096-byte outbound WRITE limit](ring-streams.md#read-ring-write-size),
 a one-byte gap and a 128-byte reserve. Match `send_pipeline` to the peer's
 `recv_pipeline` (default 43, minimum three). Pipeline depths are independent
@@ -170,7 +170,7 @@ samples of the finish word at shutdown.
 
 Both peers must upgrade together. All three streams implement
 [directional shutdown](stream-shutdown.md). There is no
-version negotiation or fallback to the old credit (1) or read (2) formats.
+version negotiation or fallback to the old credit (1, 3) or read (2, 4) formats.
 
 **Send/Recv** uses plain RC SENDs without a transport header or setup
 token. All nonempty messages before FIN are data, including `0x02`.
@@ -184,7 +184,7 @@ Multi-byte token fields are little-endian. Byte ranges are half-open.
 
 | Bytes | Field |
 |---|---|
-| `0..4` | Credit ring `03 00 00 00`; read ring `04 00 00 00` |
+| `0..4` | Credit ring `05 00 00 00`; read ring `06 00 00 00` |
 | `4..12` | Ring address |
 | `12..16` | Ring capacity in bytes |
 | `16..20` | Ring rkey |
@@ -205,8 +205,9 @@ exchanges DRAINED (`0x02`) after both FINs and completion of earlier credit
 SENDs. These markers consume notification slots, not data bytes or credits.
 
 Ring data uses `WRITE_WITH_IMM` into the advertised ring. The immediate
-word is `(offset << 16) | length`, with two 16-bit byte quantities. Preserve
-the raw verbs immediate bits, without an extra byte swap. A zero-length
+word is the 32-bit byte offset, without an extra byte swap. The receiver
+gets the length from the WRITE completion, not the immediate word.
+Data records are still limited to 65,535 bytes. A zero-length
 write marks wrap padding at the current offset, not an empty application
 message. The next data starts at offset zero.
 

@@ -133,7 +133,7 @@ fn live_rxe_ring_copy_and_concurrent_overwrites() {
     let notification = submitter.try_post(op::Recv::new(slot)).unwrap();
     let src = RegisteredBuf::register(&pd, (0..LEN).map(|n| n as u8).collect()).unwrap();
     let write = submitter
-        .try_post(op::Write::with_imm(src, target, 0, LEN as u32))
+        .try_post(op::Write::with_imm(src, target, 0, 0))
         .unwrap();
     complete(2);
     let (result, mut src) = write.now_or_never().unwrap();

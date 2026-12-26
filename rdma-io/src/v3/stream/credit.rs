@@ -35,11 +35,12 @@ pub struct CreditRingConfig {
 
 impl Default for CreditRingConfig {
     fn default() -> Self {
+        let window = super::DEFAULT_RING_CAPACITY / super::DEFAULT_RING_MAX_MESSAGE_SIZE;
         Self {
-            ring_capacity: 65536,
+            ring_capacity: super::DEFAULT_RING_CAPACITY,
             max_message_size: super::DEFAULT_RING_MAX_MESSAGE_SIZE,
-            send_window: 4,
-            recv_window: 4,
+            send_window: window,
+            recv_window: window,
         }
     }
 }
@@ -54,19 +55,16 @@ impl CreditRingConfig {
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or_else(|| Error::InvalidArg("credit-ring receive depth overflow".into()))?;
         let depths = QueueDepths::default();
-        if self.send_window >= depths.send as usize {
-            return Err(Error::InvalidArg(
-                "credit window exceeds send capacity".into(),
-            ));
-        }
+        // Reserve one additional send for returning credits to the peer.
         Ok(QueueDepths {
+            send: depths.send.max(self.send_window as u32 + 1),
             recv: recv as u32,
-            ..depths
         })
     }
 
     fn validate(self) -> Result<ReceiveRing> {
-        if !(1..=65535).contains(&self.max_message_size) || !(1..=65536).contains(&self.send_window)
+        if !(1..=65535).contains(&self.max_message_size)
+            || !(1..=super::ring::MAX_RING_CAPACITY).contains(&self.send_window)
         {
             return Err(Error::InvalidArg(
                 "invalid credit-ring configuration".into(),

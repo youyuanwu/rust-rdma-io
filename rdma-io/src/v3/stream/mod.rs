@@ -16,6 +16,9 @@ use crate::{Error, Result};
 use std::io::IoSlice;
 use std::sync::{Arc, Weak};
 
+/// Default receive ring and outbound payload storage per connection.
+pub const DEFAULT_RING_CAPACITY: usize = 128 * 1024;
+
 /// Default maximum payload per WRITE for both ring streams.
 pub const DEFAULT_RING_MAX_MESSAGE_SIZE: usize = 4096;
 

@@ -66,17 +66,18 @@ impl ReceiveRing {
             return Err(Error::ConnectionFault("expected a ring WRITE_WITH_IMM"));
         };
         let write = RingWrite {
-            offset: (imm >> 16) as usize,
-            len: (imm & 0xffff) as usize,
+            offset: imm as usize,
+            len,
         };
         if write.offset != (self.head + self.used) % self.capacity
-            || write.len != len
             || len > self.capacity - write.offset
             || (len == 0 && write.offset == 0)
         {
             return Err(Error::ConnectionFault("invalid ring doorbell"));
         }
         let span = write.span(self.capacity);
+        let record_span = u16::try_from(span)
+            .map_err(|_| Error::ConnectionFault("oversized ring data or padding"))?;
         if span > self.limit - self.used || self.records.len() == self.window {
             return Err(Error::ConnectionFault("ring receive window exceeded"));
         }
@@ -86,7 +87,7 @@ impl ReceiveRing {
             .ok_or(Error::ConnectionFault("ring sequence exhausted"))?;
         self.records.push_back(Record {
             remaining: write.len as u16,
-            span: u16::try_from(span).expect("bounded ring span"),
+            span: record_span,
             reposted: false,
         });
         self.used += span;

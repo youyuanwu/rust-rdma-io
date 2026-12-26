@@ -151,7 +151,7 @@ formats from the old grants; they are not a negotiation.
 
 | Bytes | Field |
 |---|---|
-| `0..4` | `03 00 00 00` for credit ring, `04 00 00 00` for read ring |
+| `0..4` | `05 00 00 00` for credit ring, `06 00 00 00` for read ring |
 | `4..12` | Data ring address |
 | `12..16` | Data ring capacity in bytes |
 | `16..20` | Data ring rkey |

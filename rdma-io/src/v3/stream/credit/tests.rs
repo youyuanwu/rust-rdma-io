@@ -90,7 +90,7 @@ async fn final_drain(race: Race) {
             ).unwrap();
             let qp = &peer.shared.qp;
             let src = RegisteredBuf::register(qp.pd(), b"last".to_vec()).unwrap();
-            qp.write_with_imm(src, peer.remote, 0, 4).await.0.unwrap();
+            qp.write_with_imm(src, peer.remote, 0, 0).await.0.unwrap();
             let mut first = [0];
             tokio::select! {
                 result = stream.read_exact(&mut first) => { result.unwrap(); }

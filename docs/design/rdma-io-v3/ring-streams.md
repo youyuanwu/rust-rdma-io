@@ -4,8 +4,8 @@
 
 **[Credit-ring](transport-migration.md#credit-ring-stream) and
 [read-ring](transport-migration.md#read-ring-stream) streams implemented on Linux.**
-The original streams were tested on RXE and MANA RoCE. The revised
-[setup tokens](transport-migration.md#wire-contract) have been tested on RXE.
+The original streams were tested on RXE and MANA RoCE. Upgrade both
+peers for the [new setup tokens and doorbells](transport-migration.md#wire-contract).
 The read ring needs one additional guarantee: a coherent, untorn
 four-byte head read concurrent with a CPU update. Both streams use the
 same [copy-out boundary](#receive-copy-boundary): remotely writable bytes
@@ -15,7 +15,7 @@ are never borrowed as Rust payloads, even inside the library.
 traits directly in `v3::stream`. They share [ring I/O](../../../rdma-io/src/v3/stream/ring_io.rs)
 and concrete range accounting, not a
 transport trait, dispatch enum or access to private driver state. The shared
-token layout leaves immediate words and head encoding unchanged. The
+token layout identifies the offset-only doorbell format. The
 [shutdown controls](stream-shutdown.md#ring-finish-barrier) add no work
 requests during ordinary data transfer.
 
@@ -78,8 +78,8 @@ The third is a memory-safety obligation even if both queues are empty.
    Both token operations race `qp.closed()` so a terminal fault cannot
    leave setup waiting for a quarantined operation to return its buffer.
 4. Require an ordinary SEND of the exact token size, expected version and
-   zero reserved bytes. Check address arithmetic, capacity `1..=65536`
-   (`2..=65536` for read ring), four-byte control alignment, disjoint
+   zero reserved bytes. Check address arithmetic, capacity up to 1 MiB
+   (minimum one byte for credit ring, two for read ring), four-byte control alignment, disjoint
    address ranges and distinct keys.
    The read ring requires matching native byte order. Retain early
    notification tickets but do not interpret them before setup succeeds.
@@ -99,8 +99,9 @@ general be detected by these tokens.
 | Read ring | `D_b >= M_ab + 1` (FIN) |
 
 Apply the same rule with A and B exchanged. `1 + D` must fit the local
-receive queue and operation budget. Four credits each way require eleven
-slots including the token; seven each way require seventeen. Use
+receive queue and operation budget. The default 32 credits each way require
+67 receives including the token. Reserve at least one send beyond the
+outbound window for credit updates (33 sends by default). Use
 `CreditRingConfig::queue_depths()` when reserving shared CQ capacity.
 
 **Why the sum:** A data notification occupies a B slot until B reposts it.
@@ -121,7 +122,7 @@ consumption independently, even when the rings have matching geometry.
 
 Maintain a FIFO of unreturned records `(sequence, offset, span, kind)`.
 Use the **peer's** capacity `C` and a tail initially zero. Data spans
-`1..=65535` bytes. Padding sends a zero-byte WRITE with length bits zero
+`1..=65535` bytes. Padding sends a zero-byte WRITE
 but occupies `C - tail` bytes in the FIFO. Each record consumes a peer
 notification receive. Compute byte and queue requirements before posting,
 including padding.
@@ -148,9 +149,9 @@ including padding.
 ## Receive ownership
 
 Process explicit RECV tickets in order. A `RemoteWrite` must have the
-expected offset, a completion length matching the immediate length,
+expected 32-bit offset in the immediate word, a completion length of at most 65,535,
 and a checked, nonoverlapping range within the local ring. Padding is
-valid only at a nonzero tail and skips the remaining suffix. Only credit
+valid only at a nonzero tail and skips a suffix of at most 65,535 bytes. Only credit
 ring accepts `Message { len: 0, imm: Some(count) }` after setup. Reject
 all other events, invalid advances and budget violations; stop admission
 and report a protocol error rather than skipping a hole in the stream.
@@ -233,7 +234,7 @@ covers a provisional post. Never use an uncompleted READ destination.
 
 `ReadRingConfig::max_message_size` defaults to 4,096 bytes. This is a
 per-WR limit, not an MTU. It lets one WRITE carry four coalesced 1 KiB
-echoes without changing the 64 KiB ring, 43-entry default pipelines or
+echoes without changing the 128 KiB ring, 43-entry default pipelines or
 head refresh rules. Set it to 1,500 to reproduce the previous limit.
 
 On local RXE (2026-12-21, `bb43408`, [private librdmacm 66.0](../rsocket/README.md#connection-scaling-and-blocking-overhead)),
@@ -260,9 +261,9 @@ results, not hardware predictions.
 ### Credit-ring WRITE size and coalescing
 
 Credit-ring also defaults to 4,096 bytes per WRITE. It allocates one
-registered send slot of that size per outbound credit: 16 KiB per endpoint
-with the default four-record window, up from 6,000 bytes. The receive ring
-remains 64 KiB. One read can copy several adjacent records, but each
+registered send slot of that size per outbound credit: 128 KiB per endpoint
+with the default 32-record window. The receive ring also defaults to
+128 KiB. One read can copy several adjacent records, but each
 completed, reposted record still returns one credit, not one per read.
 
 Using the same RXE setup, compare the old single-record reader at both
@@ -281,7 +282,7 @@ three repeats rotating the three configurations.
 
 Coalescing accounts for most of the benefit at 64 B and 1 KiB, while
 avoiding fragmentation dominates at 4 KiB. Busy 4 KiB p99 rose from
-2,905 to 4,363 us despite higher throughput. With the library's four-record
+2,905 to 4,363 us despite higher throughput. With the library's former four-record
 window, busy 1 KiB and 4 KiB throughput rose 13.1% and 98.0% respectively
 relative to the previous defaults.
 

@@ -9,24 +9,21 @@ fn credit(count: u32) -> RecvEvent {
     }
 }
 
-fn doorbell(imm: u32) -> RecvEvent {
-    RecvEvent::RemoteWrite {
-        len: (imm & 0xffff) as usize,
-        imm,
-    }
+fn doorbell(offset: u32, len: usize) -> RecvEvent {
+    RecvEvent::RemoteWrite { len, imm: offset }
 }
 
 #[test]
 fn setup_tokens_match_independent_wire_fixtures() {
     let ring =
-        RemoteRegion::new(0x0807060504030201, 0xddccbbaa, 65536, RemoteAccess::Write).unwrap();
+        RemoteRegion::new(0x0807060504030201, 0xddccbbaa, 131072, RemoteAccess::Write).unwrap();
     let control = RemoteRegion::new(0x1817161514131210, 0x44332211, 8, RemoteAccess::Read).unwrap();
     let credit = [
-        3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0x10, 0x12, 0x13,
+        5, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 2, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0x10, 0x12, 0x13,
         0x14, 0x15, 0x16, 0x17, 0x18, 0x11, 0x22, 0x33, 0x44,
     ];
     let mut read = credit;
-    read[0] = 4;
+    read[0] = 6;
     assert_eq!(encode_credit_token(ring, control).unwrap(), credit);
     assert_eq!(decode_credit_token(&credit).unwrap(), (ring, control));
     assert_eq!(encode_read_token(ring, control).unwrap(), read);
@@ -35,13 +32,13 @@ fn setup_tokens_match_independent_wire_fixtures() {
     assert!(decode_read_token(&credit).is_err());
     assert!(decode_credit_token(&credit[..20]).is_err());
     assert!(decode_read_token(&read[..31]).is_err());
-    for tag in [1, 2] {
+    for tag in [1, 2, 3, 4] {
         let mut old = credit;
         old[0] = tag;
         assert!(decode_credit_token(&old).is_err());
         assert!(decode_read_token(&old).is_err());
     }
-    for index in [1, 12, 20] {
+    for index in [1, 15, 20] {
         let mut malformed = read;
         malformed[index] += 1;
         assert!(decode_read_token(&malformed).is_err());
@@ -68,7 +65,7 @@ fn ring_tokens_require_two_read_only_words_and_preserve_the_read_ring_gap() {
     let mut token = encode_credit_token(ring, valid).unwrap();
     assert_eq!(decode_credit_token(&token).unwrap(), (ring, valid));
     assert!(encode_read_token(ring, valid).is_err());
-    token[0] = 4;
+    token[0] = 6;
     assert!(decode_read_token(&token).is_err());
     for invalid in [
         control(4, RemoteAccess::Read),
@@ -80,13 +77,14 @@ fn ring_tokens_require_two_read_only_words_and_preserve_the_read_ring_gap() {
 }
 
 #[test]
-fn maximal_credit_transfer_splits_at_the_wire_length_limit() {
+fn maximal_credit_transfer_splits_at_the_record_length_limit() {
     let mut tx = CreditWindow::new(65536, 2).unwrap();
     let mut rx = ReceiveRing::credit(65536, 2).unwrap();
-    for (requested, expected) in [(65536, 0x0000_ffff), (1, 0xffff_0001)] {
+    for (requested, offset, len) in [(65536, 0, 65535), (1, 65535, 1)] {
         tx.try_write(requested, |write| {
-            assert_eq!(write.immediate(), expected);
-            let id = rx.on_write(doorbell(expected))?;
+            assert_eq!(write.immediate(), offset);
+            assert_eq!(write.payload_len(), len);
+            let id = rx.on_write(doorbell(offset, len))?;
             rx.reposted(id)
         })
         .unwrap();
@@ -95,7 +93,68 @@ fn maximal_credit_transfer_splits_at_the_wire_length_limit() {
         tx.try_write(1, |_| unreachable!()),
         Err(Error::WouldBlock)
     ));
-    assert!(rx.on_write(doorbell(1)).is_err());
+    assert!(rx.on_write(doorbell(0, 1)).is_err());
+}
+
+#[test]
+fn default_rings_cross_64k_and_wrap_without_aliasing_offsets() {
+    use crate::v3::stream::{CreditRingConfig, ReadRingConfig};
+
+    let credit_config = CreditRingConfig::default();
+    let read_config = ReadRingConfig::default();
+    let mut credit_tx =
+        CreditWindow::new(credit_config.ring_capacity, credit_config.send_window).unwrap();
+    let mut read_tx = ReadWindow::new(
+        read_config.ring_capacity,
+        read_config.send_pipeline,
+        read_config.min_free_threshold,
+    )
+    .unwrap();
+    let mut credit_rx =
+        ReceiveRing::credit(credit_config.ring_capacity, credit_config.recv_window).unwrap();
+    let mut read_rx = ReceiveRing::read(read_config.ring_capacity).unwrap();
+    for i in 0..33 {
+        let offset = (i % 32) * 4096;
+        let deliver = |rx: &mut ReceiveRing, wr: RingWrite| {
+            assert_eq!((wr.immediate(), wr.payload_len()), (offset, 4096));
+            let id = rx.on_write(doorbell(wr.immediate(), wr.payload_len()))?;
+            rx.reposted(id)?;
+            assert!(rx.discard_record());
+            Ok(())
+        };
+        credit_tx
+            .try_write(credit_config.max_message_size, |wr| {
+                deliver(&mut credit_rx, wr)
+            })
+            .unwrap();
+        read_tx
+            .try_write(read_config.max_message_size, 0, |wr| {
+                deliver(&mut read_rx, wr)
+            })
+            .unwrap();
+        if read_tx.needs_head_read() {
+            read_tx.head_read_posted().unwrap();
+            read_tx.on_head(read_rx.head_bytes()).unwrap();
+        }
+        if i == 31 {
+            assert!(matches!(
+                credit_tx.try_write(1, |_| unreachable!()),
+                Err(Error::WouldBlock)
+            ));
+            credit_tx.on_credit(credit(credit_rx.credits())).unwrap();
+        }
+    }
+}
+
+#[test]
+fn large_ring_rejects_oversized_data_and_padding_before_copy() {
+    let mut rx = ReceiveRing::read(128 * 1024).unwrap();
+    assert!(rx.on_write(doorbell(0, 65536)).is_err());
+    rx.on_write(doorbell(0, 1)).unwrap();
+    assert!(rx.on_write(doorbell(1, 0)).is_err());
+    assert!(rx.on_write(doorbell(1, 65535)).is_ok());
+    assert!(rx.on_write(doorbell(0, 1)).is_err());
+    assert!(rx.on_write(doorbell(65536, 1)).is_ok());
 }
 
 #[test]
@@ -106,7 +165,7 @@ fn blocked_data_does_not_undo_or_resend_accepted_padding() {
     tx.on_credit(credit(1)).unwrap();
     let mut posts = Vec::new();
     let result = tx.try_write(6, |wr| {
-        posts.push(wr.immediate());
+        posts.push((wr.immediate(), wr.payload_len()));
         if wr.payload_len() == 0 {
             Ok(())
         } else {
@@ -116,11 +175,11 @@ fn blocked_data_does_not_undo_or_resend_accepted_padding() {
     assert!(matches!(result, Err(Error::WouldBlock)));
     // The caller cancelled its six-byte write. A new payload starts at zero.
     tx.try_write(2, |wr| {
-        posts.push(wr.immediate());
+        posts.push((wr.immediate(), wr.payload_len()));
         Ok(())
     })
     .unwrap();
-    assert_eq!(posts, [0x000c_0000, 6, 2]);
+    assert_eq!(posts, [(12, 0), (0, 6), (0, 2)]);
     assert!(matches!(
         tx.try_write(1, |_| unreachable!()),
         Err(Error::WouldBlock)
@@ -136,7 +195,7 @@ fn blocked_data_does_not_undo_or_resend_accepted_padding() {
     tx.on_credit(credit(4)).unwrap();
     tx.on_credit(credit(4)).unwrap();
     tx.try_write(1, |wr| {
-        assert_eq!(wr.immediate(), 0x0002_0001);
+        assert_eq!((wr.immediate(), wr.payload_len()), (2, 1));
         Ok(())
     })
     .unwrap();
@@ -145,9 +204,9 @@ fn blocked_data_does_not_undo_or_resend_accepted_padding() {
 #[test]
 fn read_ring_coalesces_partial_records_only_after_a_successful_copy() {
     let mut rx = ReceiveRing::read(16).unwrap();
-    let first = rx.on_write(doorbell(4)).unwrap();
-    for word in [0x0004_0004, 0x0008_0005] {
-        let id = rx.on_write(doorbell(word)).unwrap();
+    let first = rx.on_write(doorbell(0, 4)).unwrap();
+    for (offset, len) in [(4, 4), (8, 5)] {
+        let id = rx.on_write(doorbell(offset, len)).unwrap();
         rx.reposted(id).unwrap();
     }
     rx.read_prefix(2, |_, _| Ok(())).unwrap();
@@ -176,21 +235,21 @@ fn read_ring_coalesces_partial_records_only_after_a_successful_copy() {
 fn coalesced_copy_stops_at_padding_or_exact_wrap() {
     for last in [3, 4] {
         let mut rx = ReceiveRing::read(16).unwrap();
-        let first = rx.on_write(doorbell(8)).unwrap();
+        let first = rx.on_write(doorbell(0, 8)).unwrap();
         rx.reposted(first).unwrap();
         assert!(rx.discard_record());
-        for word in [0x0008_0004, 0x000c_0000 | last] {
-            let id = rx.on_write(doorbell(word)).unwrap();
+        for (offset, len) in [(8, 4), (12, last)] {
+            let id = rx.on_write(doorbell(offset, len)).unwrap();
             rx.reposted(id).unwrap();
         }
         if last == 3 {
-            let pad = rx.on_write(doorbell(0x000f_0000)).unwrap();
+            let pad = rx.on_write(doorbell(15, 0)).unwrap();
             rx.reposted(pad).unwrap();
         }
-        let wrapped = rx.on_write(doorbell(5)).unwrap();
+        let wrapped = rx.on_write(doorbell(0, 5)).unwrap();
         rx.reposted(wrapped).unwrap();
         rx.read_prefix(16, |offset, n| {
-            assert_eq!((offset, n), (8, 4 + last as usize));
+            assert_eq!((offset, n), (8, 4 + last));
             Ok(())
         })
         .unwrap();
@@ -210,7 +269,7 @@ fn read_batch_is_bounded_for_both_rings() {
         ReceiveRing::credit(32, 20).unwrap(),
     ] {
         for offset in 0..20 {
-            let id = rx.on_write(doorbell((offset << 16) | 1)).unwrap();
+            let id = rx.on_write(doorbell(offset, 1)).unwrap();
             rx.reposted(id).unwrap();
         }
         let n = rx
@@ -227,9 +286,9 @@ fn read_batch_is_bounded_for_both_rings() {
 #[test]
 fn coalesced_read_returns_only_complete_contiguous_credits() {
     let mut rx = ReceiveRing::credit(16, 3).unwrap();
-    let first = rx.on_write(doorbell(3)).unwrap();
-    let second = rx.on_write(doorbell(0x0003_0004)).unwrap();
-    let third = rx.on_write(doorbell(0x0007_0005)).unwrap();
+    let first = rx.on_write(doorbell(0, 3)).unwrap();
+    let second = rx.on_write(doorbell(3, 4)).unwrap();
+    let third = rx.on_write(doorbell(7, 5)).unwrap();
     rx.reposted(second).unwrap();
     rx.reposted(third).unwrap();
     rx.read_prefix(9, |offset, n| {
@@ -251,10 +310,10 @@ fn coalesced_read_returns_only_complete_contiguous_credits() {
 #[test]
 fn copy_out_waits_for_last_byte_and_contiguous_reposts() {
     let mut rx = ReceiveRing::credit(16, 4).unwrap();
-    let first = rx.on_write(doorbell(12)).unwrap();
-    let pad = rx.on_write(doorbell(0x000c_0000)).unwrap();
+    let first = rx.on_write(doorbell(0, 12)).unwrap();
+    let pad = rx.on_write(doorbell(12, 0)).unwrap();
     rx.reposted(pad).unwrap();
-    assert!(rx.on_write(doorbell(3)).is_err());
+    assert!(rx.on_write(doorbell(0, 3)).is_err());
     let mut dst = [0; 16];
     assert_eq!(
         rx.read_into(&mut dst[..5], |offset, out| {
@@ -284,7 +343,7 @@ fn copy_out_waits_for_last_byte_and_contiguous_reposts() {
     assert_eq!(rx.credits(), 2);
     assert_eq!(rx.head_bytes(), 0u32.to_ne_bytes());
     assert!(rx.reposted(first).is_err());
-    let last = rx.on_write(doorbell(3)).unwrap();
+    let last = rx.on_write(doorbell(0, 3)).unwrap();
     assert_eq!(
         rx.read_into(&mut dst[12..], |offset, out| {
             assert_eq!(offset, 0);
@@ -307,13 +366,13 @@ fn copy_out_waits_for_last_byte_and_contiguous_reposts() {
 #[test]
 fn discard_partial_record_crosses_padding_but_waits_for_repost() {
     let mut rx = ReceiveRing::credit(16, 4).unwrap();
-    let first = rx.on_write(doorbell(8)).unwrap();
+    let first = rx.on_write(doorbell(0, 8)).unwrap();
     rx.reposted(first).unwrap();
     assert!(rx.discard_record());
 
-    let partial = rx.on_write(doorbell(0x0008_0005)).unwrap();
-    let pad = rx.on_write(doorbell(0x000d_0000)).unwrap();
-    let wrapped = rx.on_write(doorbell(4)).unwrap();
+    let partial = rx.on_write(doorbell(8, 5)).unwrap();
+    let pad = rx.on_write(doorbell(13, 0)).unwrap();
+    let wrapped = rx.on_write(doorbell(0, 4)).unwrap();
     rx.reposted(pad).unwrap();
     rx.reposted(wrapped).unwrap();
     rx.read_prefix(2, |offset, len| {
@@ -336,17 +395,17 @@ fn discard_partial_record_crosses_padding_but_waits_for_repost() {
 #[test]
 fn discard_preserves_read_ring_gap_and_exact_wrap() {
     let mut rx = ReceiveRing::read(8).unwrap();
-    let first = rx.on_write(doorbell(6)).unwrap();
+    let first = rx.on_write(doorbell(0, 6)).unwrap();
     assert!(rx.discard_record());
-    assert!(rx.on_write(doorbell(0x0006_0002)).is_err());
+    assert!(rx.on_write(doorbell(6, 2)).is_err());
     rx.reposted(first).unwrap();
 
-    let last = rx.on_write(doorbell(0x0006_0002)).unwrap();
+    let last = rx.on_write(doorbell(6, 2)).unwrap();
     rx.reposted(last).unwrap();
     rx.read_prefix(1, |_, _| Ok(())).unwrap();
     assert!(rx.discard_record());
     assert_eq!(rx.head_bytes(), 0u32.to_ne_bytes());
-    let next = rx.on_write(doorbell(7)).unwrap();
+    let next = rx.on_write(doorbell(0, 7)).unwrap();
     rx.reposted(next).unwrap();
     rx.read_prefix(7, |offset, len| {
         assert_eq!((offset, len), (0, 7));
@@ -361,19 +420,19 @@ fn rejects_malformed_or_overlapping_doorbells_before_copy() {
     let mut rx = ReceiveRing::read(8).unwrap();
     for bad in [
         credit(1),
-        doorbell(0),
-        doorbell(8),
-        doorbell(0xffff_0001),
-        RecvEvent::RemoteWrite { len: 2, imm: 1 },
+        doorbell(0, 0),
+        doorbell(0, 8),
+        doorbell(u32::MAX, 1),
+        doorbell(1, 2),
     ] {
         assert!(rx.on_write(bad).is_err());
     }
-    let id = rx.on_write(doorbell(5)).unwrap();
+    let id = rx.on_write(doorbell(0, 5)).unwrap();
     rx.reposted(id).unwrap();
     assert!(rx.reposted(id).is_err());
-    assert!(rx.on_write(doorbell(0x0005_0004)).is_err());
-    assert!(rx.on_write(doorbell(0x0005_0000)).is_err());
-    assert!(rx.on_write(doorbell(0x0005_0002)).is_ok());
+    assert!(rx.on_write(doorbell(5, 4)).is_err());
+    assert!(rx.on_write(doorbell(5, 0)).is_err());
+    assert!(rx.on_write(doorbell(5, 2)).is_ok());
 }
 
 #[test]
@@ -390,11 +449,11 @@ fn read_refresh_overlaps_writes_and_requires_a_whole_prefix() {
     tx.on_head(11u32.to_ne_bytes()).unwrap();
     let mut words = Vec::new();
     tx.try_write(6, 0, |wr| {
-        words.push(wr.immediate());
+        words.push((wr.immediate(), wr.payload_len()));
         Ok(())
     })
     .unwrap();
-    assert_eq!(words, [0x000b_0000, 6]);
+    assert_eq!(words, [(11, 0), (0, 6)]);
     tx.head_read_posted().unwrap();
     tx.on_head(6u32.to_ne_bytes()).unwrap();
     // A full doorbell pipeline needs a heartbeat even with free bytes.
@@ -422,12 +481,12 @@ fn read_wrap_waits_for_bytes_and_preserves_the_gap() {
     let mut words = Vec::new();
     let n = tx
         .try_write(usize::MAX, 0, |wr| {
-            words.push(wr.immediate());
+            words.push((wr.immediate(), wr.payload_len()));
             Ok(())
         })
         .unwrap();
     assert_eq!(n, 10);
-    assert_eq!(words, [0x000c_0000, 10]);
+    assert_eq!(words, [(12, 0), (0, 10)]);
     assert!(matches!(
         tx.try_write(1, 0, |_| unreachable!()),
         Err(Error::WouldBlock)

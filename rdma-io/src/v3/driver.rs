@@ -50,7 +50,7 @@ pub enum CompletionMode {
 impl CompletionMode {
     pub(super) const SHARED_FD: Self = Self::SharedFdSized(QueueDepths {
         send: 128,
-        recv: 128,
+        recv: 256,
     });
     pub(super) const TEST_MODES: [Self; 3] = [Self::Fd, Self::SHARED_FD, Self::BusyPoll];
 }

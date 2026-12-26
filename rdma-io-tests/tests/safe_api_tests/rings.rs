@@ -227,7 +227,7 @@ async fn safe_v3_ring_write_flush_preserves_queued_data_and_fin() {
                 // Withhold stream progress until both inbound messages and the
                 // failed outbound completion can be observed on the same turn.
                 let data = RegisteredBuf::register(peer.pd(), b"last".to_vec()).unwrap();
-                peer.write_with_imm(data, remote, 0, 4).await.0.unwrap();
+                peer.write_with_imm(data, remote, 0, 0).await.0.unwrap();
                 let fin = RegisteredBuf::register(peer.pd(), vec![1]).unwrap();
                 peer.send(fin).await.0.unwrap();
                 stream.write_all(b"pending").await.unwrap();
@@ -454,21 +454,18 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
         stream.flush().await.unwrap();
         assert_eq!(
             first.await.0.unwrap(),
-            RecvEvent::RemoteWrite { len: 5, imm: 5 }
+            RecvEvent::RemoteWrite { len: 5, imm: 0 }
         );
         assert_eq!(
             second.await.0.unwrap(),
-            RecvEvent::RemoteWrite {
-                len: 3,
-                imm: (5 << 16) | 3
-            }
+            RecvEvent::RemoteWrite { len: 3, imm: 5 }
         );
         let mut dst = [0; 8];
         grant.read_into(0, &mut dst).unwrap();
         assert_eq!(&dst, b"abcdefgh");
 
         let data = RegisteredBuf::register(peer.pd(), b"reply".to_vec()).unwrap();
-        peer.write_with_imm(data, remote, 0, 5).await.0.unwrap();
+        peer.write_with_imm(data, remote, 0, 0).await.0.unwrap();
         stream.read_exact(&mut dst[..2]).await.unwrap();
         assert_eq!(read_control(&peer, remote_control, 0).await, 0);
         stream.read_exact(&mut dst[2..5]).await.unwrap();
@@ -482,14 +479,11 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
         stream.write_all(b"12345").await.unwrap();
         assert_eq!(
             pad.await.0.unwrap(),
-            RecvEvent::RemoteWrite {
-                len: 0,
-                imm: 8 << 16
-            }
+            RecvEvent::RemoteWrite { len: 0, imm: 8 }
         );
         assert_eq!(
             wrapped.await.0.unwrap(),
-            RecvEvent::RemoteWrite { len: 5, imm: 5 }
+            RecvEvent::RemoteWrite { len: 5, imm: 0 }
         );
         grant.read_into(0, &mut dst[..5]).unwrap();
         assert_eq!(&dst[..5], b"12345");
@@ -587,17 +581,18 @@ async fn safe_v3_credit_ring_default_window_recovers_after_partial_read() {
         let sp = tokio::spawn(sp);
         let payload = [0xab; 4097];
         assert_eq!(client.write(&payload).await.unwrap(), 4096);
-        for byte in b"abc" {
-            client.write_all(&[*byte]).await.unwrap();
+        for _ in 1..config.send_window {
+            client.write_all(b"a").await.unwrap();
         }
         client.flush().await.unwrap();
         let mut first = [0; 4095];
         server.read_exact(&mut first).await.unwrap();
         assert_eq!(first, payload[..4095]);
         assert!(client.write(b"d").now_or_never().is_none());
-        let mut tail = [0; 4];
+        let mut tail = vec![0; config.send_window];
         server.read_exact(&mut tail).await.unwrap();
-        assert_eq!(&tail, b"\xababc");
+        assert_eq!(tail[0], 0xab);
+        assert!(tail[1..].iter().all(|&byte| byte == b'a'));
         client.write_all(b"d").await.unwrap();
         client.shutdown().await.unwrap();
         let mut rest = Vec::new();
@@ -658,25 +653,19 @@ async fn safe_v3_credit_ring_raw_peer_and_cancellation() {
         assert!(stream.flush().now_or_never().is_none());
         stream.flush().await.unwrap();
         let (event, slot) = first.await;
-        assert_eq!(event.unwrap(), RecvEvent::RemoteWrite { len: 5, imm: 5 });
+        assert_eq!(event.unwrap(), RecvEvent::RemoteWrite { len: 5, imm: 0 });
         let mut dst = [0; 5];
         grant.read_into(0, &mut dst).unwrap();
         assert_eq!(&dst, b"abcde");
         let second = peer.try_submit(op::Recv::new(slot)).unwrap();
         stream.write_all(b"f").await.unwrap();
         let (event, slot) = second.await;
-        assert_eq!(
-            event.unwrap(),
-            RecvEvent::RemoteWrite {
-                len: 1,
-                imm: (5 << 16) | 1
-            }
-        );
+        assert_eq!(event.unwrap(), RecvEvent::RemoteWrite { len: 1, imm: 5 });
         assert!(stream.write(b"lost").now_or_never().is_none());
         assert!(stream.read(&mut dst).now_or_never().is_none());
         let credit = peer.try_submit(op::Recv::new(slot)).unwrap();
         let data = RegisteredBuf::register(peer.pd(), b"reply".to_vec()).unwrap();
-        peer.write_with_imm(data, remote, 0, 5).await.0.unwrap();
+        peer.write_with_imm(data, remote, 0, 0).await.0.unwrap();
         stream.read_exact(&mut dst[..2]).await.unwrap();
         let mut credit = Box::pin(credit);
         assert!(credit.as_mut().now_or_never().is_none());
@@ -699,14 +688,11 @@ async fn safe_v3_credit_ring_raw_peer_and_cancellation() {
         assert_eq!(stream.write(b"xyz").await.unwrap(), 3);
         assert_eq!(
             padding.await.0.unwrap(),
-            RecvEvent::RemoteWrite {
-                len: 0,
-                imm: 6 << 16
-            }
+            RecvEvent::RemoteWrite { len: 0, imm: 6 }
         );
         assert_eq!(
             next.await.0.unwrap(),
-            RecvEvent::RemoteWrite { len: 3, imm: 3 }
+            RecvEvent::RemoteWrite { len: 3, imm: 0 }
         );
         grant.read_into(0, &mut dst[..3]).unwrap();
         assert_eq!(&dst[..3], b"xyz");
@@ -732,7 +718,7 @@ async fn safe_v3_ring_caller_timeout_and_invalid_token() {
     run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
-        for (tag, reply) in [(3, false), (3, true), (4, false), (4, true)] {
+        for (tag, reply) in [(5, false), (5, true), (6, false), (6, true)] {
             let peer = async {
                 let prepared = listener
                     .prepare_accept(QueueDepths::default())
@@ -754,7 +740,7 @@ async fn safe_v3_ring_caller_timeout_and_invalid_token() {
                 peer.closed().await;
             };
             let setup = async {
-                if tag == 3 {
+                if tag == 5 {
                     CreditRingStream::connect(&handle, addr, CreditRingConfig::default())
                         .await
                         .map(drop)
@@ -792,7 +778,7 @@ async fn safe_v3_ring_progress_drop_and_setup_limits() {
         let addr = connect_addr_for(Some(listener.local_addr()));
         let config = CreditRingConfig::default();
         let too_deep = CreditRingConfig {
-            send_window: 16,
+            send_window: usize::MAX,
             recv_window: 8,
             ..config
         };
