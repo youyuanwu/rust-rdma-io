@@ -9,16 +9,16 @@ use futures::task::AtomicWaker;
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::super::{
-    AbortTarget, DEFAULT_RING_CAPACITY, StreamAbort, flushed, lifecycle::Lifecycle, post_error,
-    ring_io,
+    AbortTarget, DEFAULT_RING_CAPACITY, StreamAbort, flushed, lifecycle::Lifecycle, ring_io,
 };
 use super::{
     Control, DataWrite, ReceiveWindow, SendWindow, TABLE_BYTES, decode_handshake, encode_handshake,
 };
+use crate::v3::buf::RegisteredBufRing;
 use crate::v3::registry::{Lane, LaneKey};
 use crate::v3::{
-    CloseReason, DriverHandle, Listener, PreparedQueuePair, QueueDepths, QueuePair, RdmaBufMut,
-    RegisteredBuf, RegisteredBufRanges, SharedExport, SharedRegisteredMemory, op,
+    CloseReason, DriverHandle, Listener, PostError, PreparedQueuePair, QueueDepths, QueuePair,
+    RdmaBufMut, RegisteredBuf, SharedExport, SharedRegisteredMemory, op,
 };
 use crate::{Error, Result};
 
@@ -143,6 +143,7 @@ impl Shutdown {
 
 struct Tx {
     window: SendWindow,
+    send: RegisteredBufRing,
     keys: VecDeque<LaneKey<Data>>,
 }
 
@@ -183,7 +184,6 @@ impl AbortTarget for Shared {
 /// Closing writes keeps the read direction open. Drop requests full close.
 pub struct RrsocketStream {
     shared: Arc<Shared>,
-    send: RegisteredBufRanges,
 }
 
 impl RrsocketStream {
@@ -234,7 +234,7 @@ impl RrsocketStream {
             pd,
             config.receive_capacity,
         )?)?;
-        let send = RegisteredBufRanges::new(pd, config.send_capacity)?;
+        let send = RegisteredBufRing::new(pd, config.send_capacity)?;
         let receives = ring_io::prepost_notifications(&prepared, depths.recv as usize)?;
         let local = encode_handshake(table.descriptor(), receive.descriptor(), config.recv_window)?;
         let (qp, response) = prepared.establish_with_handshake(local).await?;
@@ -245,6 +245,7 @@ impl RrsocketStream {
         let depth = config.send_depth - CONTROL_SLOTS;
         let tx = Tx {
             window: SendWindow::new(peer, config.send_capacity, depth)?,
+            send,
             keys: VecDeque::with_capacity(depth.into()),
         };
         let rx = ReceiveWindow::new(receive.descriptor(), config.recv_window, peer)?;
@@ -267,7 +268,7 @@ impl RrsocketStream {
             writer: AtomicWaker::new(),
         });
         let driver = RrsocketDriver::new(shared.clone(), receives, peer.table)?;
-        Ok((Self { shared, send }, driver))
+        Ok((Self { shared }, driver))
     }
 
     pub fn peer_addr(&self) -> Option<SocketAddr> {
@@ -282,14 +283,19 @@ impl RrsocketStream {
         StreamAbort::new(&self.shared)
     }
 
-    fn post_data(&self, input: &mut Input<'_, '_>, wr: DataWrite) -> Result<LaneKey<Data>> {
+    fn post_data(
+        &self,
+        send: &mut RegisteredBufRing,
+        input: &mut Input<'_, '_>,
+        wr: DataWrite,
+    ) -> Result<LaneKey<Data>> {
         let imm = wr.immediate();
         let [first, second] = wr.local;
-        let mut head = self.send.try_acquire(first)?;
+        let mut head = send.acquire(first)?;
         let mut tail = if second.is_empty() {
             None
         } else {
-            Some(self.send.try_acquire(second)?)
+            Some(send.acquire(second)?)
         };
         input.fill(&mut head)?;
         if let Some(buf) = &mut tail {
@@ -297,13 +303,20 @@ impl RrsocketStream {
         }
         let op = op::Write::with_imm(op::WriteBuffers(head, tail), wr.remote, wr.offset, imm);
         match self.shared.qp.try_submit_lane(&self.shared.writes, op) {
-            // Admission may close before the driver observes the final RQ batch.
-            Err(crate::v3::PostError::Rejected(Error::ConnectionFault(_), _))
-                if self.shared.qp.is_closing() =>
-            {
-                Err(Error::WouldBlock)
+            Ok(key) => Ok(key),
+            Err(PostError::Rejected(error, op)) => {
+                let op::WriteBuffers(head, tail) = op.into_inner();
+                if let Some(tail) = tail {
+                    send.rollback(tail)?;
+                }
+                send.rollback(head)?;
+                // Admission may close before the driver observes the final RQ batch.
+                if matches!(error, Error::ConnectionFault(_)) && self.shared.qp.is_closing() {
+                    return Err(Error::WouldBlock);
+                }
+                Err(error)
             }
-            result => result.map_err(post_error),
+            Err(PostError::Fault(error)) => Err(error),
         }
     }
 
@@ -329,7 +342,8 @@ impl RrsocketStream {
         let mut attempted = false;
         let result = tx.window.try_write(requested, |wr| {
             attempted = true;
-            tx.keys.push_back(self.post_data(&mut input, wr)?);
+            tx.keys
+                .push_back(self.post_data(&mut tx.send, &mut input, wr)?);
             Ok(())
         });
         let mut state = shared.state.lock().unwrap();

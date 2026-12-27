@@ -35,6 +35,16 @@ unsafe impl Send for RegisteredStorage {}
 unsafe impl Sync for RegisteredStorage {}
 
 impl RegisteredStorage {
+    fn single(pd: &Arc<ProtectionDomain>, capacity: usize) -> Result<Arc<Self>> {
+        Self::new(
+            pd,
+            PoolConfig {
+                buffer_size: capacity,
+                buffer_count: 1,
+            },
+        )
+    }
+
     fn new(pd: &Arc<ProtectionDomain>, config: PoolConfig) -> Result<Arc<Self>> {
         let size = config.allocation_size()?;
         let mut bytes = Vec::new();
@@ -104,12 +114,8 @@ pub struct RegisteredBufRanges {
 
 impl RegisteredBufRanges {
     pub fn new(pd: &Arc<ProtectionDomain>, capacity: usize) -> Result<Self> {
-        let config = PoolConfig {
-            buffer_size: capacity,
-            buffer_count: 1,
-        };
         Ok(Self {
-            storage: RegisteredStorage::new(pd, config)?,
+            storage: RegisteredStorage::single(pd, capacity)?,
             live: Arc::default(),
         })
     }
@@ -143,8 +149,108 @@ impl RegisteredBufRanges {
     }
 }
 
+/// Single-owner FIFO for streams that collect writes in posting order.
+/// The cursor moves only on acquisition or return of the actual lease.
+/// Dropping a detached lease never authorizes reuse of its bytes.
+pub(in crate::v3) struct RegisteredBufRing {
+    storage: Arc<RegisteredStorage>,
+    space: RingSpace,
+}
+
+impl RegisteredBufRing {
+    pub(in crate::v3) fn new(pd: &Arc<ProtectionDomain>, capacity: usize) -> Result<Self> {
+        Ok(Self {
+            storage: RegisteredStorage::single(pd, capacity)?,
+            space: RingSpace::new(capacity),
+        })
+    }
+
+    pub(in crate::v3) fn acquire(&mut self, range: Range<usize>) -> Result<RegisteredBuf> {
+        self.space.reserve(&range)?;
+        Ok(RegisteredBuf {
+            storage: Storage::Pooled(PooledBuf {
+                lease: Lease::Ring(range),
+                storage: self.storage.clone(),
+            }),
+            len: 0,
+        })
+    }
+
+    fn take_range(&self, buf: RegisteredBuf) -> Result<Range<usize>> {
+        match &buf.storage {
+            Storage::Pooled(PooledBuf {
+                lease: Lease::Ring(range),
+                storage,
+            }) if Arc::ptr_eq(storage, &self.storage) => Ok(range.clone()),
+            _ => Err(Error::ConnectionFault("foreign send ring lease")),
+        }
+    }
+
+    pub(in crate::v3) fn complete(&mut self, buf: RegisteredBuf) -> Result<()> {
+        self.space.complete(self.take_range(buf)?)
+    }
+
+    pub(in crate::v3) fn rollback(&mut self, buf: RegisteredBuf) -> Result<()> {
+        self.space.rollback(self.take_range(buf)?)
+    }
+}
+
+struct RingSpace {
+    capacity: usize,
+    head: usize,
+    tail: usize,
+    free: usize,
+}
+
+impl RingSpace {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            head: 0,
+            tail: 0,
+            free: capacity,
+        }
+    }
+
+    fn next(&self, end: usize) -> usize {
+        if end == self.capacity { 0 } else { end }
+    }
+
+    fn reserve(&mut self, range: &Range<usize>) -> Result<()> {
+        if range.start != self.tail
+            || range.is_empty()
+            || range.end > self.capacity
+            || range.len() > self.free
+        {
+            return Err(Error::ConnectionFault("invalid send ring reservation"));
+        }
+        self.tail = self.next(range.end);
+        self.free -= range.len();
+        Ok(())
+    }
+
+    fn complete(&mut self, range: Range<usize>) -> Result<()> {
+        if range.start != self.head {
+            return Err(Error::ConnectionFault("out-of-order send ring completion"));
+        }
+        self.head = self.next(range.end);
+        self.free += range.len();
+        Ok(())
+    }
+
+    fn rollback(&mut self, range: Range<usize>) -> Result<()> {
+        if self.next(range.end) != self.tail {
+            return Err(Error::ConnectionFault("out-of-order send ring rollback"));
+        }
+        self.tail = range.start;
+        self.free += range.len();
+        Ok(())
+    }
+}
+
 enum Lease {
     Slot(Slot),
+    Ring(Range<usize>),
     Range {
         range: Range<usize>,
         live: Arc<Mutex<Vec<Range<usize>>>>,
@@ -176,7 +282,7 @@ impl PooledBuf {
     fn parts(&self) -> (*mut u8, usize) {
         let (offset, len) = match &self.lease {
             Lease::Slot(slot) => (slot.index() * self.storage.size, self.storage.size),
-            Lease::Range { range, .. } => (range.start, range.len()),
+            Lease::Range { range, .. } | Lease::Ring(range) => (range.start, range.len()),
         };
         (self.storage.base.wrapping_add(offset), len)
     }
@@ -199,6 +305,67 @@ impl PooledBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fifo_wrap_rejection_restores_only_the_unposted_suffix() {
+        let mut space = RingSpace::new(9);
+        space.reserve(&(0..4)).unwrap();
+        space.reserve(&(4..7)).unwrap();
+        space.complete(0..4).unwrap();
+        space.reserve(&(7..9)).unwrap();
+        space.reserve(&(0..4)).unwrap();
+        assert!(space.reserve(&(4..5)).is_err());
+        assert!(space.rollback(7..9).is_err());
+        space.rollback(0..4).unwrap();
+        space.rollback(7..9).unwrap();
+        space.reserve(&(7..9)).unwrap();
+        assert!(space.reserve(&(0..5)).is_err());
+        space.reserve(&(0..4)).unwrap();
+        space.complete(4..7).unwrap();
+        space.complete(7..9).unwrap();
+        space.complete(0..4).unwrap();
+        assert_eq!(space.free, 9);
+    }
+
+    #[test]
+    fn fifo_never_reuses_a_live_prefix_or_skips_a_tail() {
+        let mut space = RingSpace::new(8);
+        assert!(space.reserve(&(0..0)).is_err());
+        assert!(space.reserve(&(0..9)).is_err());
+        space.reserve(&(0..3)).unwrap();
+        assert!(space.reserve(&(2..4)).is_err());
+        assert!(space.reserve(&(4..6)).is_err());
+        space.reserve(&(3..8)).unwrap();
+        assert!(space.complete(3..8).is_err());
+        assert!(space.reserve(&(0..1)).is_err());
+        space.complete(0..3).unwrap();
+        space.reserve(&(0..3)).unwrap();
+        assert!(space.reserve(&(3..4)).is_err());
+    }
+
+    #[test_log::test]
+    fn fifo_requires_its_own_lease_and_keeps_unreturned_bytes_reserved() {
+        use crate::v3::RdmaBufMut;
+
+        let ctx = require_rdma_device!();
+        let pd = ctx.alloc_pd().unwrap();
+        let mut ring = RegisteredBufRing::new(&pd, 8).unwrap();
+        let mut other = RegisteredBufRing::new(&pd, 8).unwrap();
+        let first = ring.acquire(0..3).unwrap();
+        let mut last = ring.acquire(3..8).unwrap();
+        last.as_mut_slice().fill(9);
+        assert!(ring.complete(other.acquire(0..3).unwrap()).is_err());
+        assert!(ring.acquire(0..3).is_err());
+        ring.complete(first).unwrap();
+        let retry = ring.acquire(0..3).unwrap();
+        ring.rollback(retry).unwrap();
+        let mut next = ring.acquire(0..3).unwrap();
+        next.as_mut_slice().fill(7);
+        assert!(ring.acquire(3..4).is_err());
+        drop(ring);
+        assert_eq!(last.as_mut_slice(), &[9; 5]);
+        assert_eq!(next.as_mut_slice(), &[7; 3]);
+    }
 
     #[test_log::test]
     fn disjoint_leases_survive_out_of_order_release_and_pool_drop() {

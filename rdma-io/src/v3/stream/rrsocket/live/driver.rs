@@ -5,9 +5,9 @@ use std::task::{Context, Poll, ready};
 
 use futures::future::BoxFuture;
 
-use super::{AbortTarget, CONTROL_SLOTS, CloseReason, Control, Shared, post_error, ring_io};
-use crate::v3::stream::flushed;
+use super::{AbortTarget, CONTROL_SLOTS, CloseReason, Control, Shared, ring_io};
 use crate::v3::stream::rrsocket::{Credit, Message, wire::SGE_BYTES};
+use crate::v3::stream::{flushed, post_error};
 use crate::v3::{
     PoolConfig, PostError, RdmaBufMut, RecvEvent, RegisteredBuf, RegisteredBufPool, RemoteRegion,
     Submitted, op,
@@ -177,7 +177,11 @@ impl RrsocketDriver {
                 break;
             };
             result?;
-            drop(buffers);
+            let op::WriteBuffers(head, tail) = buffers;
+            tx.send.complete(head)?;
+            if let Some(tail) = tail {
+                tx.send.complete(tail)?;
+            }
             tx.window.completed()?;
         }
         let remaining = tx.keys.len();

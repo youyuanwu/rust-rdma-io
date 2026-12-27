@@ -83,6 +83,16 @@ The [read ring](transport-migration.md#read-ring-stream) gathers directly
 into these ranges at the peer's offsets. A peer head advance frees remote
 bytes but cannot release a local lease still held by a WRITE.
 
+The [rrsocket sender](rrsocket.md#rrsocket-stream-and-progress) instead
+uses a private `RegisteredBufRing` because it posts contiguous bytes and
+collects DATA in FIFO order. Its single owner checks the tail and free
+space on acquisition, without a per-lease mutex or a scan of live ranges.
+Only a lease from that registration can advance the head on completion
+or rewind the tail on confirmed rejection. A wrapped WRITE returns its
+two leases in forward order on completion and reverse order on rejection.
+Dropping a lease does not restore space: an uncertain post must not make
+its bytes available to another WRITE.
+
 ## Copy-only shared buffers
 
 `SharedRegisteredMemory::register(pd, capacity)` allocates a zeroed

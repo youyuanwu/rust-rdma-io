@@ -11,6 +11,7 @@ mod pool;
 mod slots;
 
 use pool::PooledBuf;
+pub(super) use pool::RegisteredBufRing;
 pub use pool::{PoolConfig, RegisteredBufPool, RegisteredBufRanges};
 
 mod private {

@@ -181,10 +181,12 @@ The `released()` observer reports stream drop, not successful retirement.
 
 `SendWindow::try_write` plans one application call. Each `DataWrite`
 identifies a source range in the concatenated input, up to two local
-ranges and one remote destination. A local wrap uses two registered range
-leases and two stack SGEs in one WRITE. The cursor traverses vectored
-input without restarting at each local range. Retire successful DATA operations in FIFO order
-with `completed()`. A `WriteError` includes the already accepted byte
+ranges and one remote destination. A local wrap uses two
+[FIFO leases](registered-buffers.md#variable-size-local-ranges) and two
+stack SGEs in one WRITE. The cursor traverses vectored input without
+restarting at each local range. The completion lane returns both leases
+in posting order before `completed()` restores the local byte budget.
+A `WriteError` includes the already accepted byte
 count so the stream can return that prefix and report the fault separately.
 
 `Message::decode` checks ordered receive completions. Route DATA to
@@ -330,6 +332,24 @@ in code review. A [local lifecycle test](../../../rdma-io/src/v3/remote.rs)
 injects `CmFailure` after `PeerDisconnected` and verifies that the failure
 remains observable even when DMA retirement succeeds. This case was not
 observed on the VMs.
+
+### FIFO send storage
+
+On 2026-12-27 the registered lease, wrapped vectored WRITE, half-close,
+both mixed-peer directions and duplex rollover tests passed on MANA.
+Cross-host `rrsocket-busy` comparisons against `78a0bbb` used two
+connections, alternating build order, one second of warmup and three
+measured seconds per run. Both endpoints used the same build.
+
+| Echo / depth | Workers per endpoint | Pairs | Original echoes/s | FIFO echoes/s | Client CPU us/echo, original to FIFO | FIFO throughput wins |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 B / 256 | 1 | 6 | 969,735 | 1,236,671 | 1.031 to 0.809 | 6 |
+| 64 B / 256 | 2 | 6 | 1,256,385 | 1,391,017 | 1.553 to 1.407 | 5 |
+| 64 KiB / 4 | 1 | 8 | 9,201 | 9,080 | 108.60 to 110.36 | 4 |
+
+Values are medians of individual runs. The 40 runs completed 88,814,464
+echoes without reported errors. FIFO improved deep small-message throughput;
+the large-message control showed no consistent change.
 
 ## Implementation and acceptance gates
 
