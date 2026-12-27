@@ -38,8 +38,8 @@ endpoints require outbound READ capacity. Only the read ring samples the
 head during data transfer and assumes untorn four-byte RDMA READs.
 
 The [rrsocket (Rust rsocket) design](rrsocket.md) targets librdmacm stream
-interoperability. The [CM header codec](../../../rdma-io/src/v3/stream/rrsocket.rs)
-is available; stream I/O and shutdown are not implemented yet. The existing
+interoperability. The [wire codecs and flow-control state](../../../rdma-io/src/v3/stream/rrsocket.rs)
+are available; async stream I/O and shutdown are not implemented yet. The existing
 [C-backed rsocket adapter](../rsocket/README.md) remains the reference peer.
 
 ## Library boundary

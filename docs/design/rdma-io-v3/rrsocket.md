@@ -3,9 +3,13 @@
 `rrsocket` is the native Rust implementation of the rsocket wire protocol.
 `rsocket` refers to the librdmacm implementation used as the reference peer.
 
-**In progress.** The generic CM handshake, prepared remote-write grants and
-[v1 header codec](../../../rdma-io/src/v3/stream/rrsocket.rs) are implemented.
-The data path, shutdown and live interoperability checks remain pending.
+**In progress.** The generic CM handshake, prepared remote-write grants,
+[v1 header codec](../../../rdma-io/src/v3/stream/rrsocket.rs),
+[message codecs](../../../rdma-io/src/v3/stream/rrsocket/wire.rs) and
+hardware-independent [send](../../../rdma-io/src/v3/stream/rrsocket/send.rs)
+and [receive](../../../rdma-io/src/v3/stream/rrsocket/receive.rs) windows
+are implemented. Verbs posting, async stream progress, shutdown and live
+interoperability checks remain pending.
 Test `rrsocket` against the
 existing [Rust rsocket wrapper](../rsocket/README.md) in both client and
 server roles. The wrapper calls librdmacm directly, so it provides an
@@ -165,6 +169,22 @@ actually posts an empty plain WRITE with a local work ID; it needs no reply.
   peer data as a local pointer or mutate a live remote-write table.
 
 ## rrsocket stream and progress
+
+`SendWindow::try_write` plans one application call. Each `DataWrite`
+identifies a source range in the concatenated input, up to two local
+ranges and one remote destination. A local wrap needs two SGEs in one
+WRITE to preserve the plan; v3's existing single-SGE submitter does not
+yet support that case. Retire successful DATA operations in FIFO order
+with `completed()`. A `WriteError` includes the already accepted byte
+count so the stream can return that prefix and report the fault separately.
+
+`Message::decode` checks ordered receive completions. Route DATA to
+`ReceiveWindow::on_data` and confirm successful reposts with `reposted`.
+`read_prefix` commits consumption only after a successful copy. Call
+`try_update` on startup and after reads, reposts or renewed control SQ
+capacity. Route incoming SGLs to `SendWindow::on_credit`, copying from
+the requested byte offset in the local table. The [protocol tests](../../../rdma-io/src/v3/stream/rrsocket/protocol_tests.rs)
+exercise both windows without a driver or registered memory.
 
 Follow the existing [stream split](../../../rdma-io/src/v3/stream/mod.rs):
 `RrsocketStream` handles application I/O, `RrsocketDriver` processes ordered

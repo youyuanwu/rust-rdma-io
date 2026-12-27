@@ -1,6 +1,15 @@
-//! `rrsocket` (Rust rsocket): native v3 codec for the rsocket v1 wire protocol.
-//! This codec does not implement stream progress or shutdown.
+//! `rrsocket` (Rust rsocket): rsocket v1 wire formats and flow control.
+//! The caller drives ordered completions, owns DMA leases and handles shutdown.
+//! Only `WouldBlock` is retryable. A protocol or posting fault requires teardown.
 #![forbid(unsafe_code)]
+
+mod receive;
+mod send;
+mod wire;
+
+pub use receive::{CreditWrite, ReceiveWindow, RecordId};
+pub use send::{DataWrite, SendWindow, WriteError};
+pub use wire::{Control, Credit, Message};
 
 use crate::cm::ConnParam;
 use crate::v3::{CmHandshake, RemoteAccess, RemoteRegion};
@@ -10,7 +19,7 @@ const HEADER_SIZE: usize = 40;
 const NET: u8 = 1;
 const IOMAP: u8 = 2;
 const SLOTS: u32 = 2;
-const TABLE_BYTES: usize = SLOTS as usize * 16;
+const TABLE_BYTES: usize = SLOTS as usize * wire::SGE_BYTES;
 
 /// Initial grants for outbound WRITEs. Later SGL updates use the peer's
 /// byte order, unlike the big-endian CM header.
@@ -22,6 +31,19 @@ pub struct Peer {
     pub first_half: RemoteRegion,
 }
 
+fn receive_half(receive: RemoteRegion, credits: u16) -> Result<u32> {
+    if credits == 0
+        || receive.access() != RemoteAccess::Write
+        || !receive.capacity().is_multiple_of(2)
+    {
+        return Err(Error::InvalidArg(
+            "invalid rrsocket receive buffer or credits".into(),
+        ));
+    }
+    u32::try_from(receive.capacity() / 2)
+        .map_err(|_| Error::InvalidArg("rrsocket receive half exceeds u32".into()))
+}
+
 /// Build a CM request or response from two prepared remote-write grants.
 /// Pass the entire receive buffer; only its first half is advertised.
 pub fn encode_handshake(
@@ -29,11 +51,9 @@ pub fn encode_handshake(
     receive: RemoteRegion,
     credits: u16,
 ) -> Result<CmHandshake> {
-    if credits == 0
-        || table.access() != RemoteAccess::Write
+    let half = receive_half(receive, credits)?;
+    if table.access() != RemoteAccess::Write
         || table.capacity() != TABLE_BYTES
-        || receive.access() != RemoteAccess::Write
-        || !receive.capacity().is_multiple_of(2)
         || table.rkey() == receive.rkey()
         || (table.addr() < receive.addr() + receive.capacity() as u64
             && receive.addr() < table.addr() + TABLE_BYTES as u64)
@@ -42,18 +62,17 @@ pub fn encode_handshake(
             "invalid rrsocket grants or credits".into(),
         ));
     }
-    let half = u32::try_from(receive.capacity() / 2)
-        .map_err(|_| Error::InvalidArg("rrsocket receive half exceeds u32".into()))?;
     let mut data = vec![0; HEADER_SIZE];
     data[0] = 1;
     data[1] = IOMAP | if cfg!(target_endian = "big") { NET } else { 0 };
     data[2..4].copy_from_slice(&credits.to_be_bytes());
-    data[8..16].copy_from_slice(&table.addr().to_be_bytes());
-    data[16..20].copy_from_slice(&table.rkey().to_be_bytes());
-    data[20..24].copy_from_slice(&SLOTS.to_be_bytes());
-    data[24..32].copy_from_slice(&receive.addr().to_be_bytes());
-    data[32..36].copy_from_slice(&receive.rkey().to_be_bytes());
-    data[36..40].copy_from_slice(&half.to_be_bytes());
+    data[8..24].copy_from_slice(&wire::encode_sge(table.addr(), table.rkey(), SLOTS, true));
+    data[24..40].copy_from_slice(&wire::encode_sge(
+        receive.addr(),
+        receive.rkey(),
+        half,
+        true,
+    ));
     Ok(CmHandshake {
         params: ConnParam {
             responder_resources: 0,
@@ -80,25 +99,24 @@ pub fn decode_handshake(data: &[u8]) -> Result<Peer> {
     if credits == 0 {
         return Err(Error::ConnectionFault("zero rrsocket credit window"));
     }
-    let region = |entry: &[u8], bytes| {
-        RemoteRegion::new(
-            u64::from_be_bytes(entry[..8].try_into().unwrap()),
-            u32::from_be_bytes(entry[8..12].try_into().unwrap()),
-            bytes,
-            RemoteAccess::Write,
-        )
-        .map_err(|_| Error::ConnectionFault("invalid rrsocket CM grant"))
-    };
+    // Only the CM table entry encodes a slot count instead of a byte length.
+    let table = RemoteRegion::new(
+        u64::from_be_bytes(data[8..16].try_into().unwrap()),
+        u32::from_be_bytes(data[16..20].try_into().unwrap()),
+        TABLE_BYTES,
+        RemoteAccess::Write,
+    )
+    .map_err(|_| Error::ConnectionFault("invalid rrsocket descriptor table"))?;
     Ok(Peer {
         credits,
         big_endian: data[1] & NET != 0,
-        table: region(&data[8..24], TABLE_BYTES)?,
-        first_half: region(
-            &data[24..40],
-            u32::from_be_bytes(data[36..40].try_into().unwrap()) as usize,
-        )?,
+        table,
+        first_half: wire::decode_sge(data[24..40].try_into().unwrap(), true)?,
     })
 }
+
+#[cfg(test)]
+mod protocol_tests;
 
 #[cfg(test)]
 mod tests {
