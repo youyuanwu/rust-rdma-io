@@ -332,13 +332,13 @@ impl SendWr {
         self.raw(sg_list, num_sge)
     }
 
-    pub(crate) fn post_single(
+    pub(crate) fn post_stack(
         self,
-        mut sge: Option<Sge>,
+        entries: &mut [Sge],
         post: impl FnOnce(&mut ibv_send_wr, &mut *mut ibv_send_wr) -> i32,
     ) -> (i32, bool) {
         assert!(self.sges.is_empty(), "mixed owned and stack SGEs");
-        let (sg_list, num_sge) = Sge::list(sge.as_mut_slice());
+        let (sg_list, num_sge) = Sge::list(entries);
         post_one(self.raw(sg_list, num_sge), post)
     }
 
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn stack_posts_preserve_empty_payloads_and_confirm_only_matching_rejections() {
         let send = SendWr::new(17, WrOpcode::RdmaWriteWithImm(0x1234)).rdma(0x5678, 42);
-        let result = send.post_single(None, |wr, bad| {
+        let result = send.post_stack(&mut [], |wr, bad| {
             assert!(wr.sg_list.is_null());
             assert_eq!(wr.num_sge, 0);
             assert_eq!(unsafe { wr.__bindgen_anon_1.imm_data }, 0x1234);
@@ -413,6 +413,22 @@ mod tests {
             libc::EIO
         });
         assert_eq!(result, (libc::EIO, false));
+    }
+
+    #[test]
+    fn wrapped_write_posts_both_segments_in_order_with_one_immediate() {
+        let mut entries = [Sge::new(0x1ffe, 2, 7), Sge::new(0x1000, 5, 7)];
+        let raw = entries.as_mut_ptr().cast::<ibv_sge>();
+        let send = SendWr::new(42, WrOpcode::RdmaWriteWithImm(7u32.to_be())).rdma(0x8000, 9);
+        let result = send.post_stack(&mut entries, |wr, _| {
+            assert_eq!(wr.sg_list, raw);
+            assert_eq!(wr.num_sge, 2);
+            assert!(wr.next.is_null());
+            assert_eq!(unsafe { wr.__bindgen_anon_1.imm_data }, 7u32.to_be());
+            assert_eq!(unsafe { wr.wr.rdma.remote_addr }, 0x8000);
+            0
+        });
+        assert_eq!(result, (0, false));
     }
 
     #[test]

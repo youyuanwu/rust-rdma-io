@@ -341,6 +341,21 @@ fn receiver_waits_for_consumption_and_contiguous_reposts() {
 }
 
 #[test]
+fn reads_during_credit_post_do_not_get_advertised_early() {
+    let receive = region(0x20000, 11, 32);
+    let mut rx = ReceiveWindow::new(receive, 2, peer(receive, 9)).unwrap();
+    let (initial, consumed) = rx.next_update().unwrap();
+    let record = rx.on_data(8).unwrap();
+    rx.reposted(record).unwrap();
+    rx.read_prefix(8, |_, _| Ok(())).unwrap();
+    rx.commit_update(initial, consumed);
+    assert_eq!(initial.immediate.to_ne_bytes(), [0x80, 0, 0, 2]);
+    let (pending, _) = rx.next_update().unwrap();
+    assert_eq!(pending.immediate.to_ne_bytes(), [0x80, 0, 0, 3]);
+    assert!(pending.descriptor.is_none());
+}
+
+#[test]
 fn one_credit_progresses_across_sequence_and_buffer_wraps() {
     let receive = region(0x20000, 23, 34);
     let remote = peer(receive, 1);

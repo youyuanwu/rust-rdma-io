@@ -1,0 +1,361 @@
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+
+use futures::future::BoxFuture;
+
+use super::{AbortTarget, CONTROL_SLOTS, CloseReason, Control, Shared, post_error, ring_io};
+use crate::v3::stream::flushed;
+use crate::v3::stream::rrsocket::{Credit, Message, wire::SGE_BYTES};
+use crate::v3::{
+    PoolConfig, PostError, RdmaBufMut, RecvEvent, RegisteredBuf, RegisteredBufPool, RemoteRegion,
+    Submitted, op,
+};
+use crate::{Error, Result};
+
+struct PendingControl {
+    close: Option<Control>,
+    ticket: Submitted<op::Write<RegisteredBuf>>,
+}
+
+/// Drives ordered receives, credit feedback, local completion and shutdown.
+/// Poll independently of application I/O. Dropping this future aborts the QP.
+#[must_use = "drive the rrsocket connection alongside application I/O"]
+pub struct RrsocketDriver {
+    shared: Arc<Shared>,
+    receives: ring_io::Receives,
+    repost: Option<(RecvEvent, RegisteredBuf)>,
+    deferred: Option<Credit>,
+    peer_table: RemoteRegion,
+    slots: RegisteredBufPool,
+    controls: VecDeque<PendingControl>,
+    credit_flush: Option<Error>,
+    send_error: Option<Error>,
+    retirement: BoxFuture<'static, Result<()>>,
+    retired: bool,
+    done: bool,
+}
+
+impl RrsocketDriver {
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        receives: ring_io::Receives,
+        peer_table: RemoteRegion,
+    ) -> Result<Self> {
+        let slots = RegisteredBufPool::new(
+            shared.qp.pd(),
+            PoolConfig {
+                buffer_size: SGE_BYTES,
+                buffer_count: CONTROL_SLOTS.into(),
+            },
+        )?;
+        let observer = shared.qp.clone();
+        Ok(Self {
+            shared,
+            receives,
+            peer_table,
+            slots,
+            controls: VecDeque::with_capacity(CONTROL_SLOTS.into()),
+            repost: None,
+            deferred: None,
+            credit_flush: None,
+            send_error: None,
+            retirement: Box::pin(async move { observer.retired().await }),
+            retired: false,
+            done: false,
+        })
+    }
+
+    /// Observe application release independently of directional write shutdown.
+    pub fn released(&self) -> impl Future<Output = std::time::Instant> + Send + 'static + use<> {
+        self.shared.life.released()
+    }
+
+    fn apply_credit(&mut self, credit: Credit) -> Result<bool> {
+        let shared = &self.shared;
+        let mut state = shared.state.lock().unwrap();
+        if state.shutdown.terminal() {
+            return Ok(true);
+        }
+        let Some(tx) = &mut state.tx else {
+            state.waiting_for_tx = true;
+            self.deferred = Some(credit);
+            return Ok(false);
+        };
+        tx.window.on_credit(credit, |offset, bytes| {
+            shared.table.read_into(offset, bytes)
+        })?;
+        drop(state);
+        shared.writer.wake();
+        Ok(true)
+    }
+
+    fn drain_receives(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        if let Some(credit) = self.deferred.take()
+            && !self.apply_credit(credit)?
+        {
+            return Ok(());
+        }
+        let budget = self.receives.keys.len() + usize::from(self.repost.is_some());
+        for _ in 0..budget {
+            let (event, slot) = if let Some(pending) = self.repost.take() {
+                pending
+            } else {
+                let Poll::Ready((result, slot)) =
+                    self.receives.lane.poll_front(&mut self.receives.keys, cx)
+                else {
+                    return Ok(());
+                };
+                if flushed(&result) {
+                    continue;
+                }
+                (result?, slot)
+            };
+            let shared = &self.shared;
+            let qp = &shared.qp;
+            let reposted = if qp.is_closing() {
+                false
+            } else {
+                match qp.try_submit_lane(&self.receives.lane, op::Recv::new(slot)) {
+                    Ok(key) => {
+                        self.receives.keys.push_back(key);
+                        true
+                    }
+                    Err(PostError::Rejected(Error::WouldBlock, op)) => {
+                        self.repost = Some((event, op.into_inner()));
+                        cx.waker().wake_by_ref();
+                        return Ok(());
+                    }
+                    Err(PostError::Rejected(Error::ConnectionFault(_), _)) if qp.is_closing() => {
+                        false
+                    }
+                    Err(error) => return Err(post_error(error)),
+                }
+            };
+            match Message::decode(event)? {
+                Message::Data(len) => {
+                    let mut state = shared.state.lock().unwrap();
+                    if state.shutdown.peer.is_some() {
+                        return Err(Error::ConnectionFault("rrsocket DATA after peer close"));
+                    }
+                    let id = state.rx.on_data(len)?;
+                    if reposted {
+                        state.rx.reposted(id)?;
+                    }
+                    drop(state);
+                    shared.reader.wake();
+                }
+                Message::Sgl(credit) => {
+                    if !self.apply_credit(credit)? {
+                        return Ok(());
+                    }
+                }
+                Message::Control(control) => {
+                    shared.state.lock().unwrap().shutdown.received(control)?;
+                    shared.reader.wake();
+                    shared.writer.wake();
+                }
+            }
+        }
+        if !self.receives.keys.is_empty() {
+            cx.waker().wake_by_ref();
+        }
+        Ok(())
+    }
+
+    fn collect_data(&self, cx: &mut Context<'_>) -> Result<bool> {
+        let shared = &self.shared;
+        let mut state = shared.state.lock().unwrap();
+        let Some(tx) = &mut state.tx else {
+            state.waiting_for_tx = true;
+            return Ok(false);
+        };
+        let before = tx.keys.len();
+        while !tx.keys.is_empty() {
+            let Poll::Ready((result, buffers)) = shared.writes.poll_front(&mut tx.keys, cx) else {
+                break;
+            };
+            result?;
+            drop(buffers);
+            tx.window.completed()?;
+        }
+        let remaining = tx.keys.len();
+        drop(state);
+        if remaining < before {
+            shared.writer.wake();
+        }
+        Ok(remaining == 0)
+    }
+
+    fn collect_controls(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        while let Some(front) = self.controls.front_mut() {
+            let Poll::Ready((result, _)) = Pin::new(&mut front.ticket).poll(cx) else {
+                break;
+            };
+            let close = self.controls.pop_front().unwrap().close;
+            if let Some(control) = close {
+                result?;
+                self.shared.state.lock().unwrap().shutdown.local = Some(control);
+                self.shared.writer.wake();
+            } else if flushed(&result) {
+                // The matching peer close may still be behind a CQ batch.
+                self.credit_flush = result.err();
+            } else {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    fn post_controls(&mut self, cx: &mut Context<'_>, drained: bool) -> Result<()> {
+        let shared = &self.shared;
+        while self.controls.len() < usize::from(CONTROL_SLOTS) && !shared.qp.is_closing() {
+            let (close, update) = {
+                let state = shared.state.lock().unwrap();
+                if state.shutdown.terminal() {
+                    break;
+                }
+                let released = shared.life.is_released();
+                // Application I/O may have posted another batch since collection.
+                let close = if drained
+                    && state.tx.as_ref().is_some_and(|tx| tx.keys.is_empty())
+                    && !self.controls.iter().any(|c| c.close.is_some())
+                {
+                    state.shutdown.next(released)
+                } else {
+                    None
+                };
+                let update = if close.is_none() && !released && state.shutdown.peer.is_none() {
+                    state.rx.next_update()
+                } else {
+                    None
+                };
+                (close, update)
+            };
+            let (offset, imm, bytes) = match (close, update) {
+                (Some(control), _) => (0, control.immediate(), None),
+                (_, Some((write, _))) => (write.offset, write.immediate, write.descriptor),
+                _ => break,
+            };
+            let mut slot = self.slots.try_acquire()?;
+            if let Some(bytes) = bytes {
+                slot.as_mut_slice().copy_from_slice(&bytes);
+                slot.set_len(bytes.len())?;
+            }
+            let op = op::Write::with_imm(slot, self.peer_table, offset, imm);
+            let ticket = match shared.qp.try_submit(op) {
+                Ok(ticket) => ticket,
+                Err(PostError::Rejected(Error::ConnectionFault(_), _))
+                    if shared.qp.is_closing() =>
+                {
+                    break;
+                }
+                Err(error) => return Err(post_error(error)),
+            };
+            self.controls.push_back(PendingControl { close, ticket });
+            if let Some((write, consumed)) = update {
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .rx
+                    .commit_update(write, consumed);
+            }
+            // Arm the new ticket even if the CQ completed before submission returned.
+            cx.waker().wake_by_ref();
+        }
+        Ok(())
+    }
+
+    fn progress_sends(&mut self, cx: &mut Context<'_>) -> Result<bool> {
+        let drained = self.collect_data(cx)?;
+        self.collect_controls(cx)?;
+        match self.post_controls(cx, drained) {
+            Err(Error::WouldBlock) => cx.waker().wake_by_ref(),
+            other => other?,
+        }
+        Ok(drained && self.controls.is_empty())
+    }
+
+    fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.shared.life.progress.register(cx.waker());
+        if self.shared.life.aborted() {
+            let error = self.shared.state.lock().unwrap().post_failure.take();
+            return Poll::Ready(Err(
+                error.unwrap_or(Error::ConnectionFault("rrsocket aborted"))
+            ));
+        }
+        self.drain_receives(cx)?;
+        let sends_done = if self.send_error.is_some() {
+            false
+        } else {
+            match self.progress_sends(cx) {
+                Ok(done) => done,
+                Err(error) => {
+                    self.send_error = Some(error);
+                    self.shared.state.lock().unwrap().failed = true;
+                    self.shared.qp.abort();
+                    self.shared.writer.wake();
+                    false
+                }
+            }
+        };
+        let terminal = self.shared.state.lock().unwrap().shutdown.terminal();
+        if terminal && sends_done && !self.shared.qp.is_closing() {
+            self.shared.qp.request_close();
+        }
+        if !self.retired {
+            ready!(self.retirement.as_mut().poll(cx))?;
+            self.retired = true;
+        }
+        // An SQ failure or CM event can arrive before the final DATA and
+        // control notifications. Collect all ordered receives before EOF.
+        if !self.receives.keys.is_empty() || self.repost.is_some() || self.deferred.is_some() {
+            return Poll::Pending;
+        }
+        if let Some(error) = self.send_error.take() {
+            return Poll::Ready(Err(error));
+        }
+        if !terminal {
+            return Poll::Ready(Err(self.credit_flush.take().unwrap_or(
+                Error::ConnectionFault("rrsocket disconnected without protocol close"),
+            )));
+        }
+        if !sends_done {
+            return Poll::Pending;
+        }
+        match self.shared.qp.close_reason() {
+            Some(CloseReason::LocalClose | CloseReason::PeerDisconnected) => Poll::Ready(Ok(())),
+            _ => Poll::Ready(Err(Error::ConnectionFault("rrsocket retirement failed"))),
+        }
+    }
+}
+
+impl Future for RrsocketDriver {
+    type Output = Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut result = ready!(self.turn(cx));
+        self.done = true;
+        let shared = &self.shared;
+        if result.is_ok() && !shared.life.finish() {
+            result = Err(Error::ConnectionFault("rrsocket aborted during retirement"));
+        }
+        if result.is_err() {
+            shared.abort();
+        }
+        shared.state.lock().unwrap().retired = true;
+        shared.reader.wake();
+        shared.writer.wake();
+        Poll::Ready(result)
+    }
+}
+
+impl Drop for RrsocketDriver {
+    fn drop(&mut self) {
+        if !self.done {
+            self.shared.abort();
+        }
+    }
+}

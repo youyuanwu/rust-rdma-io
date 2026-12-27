@@ -6,7 +6,7 @@ use super::{Credit, Peer};
 use crate::v3::{RemoteAccess, RemoteRegion};
 use crate::{Error, Result};
 
-const LOW_WATER: usize = 2048;
+pub(super) const LOW_WATER: usize = 2048;
 const MAX_TRANSFER: usize = 65536;
 
 /// One DATA WRITE. `source` indexes the logical concatenation of the

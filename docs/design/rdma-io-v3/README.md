@@ -37,10 +37,12 @@ The credit-ring connector and both [read-ring](transport-migration.md#read-ring-
 endpoints require outbound READ capacity. Only the read ring samples the
 head during data transfer and assumes untorn four-byte RDMA READs.
 
-The [rrsocket (Rust rsocket) design](rrsocket.md) targets librdmacm stream
-interoperability. The [wire codecs and flow-control state](../../../rdma-io/src/v3/stream/rrsocket.rs)
-are available; async stream I/O and shutdown are not implemented yet. The existing
-[C-backed rsocket adapter](../rsocket/README.md) remains the reference peer.
+The experimental [rrsocket (Rust rsocket) stream](rrsocket.md) targets
+librdmacm interoperability over InfiniBand/RoCE. `RrsocketStream` supports
+futures I/O and optional Tokio I/O. Drive its `RrsocketDriver` independently
+of application I/O and the core driver. The [C-backed rsocket adapter](../rsocket/README.md)
+remains the reference peer. [Azure MANA loopback](rrsocket.md#live-validation-status)
+passed mixed-peer exchanges and full-duplex credit rollover.
 
 ## Library boundary
 

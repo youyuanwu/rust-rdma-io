@@ -158,9 +158,12 @@ The [internal submitter](../../../rdma-io/src/v3/post.rs) validates the
 buffer's protection domain and 32-bit SGE length before admission. SEND
 and WRITE use the selected payload; RECV and READ use the full writable view.
 All operations except RECV use the send queue and request a completion. Each call
-posts one WR. The [WR builders](../../../rdma-io/src/wr.rs) keep the single
-SGE on the stack through the posting callback, use a null list and zero
-entries for an empty range, and check `bad_wr` before the WR expires. No
+posts one WR. The [WR builders](../../../rdma-io/src/wr.rs) keep the SGEs
+on the stack through the posting callback, use a null list and zero
+entries for an empty range, and check `bad_wr` before the WR expires.
+Only [rrsocket](rrsocket.md) requests two send SGEs for a local wrap.
+Both ranges must belong to the QP's PD and their combined length must
+fit the remote grant. One completion retires both leases. No
 `.await` separates registry installation, the verbs call and confirmation.
 The waiting path waits for admission and produces a ticket; the public
 `submit` API also awaits that ticket.

@@ -259,7 +259,13 @@ impl Endpoint {
 }
 
 impl QueuePair {
-    pub(super) fn write_lane(&self, depth: usize) -> Result<Lane<op::Write<RegisteredBuf>>> {
+    pub(super) fn write_lane<B: op::Payload + 'static>(
+        &self,
+        depth: usize,
+    ) -> Result<Lane<op::Write<B>>>
+    where
+        op::Write<B>: LaneOp,
+    {
         self.0.lane(depth)
     }
 

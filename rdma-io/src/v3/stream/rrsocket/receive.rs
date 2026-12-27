@@ -167,6 +167,15 @@ impl ReceiveWindow {
     /// Post at most one update, including the initial second half. Call
     /// again while control slots are available. Only success commits a grant.
     pub fn try_update(&mut self, post: impl FnOnce(CreditWrite) -> Result<()>) -> Result<bool> {
+        let Some((write, consumed)) = self.next_update() else {
+            return Ok(false);
+        };
+        post(write)?;
+        self.commit_update(write, consumed);
+        Ok(true)
+    }
+
+    pub(super) fn next_update(&self) -> Option<(CreditWrite, u16)> {
         let half = self.receive.capacity() / 2;
         let (offset, descriptor) = if self.reusable >= half {
             let addr = self.receive.addr() + (self.next_slot * half) as u64;
@@ -175,21 +184,29 @@ impl ReceiveWindow {
         } else if self.pending() >= (self.window / 2).max(1) {
             (0, None)
         } else {
-            return Ok(false);
+            return None;
         };
         let consumed = self.released as u16;
-        post(CreditWrite {
-            table: self.table,
-            offset,
-            descriptor,
-            immediate: Credit::immediate(consumed, self.window),
-        })?;
+        Some((
+            CreditWrite {
+                table: self.table,
+                offset,
+                descriptor,
+                immediate: Credit::immediate(consumed, self.window),
+            },
+            consumed,
+        ))
+    }
+
+    // The driver is the sole publisher. Reads during posting can release
+    // additional records; charge only the snapshot that went on the wire.
+    pub(super) fn commit_update(&mut self, write: CreditWrite, consumed: u16) {
         self.advertised = consumed;
-        if descriptor.is_some() {
+        if write.descriptor.is_some() {
+            let half = self.receive.capacity() / 2;
             self.granted += half;
             self.reusable -= half;
             self.next_slot ^= 1;
         }
-        Ok(true)
     }
 }

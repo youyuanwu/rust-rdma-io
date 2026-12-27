@@ -305,9 +305,19 @@ impl Listener {
     /// [`PreparedQueuePair::establish`]. [`Error::ListenerClosed`] means
     /// the listener or its driver has stopped accepting connections.
     pub async fn prepare_accept(&self, depths: QueueDepths) -> Result<PreparedQueuePair> {
+        self.prepare_accept_with_sge(depths, 1).await
+    }
+
+    pub(super) async fn prepare_accept_with_sge(
+        &self,
+        depths: QueueDepths,
+        max_send_sge: u32,
+    ) -> Result<PreparedQueuePair> {
+        let mut attr = depths.attributes()?;
+        attr.max_send_sge = max_send_sge;
         let (setup, rx) = self
             .driver
-            .setup(depths.attributes()?)
+            .setup(attr)
             .map_err(|_| Error::ListenerClosed("driver shutting down"))?;
         self.accepts
             .unbounded_send(setup)
@@ -409,7 +419,18 @@ impl DriverHandle {
         addr: SocketAddr,
         depths: QueueDepths,
     ) -> Result<PreparedQueuePair> {
-        let (setup, rx) = self.setup(depths.attributes()?)?;
+        self.prepare_connect_with_sge(addr, depths, 1).await
+    }
+
+    pub(super) async fn prepare_connect_with_sge(
+        &self,
+        addr: SocketAddr,
+        depths: QueueDepths,
+        max_send_sge: u32,
+    ) -> Result<PreparedQueuePair> {
+        let mut attr = depths.attributes()?;
+        attr.max_send_sge = max_send_sge;
+        let (setup, rx) = self.setup(attr)?;
         self.tx
             .unbounded_send(Control::Resolve(addr, setup))
             .map_err(|_| EXITED)?;

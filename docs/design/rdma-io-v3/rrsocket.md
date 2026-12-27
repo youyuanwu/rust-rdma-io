@@ -3,16 +3,16 @@
 `rrsocket` is the native Rust implementation of the rsocket wire protocol.
 `rsocket` refers to the librdmacm implementation used as the reference peer.
 
-**In progress.** The generic CM handshake, prepared remote-write grants,
+**Experimental.** The generic CM handshake, prepared remote-write grants,
 [v1 header codec](../../../rdma-io/src/v3/stream/rrsocket.rs),
 [message codecs](../../../rdma-io/src/v3/stream/rrsocket/wire.rs) and
 hardware-independent [send](../../../rdma-io/src/v3/stream/rrsocket/send.rs)
 and [receive](../../../rdma-io/src/v3/stream/rrsocket/receive.rs) windows
-are implemented. Verbs posting, async stream progress, shutdown and live
-interoperability checks remain pending.
-Test `rrsocket` against the
-existing [Rust rsocket wrapper](../rsocket/README.md) in both client and
-server roles. The wrapper calls librdmacm directly, so it provides an
+back the [async stream](../../../rdma-io/src/v3/stream/rrsocket/live.rs)
+and [connection driver](../../../rdma-io/src/v3/stream/rrsocket/live/driver.rs).
+[MANA loopback](#live-validation-status) passed full-duplex credit rollover.
+The existing
+[Rust rsocket wrapper](../rsocket/README.md) calls librdmacm directly, so it provides an
 independent wire implementation without a separate C test peer. Keep the
 credit ring until both mixed pairings pass. The native stream must not
 negotiate a native ring tag or fall back to the wrapper.
@@ -170,11 +170,20 @@ actually posts an empty plain WRITE with a local work ID; it needs no reply.
 
 ## rrsocket stream and progress
 
+`RrsocketStream::connect(&handle, addr, config)` and
+`RrsocketStream::accept(&listener, config)` return a stream and its
+`RrsocketDriver`. Run the connection future alongside the core driver
+from establishment, including while the application is idle. Supervise
+setup and driver completion with deadlines. `flush` waits for local DATA
+completions, not peer consumption. Write shutdown is directional. Dropping
+the stream requests full close; dropping the unfinished driver aborts.
+The `released()` observer reports stream drop, not successful retirement.
+
 `SendWindow::try_write` plans one application call. Each `DataWrite`
 identifies a source range in the concatenated input, up to two local
-ranges and one remote destination. A local wrap needs two SGEs in one
-WRITE to preserve the plan; v3's existing single-SGE submitter does not
-yet support that case. Retire successful DATA operations in FIFO order
+ranges and one remote destination. A local wrap uses two registered range
+leases and two stack SGEs in one WRITE. The cursor traverses vectored
+input without restarting at each local range. Retire successful DATA operations in FIFO order
 with `completed()`. A `WriteError` includes the already accepted byte
 count so the stream can return that prefix and report the fault separately.
 
@@ -182,7 +191,9 @@ count so the stream can return that prefix and report the fault separately.
 `ReceiveWindow::on_data` and confirm successful reposts with `reposted`.
 `read_prefix` commits consumption only after a successful copy. Call
 `try_update` on startup and after reads, reposts or renewed control SQ
-capacity. Route incoming SGLs to `SendWindow::on_credit`, copying from
+capacity. The driver separates update planning and commit to avoid holding
+the shared mutex over verbs. Reads racing with a post count toward the next
+update. Route incoming SGLs to `SendWindow::on_credit`, copying from
 the requested byte offset in the local table. The [protocol tests](../../../rdma-io/src/v3/stream/rrsocket/protocol_tests.rs)
 exercise both windows without a driver or registered memory.
 
@@ -216,8 +227,11 @@ CQ and memory budgets; these values are not wire requirements. For example,
 eight 384-entry receive queues cannot share a 1024-entry v3 busy CQ.
 Reserve SQ space for controls even when DATA is blocked. The reference
 [preposts exactly its advertised window](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L950-L959).
-Native receive headroom is optional, not a wire requirement or a guarantee
-against RNR. Budget all physical receives, but never include extra slots
+The native driver preposts `recv_window + 4` receives for DATA plus
+control headroom, so `RrsocketConfig::default().queue_depths()` reserves
+384 sends and 388 receives while advertising 384 DATA credits. This is
+not a wire requirement or a guarantee against RNR. Budget all physical
+receives, but never include extra slots
 in credit updates. With `W_local = 32`, 36 posted receives and 16 records
 consumed, advertise 48, not 52. Do not silently increase shared CQ limits
 or advertise unposted receives.
@@ -246,6 +260,31 @@ Treat a flushed, now-redundant credit update as expected only after
 confirming terminal protocol closure. Preserve active-operation errors,
 failed DATA or required close controls, and retirement failures. A flush
 alone does not establish the cause of shutdown.
+
+## Live validation status
+
+On 2026-12-27, Azure MANA loopback with rdma-core 61 and the MANA-specific
+provider and rsocket compatibility libraries passed both mixed client/server
+directions: 524,301 patterned request bytes, write shutdown, 393,233 reply
+bytes and EOF. Native wraparound, crossed shutdown and half-close tests
+also passed in dedicated FD, shared FD and busy-poll modes. These are
+neither stock-library qualifications nor cross-host measurements.
+
+A separate full-duplex attempt with a 13-credit native window and 13
+posted receives timed out after 20 seconds with 31 requester and 31
+responder RNR notifications. Forced process teardown produced a kernel
+warning and an extra reported protection domain. Do not use a forced
+timeout as a normal shutdown mechanism.
+
+After reboot, the revised driver advertised the same 13 DATA credits but
+posted 17 receives. Both mixed pairings passed again. The [duplex test](../../../rdma-io-tests/tests/rsocket_async_tests.rs)
+with a native client and librdmacm server passed three times (0.22, 0.21
+and 0.23 seconds). Each trial checked 65,539 one-byte writes **in each
+direction** before the larger request, reply and shutdown. Neither RNR
+counter advanced and aggregate RDMA resources returned to baseline. The
+test now has an in-process deadline for orderly teardown. Since the VM
+also rebooted, this does not isolate receive headroom as the sole cause
+of the improvement.
 
 ## Implementation and acceptance gates
 

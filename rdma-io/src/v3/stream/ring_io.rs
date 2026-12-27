@@ -25,26 +25,32 @@ type Receive = op::Recv<RegisteredBuf>;
 type Write = op::Write<RegisteredBuf>;
 
 pub(super) struct Receives {
-    lane: Lane<Receive>,
-    keys: VecDeque<LaneKey<Receive>>,
+    pub lane: Lane<Receive>,
+    pub keys: VecDeque<LaneKey<Receive>>,
 }
 
 pub(super) fn prepost(
     prepared: &PreparedQueuePair,
     depth: usize,
 ) -> Result<(Submitted<Receive>, Receives)> {
-    let pd = prepared.pd();
+    let token = RegisteredBuf::register(prepared.pd(), vec![0; TOKEN_SIZE])?;
+    let token = prepared
+        .try_submit(op::Recv::new(token))
+        .map_err(post_error)?;
+    Ok((token, prepost_notifications(prepared, depth)?))
+}
+
+pub(super) fn prepost_notifications(
+    prepared: &PreparedQueuePair,
+    depth: usize,
+) -> Result<Receives> {
     let slots = RegisteredBufPool::new(
-        pd,
+        prepared.pd(),
         PoolConfig {
             buffer_size: 1,
             buffer_count: depth,
         },
     )?;
-    let token = RegisteredBuf::register(pd, vec![0; TOKEN_SIZE])?;
-    let token = prepared
-        .try_submit(op::Recv::new(token))
-        .map_err(post_error)?;
     let lane = prepared.recv_lane(depth)?;
     let mut keys = VecDeque::with_capacity(depth);
     for _ in 0..depth {
@@ -54,7 +60,7 @@ pub(super) fn prepost(
                 .map_err(post_error)?,
         );
     }
-    Ok((token, Receives { lane, keys }))
+    Ok(Receives { lane, keys })
 }
 
 pub(super) async fn exchange(

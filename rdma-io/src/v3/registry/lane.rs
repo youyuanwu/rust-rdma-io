@@ -8,6 +8,7 @@ use std::task::Poll;
 
 pub(in crate::v3) enum Stored {
     Write(op::Write<RegisteredBuf>),
+    SegmentedWrite(op::Write<op::WriteBuffers>),
     Recv(op::Recv<RegisteredBuf>),
     #[cfg(test)]
     Probe(op::tests::Probe),
@@ -36,6 +37,7 @@ macro_rules! lane_op {
 }
 
 lane_op!(op::Write<RegisteredBuf>, Write);
+lane_op!(op::Write<op::WriteBuffers>, SegmentedWrite);
 lane_op!(op::Recv<RegisteredBuf>, Recv);
 #[cfg(test)]
 lane_op!(op::tests::Probe, Probe);

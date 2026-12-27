@@ -169,11 +169,16 @@ impl<Q: Target> Submitter<Q> {
                         None => request.rdma(addr, rkey),
                     };
                 }
-                // SAFETY: post_single retains the SGE through the call, and
+                // SAFETY: post_stack borrows the SGEs through the call, and
                 // the registry retains the DMA payload through completion.
-                request.post_single(prepared.sge, |wr, bad| unsafe {
+                let post = |wr: &mut ibv_send_wr, bad: &mut *mut ibv_send_wr| unsafe {
                     self.qp.post_send(wr, bad)
-                })
+                };
+                match (prepared.sge, prepared.second) {
+                    (Some(first), Some(second)) => request.post_stack(&mut [first, second], post),
+                    (mut first, None) => request.post_stack(first.as_mut_slice(), post),
+                    (None, Some(_)) => unreachable!("second SGE requires the first"),
+                }
             }
             None => {
                 // SAFETY: as for SEND, with an exclusive destination lease.

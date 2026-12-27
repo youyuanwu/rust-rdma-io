@@ -1,12 +1,14 @@
 //! `rrsocket` (Rust rsocket): rsocket v1 wire formats and flow control.
-//! The caller drives ordered completions, owns DMA leases and handles shutdown.
+//! Drive [`RrsocketDriver`] alongside the stream and the core RDMA driver.
 //! Only `WouldBlock` is retryable. A protocol or posting fault requires teardown.
 #![forbid(unsafe_code)]
 
+mod live;
 mod receive;
 mod send;
 mod wire;
 
+pub use live::{RrsocketConfig, RrsocketDriver, RrsocketStream};
 pub use receive::{CreditWrite, ReceiveWindow, RecordId};
 pub use send::{DataWrite, SendWindow, WriteError};
 pub use wire::{Control, Credit, Message};
