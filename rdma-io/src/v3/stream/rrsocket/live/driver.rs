@@ -30,6 +30,7 @@ pub struct RrsocketDriver {
     peer_table: RemoteRegion,
     slots: RegisteredBufPool,
     controls: VecDeque<PendingControl>,
+    drain_on_release: bool,
     credit_flush: Option<Error>,
     send_error: Option<Error>,
     retirement: BoxFuture<'static, Result<()>>,
@@ -57,6 +58,7 @@ impl RrsocketDriver {
             peer_table,
             slots,
             controls: VecDeque::with_capacity(CONTROL_SLOTS.into()),
+            drain_on_release: false,
             repost: None,
             deferred: None,
             credit_flush: None,
@@ -65,6 +67,26 @@ impl RrsocketDriver {
             retired: false,
             done: false,
         })
+    }
+
+    /// Choose how to close the connection when the application drops the stream.
+    ///
+    /// By default, drop requests full close like librdmacm's `rclose()`. If the
+    /// peer is still writing, this can send `DISCONNECT` after `SHUTDOWN`.
+    /// Unlike `rclose()`, which ignores the result of `rshutdown(SHUT_RDWR)`,
+    /// this driver reports failures of required close controls.
+    ///
+    /// Enable this for callers such as gRPC that may drop the reader immediately
+    /// after write shutdown. Instead of sending a second control on drop, the
+    /// driver finishes write shutdown, discards inbound bytes and returns credits
+    /// until peer EOF. This changes close sequencing, not error handling.
+    /// Explicit write shutdown alone never discards readable bytes.
+    ///
+    /// When enabled, bound the driver with a deadline and abort if the peer
+    /// never closes.
+    pub fn drain_on_release(mut self, enabled: bool) -> Self {
+        self.drain_on_release = enabled;
+        self
     }
 
     /// Observe application release independently of directional write shutdown.
@@ -218,23 +240,38 @@ impl RrsocketDriver {
 
     fn post_controls(&mut self, cx: &mut Context<'_>, drained: bool) -> Result<()> {
         let shared = &self.shared;
+        if self.drain_on_release && shared.life.is_released() {
+            let mut state = shared.state.lock().unwrap();
+            state.shutdown.sealed = true;
+            if state.shutdown.peer.is_none() {
+                // Consume one bounded prefix without copying from DMA memory.
+                match state.rx.read_prefix(usize::MAX, |_, _| Ok(())) {
+                    Ok(_) => {
+                        drop(state);
+                        cx.waker().wake_by_ref();
+                    }
+                    Err(Error::WouldBlock) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         while self.controls.len() < usize::from(CONTROL_SLOTS) && !shared.qp.is_closing() {
             let (close, update) = {
                 let state = shared.state.lock().unwrap();
                 if state.shutdown.terminal() {
                     break;
                 }
-                let released = shared.life.is_released();
+                let disconnect = !self.drain_on_release && shared.life.is_released();
                 // Application I/O may have posted another batch since collection.
                 let close = if drained
                     && state.tx.as_ref().is_some_and(|tx| tx.keys.is_empty())
                     && !self.controls.iter().any(|c| c.close.is_some())
                 {
-                    state.shutdown.next(released)
+                    state.shutdown.next(disconnect)
                 } else {
                     None
                 };
-                let update = if close.is_none() && !released && state.shutdown.peer.is_none() {
+                let update = if close.is_none() && !disconnect && state.shutdown.peer.is_none() {
                     state.rx.next_update()
                 } else {
                     None

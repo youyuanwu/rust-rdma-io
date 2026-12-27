@@ -175,8 +175,8 @@ actually posts an empty plain WRITE with a local work ID; it needs no reply.
 `RrsocketDriver`. Run the connection future alongside the core driver
 from establishment, including while the application is idle. Supervise
 setup and driver completion with deadlines. `flush` waits for local DATA
-completions, not peer consumption. Write shutdown is directional. Dropping
-the stream requests full close; dropping the unfinished driver aborts.
+completions, not peer consumption. Write shutdown is directional. By default,
+dropping the stream requests full close; dropping the unfinished driver aborts.
 The `released()` observer reports stream drop, not successful retirement.
 
 `SendWindow::try_write` plans one application call. Each `DataWrite`
@@ -263,8 +263,16 @@ confirming terminal protocol closure. Preserve active-operation errors,
 failed DATA or required close controls, and retirement failures. A flush
 alone does not establish the cause of shutdown.
 
-Dropping the reader after a completed local SHUTDOWN requests a second
-control, DISCONNECT. The peer may already be sending its own DISCONNECT
+By default, dropping the stream while the peer can still write requests a full
+close, even after a completed local SHUTDOWN. This matches librdmacm v61's
+[rclose](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L3555-L3577),
+which calls `rshutdown(SHUT_RDWR)` if still connected. Error reporting differs:
+`rclose` ignores that call's result, and `rshutdown` ignores the return value
+of its [final send completion wait](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L3524-L3525).
+A successful reference close therefore does not prove that every close WRITE
+succeeded.
+
+The follow-up DISCONNECT can race with a peer sending its own DISCONNECT
 and closing the QP. For this follow-up WRITE only, defer `IBV_WC_WR_FLUSH_ERR`
 until ordered receives drain and the QP retires. Require a peer DISCONNECT
 control, `PeerDisconnected` and no [late CM failure](teardown.md).
@@ -273,6 +281,15 @@ successful local DISCONNECT. All other completion errors remain fatal,
 regardless of CM event ordering. Applications expecting no more data can
 avoid the race by reading through EOF under a deadline before dropping
 the stream.
+
+For frameworks that release the reader as soon as write shutdown completes,
+use `driver.drain_on_release(true)` before spawning the connection driver.
+On stream drop it seals writes and finishes the normal half-close instead
+of requesting a second DISCONNECT. While the peer can still send, the driver
+discards abandoned input in bounded prefixes without copying and continues
+to return credits. Explicit write shutdown alone leaves the reader intact.
+Bound driver completion with a deadline and abort if the peer never closes.
+Transport retirement does not verify the contents of abandoned TLS records.
 
 ## Live validation status
 
@@ -332,6 +349,21 @@ in code review. A [local lifecycle test](../../../rdma-io/src/v3/remote.rs)
 injects `CmFailure` after `PeerDisconnected` and verifies that the failure
 remains observable even when DMA retirement succeeds. This case was not
 observed on the VMs.
+
+### gRPC connection release
+
+In a separate cross-host gRPC investigation on 2026-12-27, five SharedFd
+connections reproduced client WC 21/vendor `0x3ff` on the second DISCONNECT
+after SHUTDOWN. The peer DISCONNECT and CM disconnect were observed, with no
+CM failure. Both roles sometimes posted a second close in successful runs.
+
+With drain-on-release enabled on both endpoints, all 25 instrumented trials
+passed. None of the 180 endpoint traces across 90 connections posted a second
+close. Twelve uninstrumented trials also passed. Together they completed
+2,424,823 RPCs across SharedFd, dedicated FD and busy polling. A separate
+[one-credit test](../../../rdma-io-tests/tests/safe_api_tests/rings.rs)
+checked that a peer could finish a reply larger than the window after a
+partially read record was abandoned, with and without explicit write shutdown.
 
 ### FIFO send storage
 

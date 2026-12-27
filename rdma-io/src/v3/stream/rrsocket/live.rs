@@ -87,10 +87,10 @@ impl Shutdown {
             || (self.local == Some(Control::Shutdown) && self.peer == Some(Control::Shutdown))
     }
 
-    fn next(&self, released: bool) -> Option<Control> {
+    fn next(&self, disconnect: bool) -> Option<Control> {
         if self.terminal() || self.disconnect_flush.is_some() {
             None
-        } else if released || (self.sealed && self.peer.is_some()) {
+        } else if disconnect || (self.sealed && self.peer.is_some()) {
             Some(Control::Disconnect)
         } else if self.sealed && self.local.is_none() {
             Some(Control::Shutdown)
@@ -181,7 +181,8 @@ impl AbortTarget for Shared {
 
 /// Experimental native rsocket v1 byte stream for IP-addressed RC with
 /// WRITE_WITH_IMM. Apply caller deadlines to setup and driver retirement.
-/// Closing writes keeps the read direction open. Drop requests full close.
+/// Closing writes keeps the read direction open. Drop requests full close
+/// unless [`RrsocketDriver::drain_on_release`] is enabled.
 pub struct RrsocketStream {
     shared: Arc<Shared>,
 }

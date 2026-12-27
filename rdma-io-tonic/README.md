@@ -146,8 +146,12 @@ for error propagation and bounded setup and shutdown.
 
 Use `RrsocketStream` and `RrsocketConfig` with the same factories and
 connection supervision. The [native rsocket protocol](../docs/design/rdma-io-v3/rrsocket.md)
-uses SHUTDOWN for a write half-close and requests DISCONNECT on adapter
-drop, rather than the ring FIN exchange.
+uses SHUTDOWN for a write half-close and by default requests DISCONNECT
+on adapter drop, rather than the ring FIN exchange. For gRPC, spawn
+`connection_driver.drain_on_release(true)` on both endpoints so adapter
+drop after SHUTDOWN waits for peer EOF without posting a second close.
+Keep the [shutdown deadline and abort handle](#supervised-shutdown):
+the peer may never close.
 
 ### TLS (mTLS with OpenSSL)
 
