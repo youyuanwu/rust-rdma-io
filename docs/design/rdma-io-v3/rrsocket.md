@@ -1,9 +1,12 @@
-# Native rsocket stream: wire protocol and v3 design
+# rrsocket (Rust rsocket): wire protocol and v3 design
+
+`rrsocket` is the native Rust implementation of the rsocket wire protocol.
+`rsocket` refers to the librdmacm implementation used as the reference peer.
 
 **In progress.** The generic CM handshake, prepared remote-write grants and
-[v1 header codec](../../../rdma-io/src/v3/stream/rsocket.rs) are implemented.
+[v1 header codec](../../../rdma-io/src/v3/stream/rrsocket.rs) are implemented.
 The data path, shutdown and live interoperability checks remain pending.
-Test the native v3 stream against the
+Test `rrsocket` against the
 existing [Rust rsocket wrapper](../rsocket/README.md) in both client and
 server roles. The wrapper calls librdmacm directly, so it provides an
 independent wire implementation without a separate C test peer. Keep the
@@ -161,13 +164,13 @@ actually posts an empty plain WRITE with a local work ID; it needs no reply.
   not prove a destination address or freeze DMA memory. Never follow
   peer data as a local pointer or mutate a live remote-write table.
 
-## Native stream and progress
+## rrsocket stream and progress
 
 Follow the existing [stream split](../../../rdma-io/src/v3/stream/mod.rs):
-`RsocketStream` handles application I/O, `RsocketDriver` processes ordered
+`RrsocketStream` handles application I/O, `RrsocketDriver` processes ordered
 notifications, reposts, credits and shutdown, and the v3 driver polls the
 hardware. The protocol must progress even with no reader or writer polling.
-Use separate rsocket state, not the credit ring's offset, fixed-size
+Use separate `rrsocket` state, not the credit ring's offset, fixed-size
 record, padding, or final READ logic.
 
 Match [C send policy](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L2797-L2878)
@@ -259,7 +262,7 @@ alone does not establish the cause of shutdown.
 
 | Client | Server | Purpose |
 |---|---|---|
-| Native v3 | Rust rsocket wrapper | Verify native connection initiation and data exchange |
-| Rust rsocket wrapper | Native v3 | Verify native acceptance and data exchange |
-| Native v3 | Native v3 | Verify native end-to-end behavior |
-| Rust rsocket wrapper | Rust rsocket wrapper | Establish the librdmacm baseline |
+| `rrsocket` | `rsocket` | Verify native connection initiation and data exchange |
+| `rsocket` | `rrsocket` | Verify native acceptance and data exchange |
+| `rrsocket` | `rrsocket` | Verify native end-to-end behavior |
+| `rsocket` | `rsocket` | Establish the librdmacm baseline |

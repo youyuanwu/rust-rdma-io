@@ -1,4 +1,4 @@
-//! Native rsocket v1 connection data for IP-addressed RC streams.
+//! `rrsocket` (Rust rsocket): native v3 codec for the rsocket v1 wire protocol.
 //! This codec does not implement stream progress or shutdown.
 #![forbid(unsafe_code)]
 
@@ -39,11 +39,11 @@ pub fn encode_handshake(
             && receive.addr() < table.addr() + TABLE_BYTES as u64)
     {
         return Err(Error::InvalidArg(
-            "invalid rsocket grants or credits".into(),
+            "invalid rrsocket grants or credits".into(),
         ));
     }
     let half = u32::try_from(receive.capacity() / 2)
-        .map_err(|_| Error::InvalidArg("rsocket receive half exceeds u32".into()))?;
+        .map_err(|_| Error::InvalidArg("rrsocket receive half exceeds u32".into()))?;
     let mut data = vec![0; HEADER_SIZE];
     data[0] = 1;
     data[1] = IOMAP | if cfg!(target_endian = "big") { NET } else { 0 };
@@ -74,11 +74,11 @@ pub fn decode_handshake(data: &[u8]) -> Result<Peer> {
         || data[4..7] != [0; 3]
         || data[20..24] != SLOTS.to_be_bytes()
     {
-        return Err(Error::ConnectionFault("invalid rsocket CM header"));
+        return Err(Error::ConnectionFault("invalid rrsocket CM header"));
     }
     let credits = u16::from_be_bytes(data[2..4].try_into().unwrap());
     if credits == 0 {
-        return Err(Error::ConnectionFault("zero rsocket credit window"));
+        return Err(Error::ConnectionFault("zero rrsocket credit window"));
     }
     let region = |entry: &[u8], bytes| {
         RemoteRegion::new(
@@ -87,7 +87,7 @@ pub fn decode_handshake(data: &[u8]) -> Result<Peer> {
             bytes,
             RemoteAccess::Write,
         )
-        .map_err(|_| Error::ConnectionFault("invalid rsocket CM grant"))
+        .map_err(|_| Error::ConnectionFault("invalid rrsocket CM grant"))
     };
     Ok(Peer {
         credits,

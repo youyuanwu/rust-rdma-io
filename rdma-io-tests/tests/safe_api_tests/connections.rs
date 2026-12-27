@@ -16,7 +16,7 @@ async fn safe_v3_resolved_context_survives_probe_and_device_list_drop() {
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_cm_private_data_and_early_remote_write() {
-    use rdma_io::v3::stream::rsocket::{decode_handshake, encode_handshake};
+    use rdma_io::v3::stream::rrsocket::{decode_handshake, encode_handshake};
     use rdma_io::v3::{CmHandshake, RecvEvent, SharedRegisteredMemory, op};
 
     run_v3_modes(require_v3_device!(ib), async |handle, progress| {
