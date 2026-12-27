@@ -542,6 +542,24 @@ mod tests {
     use super::RemoteAccess::*;
     use super::*;
 
+    #[test]
+    fn reciprocal_cm_failure_preserves_first_reason_and_dma_retirement() {
+        use crate::v3::CloseReason;
+
+        let life = Arc::new(Lifecycle::new());
+        life.finish(CloseReason::PeerDisconnected);
+        assert!(!life.cm_failed());
+        life.finish(CloseReason::CmFailure);
+        assert!(life.exports.retired().now_or_never().is_none());
+        drop(RetiredQp(life.clone()));
+        life.exports.retired().now_or_never().unwrap().unwrap();
+        assert_eq!(
+            life.closed().now_or_never(),
+            Some(CloseReason::PeerDisconnected)
+        );
+        assert!(life.cm_failed());
+    }
+
     #[test_log::test]
     fn unresolved_and_failed_exports_retain_the_registration_without_retry() {
         use crate::mr::release_test::fail_release;

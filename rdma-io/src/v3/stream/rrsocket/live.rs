@@ -9,7 +9,8 @@ use futures::task::AtomicWaker;
 use futures_io::{AsyncRead, AsyncWrite};
 
 use super::super::{
-    AbortTarget, DEFAULT_RING_CAPACITY, StreamAbort, lifecycle::Lifecycle, post_error, ring_io,
+    AbortTarget, DEFAULT_RING_CAPACITY, StreamAbort, flushed, lifecycle::Lifecycle, post_error,
+    ring_io,
 };
 use super::{
     Control, DataWrite, ReceiveWindow, SendWindow, TABLE_BYTES, decode_handshake, encode_handshake,
@@ -76,6 +77,7 @@ struct Shutdown {
     sealed: bool,
     local: Option<Control>,
     peer: Option<Control>,
+    disconnect_flush: Option<Error>,
 }
 
 impl Shutdown {
@@ -86,7 +88,7 @@ impl Shutdown {
     }
 
     fn next(&self, released: bool) -> Option<Control> {
-        if self.terminal() {
+        if self.terminal() || self.disconnect_flush.is_some() {
             None
         } else if released || (self.sealed && self.peer.is_some()) {
             Some(Control::Disconnect)
@@ -95,6 +97,36 @@ impl Shutdown {
         } else {
             None
         }
+    }
+
+    fn completed(&mut self, control: Control, result: Result<()>) -> Result<()> {
+        if control == Control::Disconnect
+            && self.local == Some(Control::Shutdown)
+            && flushed(&result)
+        {
+            // The peer DISCONNECT may still be queued behind other receives.
+            self.disconnect_flush = result.err();
+        } else {
+            result?;
+            self.local = Some(control);
+        }
+        Ok(())
+    }
+
+    fn check_disconnect(&mut self, reason: Option<CloseReason>, cm_failed: bool) -> Result<()> {
+        if let Some(error) = self.disconnect_flush.take() {
+            if self.peer != Some(Control::Disconnect)
+                || reason != Some(CloseReason::PeerDisconnected)
+                || cm_failed
+            {
+                return Err(error);
+            }
+            tracing::debug!(%error, "peer closed before redundant rrsocket DISCONNECT completed");
+        }
+        if cm_failed {
+            return Err(Error::ConnectionFault("rrsocket CM teardown failed"));
+        }
+        Ok(())
     }
 
     fn received(&mut self, control: Control) -> Result<()> {
@@ -588,6 +620,107 @@ mod tests {
         local_first.received(Control::Shutdown).unwrap();
         assert!(local_first.terminal());
         assert_eq!(local_first.next(true), None);
+    }
+
+    #[test]
+    fn drop_after_half_close_requires_both_peer_disconnect_events() {
+        let flush = || Error::WorkCompletion {
+            status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+            vendor_err: 77,
+        };
+        let half_closed = || Shutdown {
+            sealed: true,
+            local: Some(Control::Shutdown),
+            ..Default::default()
+        };
+        for peer_first in [false, true] {
+            let mut close = half_closed();
+            assert_eq!(close.next(true), Some(Control::Disconnect));
+            if peer_first {
+                close.received(Control::Disconnect).unwrap();
+            }
+            close.completed(Control::Disconnect, Err(flush())).unwrap();
+            assert_eq!(close.next(true), None);
+            if !peer_first {
+                assert!(!close.terminal());
+                close.received(Control::Disconnect).unwrap();
+            }
+            close
+                .check_disconnect(Some(CloseReason::PeerDisconnected), false)
+                .unwrap();
+            assert_eq!(close.local, Some(Control::Shutdown));
+        }
+        for (peer, reason, cm_failed) in [
+            (None, CloseReason::PeerDisconnected, false),
+            (
+                Some(Control::Shutdown),
+                CloseReason::PeerDisconnected,
+                false,
+            ),
+            (Some(Control::Disconnect), CloseReason::LocalClose, false),
+            (Some(Control::Disconnect), CloseReason::QpFailure, false),
+            (
+                Some(Control::Disconnect),
+                CloseReason::PeerDisconnected,
+                true,
+            ),
+        ] {
+            let mut close = half_closed();
+            close.completed(Control::Disconnect, Err(flush())).unwrap();
+            if let Some(peer) = peer {
+                close.received(peer).unwrap();
+            }
+            assert!(matches!(
+                close.check_disconnect(Some(reason), cm_failed),
+                Err(Error::WorkCompletion { vendor_err: 77, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn required_close_and_general_errors_are_never_deferred() {
+        for control in [Control::Shutdown, Control::Disconnect] {
+            let failure = Error::WorkCompletion {
+                status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+                vendor_err: 77,
+            };
+            assert!(
+                Shutdown::default()
+                    .completed(control, Err(failure))
+                    .is_err()
+            );
+        }
+        for peer_first in [false, true] {
+            let mut close = Shutdown::default();
+            close.completed(Control::Shutdown, Ok(())).unwrap();
+            assert_eq!(close.next(true), Some(Control::Disconnect));
+            if peer_first {
+                close.received(Control::Disconnect).unwrap();
+            }
+            let failure = Error::WorkCompletion {
+                status: rdma_io_sys::IBV_WC_GENERAL_ERR,
+                vendor_err: 0x3ff,
+            };
+            assert!(matches!(
+                close.completed(Control::Disconnect, Err(failure)),
+                Err(Error::WorkCompletion {
+                    status: rdma_io_sys::IBV_WC_GENERAL_ERR,
+                    vendor_err: 0x3ff
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn successful_close_write_does_not_hide_a_late_cm_failure() {
+        let mut close = Shutdown::default();
+        close.completed(Control::Disconnect, Ok(())).unwrap();
+        close.received(Control::Disconnect).unwrap();
+        assert!(
+            close
+                .check_disconnect(Some(CloseReason::PeerDisconnected), true)
+                .is_err()
+        );
     }
 
     #[test]

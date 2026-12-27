@@ -1,6 +1,6 @@
 //! Application handles never own a CQ reader or keep a retired QP alive.
 
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::channel::oneshot;
@@ -38,6 +38,7 @@ pub(super) struct Lifecycle {
     pub(super) request: AtomicU8,
     pub(super) exports: Exports,
     reason: OnceLock<CloseReason>,
+    cm_failed: AtomicBool,
     sender: Mutex<Option<oneshot::Sender<CloseReason>>>,
     closed: Shared<oneshot::Receiver<CloseReason>>,
 }
@@ -49,12 +50,17 @@ impl Lifecycle {
             request: AtomicU8::new(RUNNING),
             exports: Exports::default(),
             reason: OnceLock::new(),
+            cm_failed: AtomicBool::new(false),
             sender: Mutex::new(Some(sender)),
             closed: receiver.shared(),
         }
     }
 
     pub(super) fn finish(&self, reason: CloseReason) {
+        // The reciprocal disconnect can fail after PeerDisconnected was published.
+        if reason == CloseReason::CmFailure {
+            self.cm_failed.store(true, Ordering::Release);
+        }
         if self.reason.set(reason).is_ok() {
             let sender = self.sender.lock().unwrap().take().expect("first close");
             let _ = sender.send(reason);
@@ -64,8 +70,11 @@ impl Lifecycle {
     pub(super) fn is_closing(&self) -> bool {
         // Abort publishes the reason before waking the driver. An observer
         // may run synchronously inside that notification.
-        self.request.load(std::sync::atomic::Ordering::Acquire) != RUNNING
-            || self.reason.get().is_some()
+        self.request.load(Ordering::Acquire) != RUNNING || self.reason.get().is_some()
+    }
+
+    pub(super) fn cm_failed(&self) -> bool {
+        self.cm_failed.load(Ordering::Acquire)
     }
 
     pub(super) async fn closed(&self) -> CloseReason {
@@ -552,6 +561,13 @@ impl QueuePair {
 
     pub fn close_reason(&self) -> Option<CloseReason> {
         self.0.life.reason.get().copied()
+    }
+
+    /// Whether CM failed, including a failed reciprocal disconnect after
+    /// [`Self::closed`] reported [`CloseReason::PeerDisconnected`]. Check
+    /// after [`Self::retired`] succeeds for the final local CM outcome.
+    pub fn cm_failed(&self) -> bool {
+        self.0.life.cm_failed()
     }
 }
 

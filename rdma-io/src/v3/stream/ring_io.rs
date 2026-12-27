@@ -692,7 +692,9 @@ impl Notifications {
                 StreamRole::Connector => CloseReason::LocalClose,
                 StreamRole::Acceptor => CloseReason::PeerDisconnected,
             };
-            return if qp.close_reason() == Some(expected) {
+            return if qp.cm_failed() {
+                Poll::Ready(Err(Error::ConnectionFault("ring CM teardown failed")))
+            } else if qp.close_reason() == Some(expected) {
                 Poll::Ready(Ok(()))
             } else {
                 Poll::Ready(Err(Error::ConnectionFault("unexpected ring disconnect")))

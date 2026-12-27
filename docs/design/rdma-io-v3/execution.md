@@ -202,6 +202,7 @@ each session independently rather than racing every operation against failure.
 | `qp.closed().await -> CloseReason` | Wait for the first confirmed terminal reason, or return it immediately if already known. |
 | `qp.close_reason() -> Option<CloseReason>` | Inspect the same reason without waiting or consuming it. |
 | `qp.retired().await -> Result<()>` | Wait for local WR retirement and any required responder drain. Does not collect results or reclaim grants. |
+| `qp.cm_failed() -> bool` | Inspect CM failure independently of the first reason. Check after successful retirement for the final local outcome, including a failed reciprocal disconnect. |
 
 None of these methods initiates shutdown. `request_close()` requests
 graceful shutdown without waiting. Store the first terminal reason in shared

@@ -160,6 +160,10 @@ bound the preceding graceful send drain or prove DMA has stopped.
 
 Abort bypasses the CM wait. A confirmed QP, CQ or device failure does not
 wait for CM either. Once published, the first terminal reason is immutable.
+The driver records CM failure separately: the reciprocal disconnect can
+fail after `PeerDisconnected` was published. After `qp.retired()` succeeds,
+check `qp.cm_failed()` before declaring a clean close. A CM failure does
+not invalidate an established DMA retirement barrier or prevent reclamation.
 Closure notification and route retirement are separate: on usable CQs,
 keep collecting successful managed receives through the final drain.
 The first flush stops both queues before dispatch wakes waiters, so a

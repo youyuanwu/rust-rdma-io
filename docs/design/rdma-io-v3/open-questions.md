@@ -20,11 +20,9 @@ implementation or hardware test results. Each blocker applies to the layer named
 
 ### RDMA core
 
-- [ ] **Late CM errors after peer disconnect.** The first terminal reason
-  can already be `PeerDisconnected` when the reciprocal CM call fails.
-  Preserve that reason and DMA retirement semantics, but make the late
-  failure observable independently. Inject errors before and after the
-  reciprocal call. This is separate from the stream protocol in #99.
+- [x] **Late CM errors after peer disconnect.** Check `qp.cm_failed()`
+  after [retirement](teardown.md) without changing the first terminal
+  reason or the DMA reclamation barrier.
 - [x] **Blocking: graceful shutdown can hang.** With the current
   [infinite receiver-not-ready retry setting](../../../rdma-io/src/cm.rs#L105),
   an accepted SEND may never complete if the peer stops posting receives.

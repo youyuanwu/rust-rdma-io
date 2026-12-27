@@ -195,8 +195,12 @@ impl RrsocketDriver {
             };
             let close = self.controls.pop_front().unwrap().close;
             if let Some(control) = close {
-                result?;
-                self.shared.state.lock().unwrap().shutdown.local = Some(control);
+                self.shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .shutdown
+                    .completed(control, result)?;
                 self.shared.writer.wake();
             } else if flushed(&result) {
                 // The matching peer close may still be behind a CQ batch.
@@ -317,6 +321,13 @@ impl RrsocketDriver {
         if let Some(error) = self.send_error.take() {
             return Poll::Ready(Err(error));
         }
+        let reason = self.shared.qp.close_reason();
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .shutdown
+            .check_disconnect(reason, self.shared.qp.cm_failed())?;
         if !terminal {
             return Poll::Ready(Err(self.credit_flush.take().unwrap_or(
                 Error::ConnectionFault("rrsocket disconnected without protocol close"),
@@ -325,7 +336,7 @@ impl RrsocketDriver {
         if !sends_done {
             return Poll::Pending;
         }
-        match self.shared.qp.close_reason() {
+        match reason {
             Some(CloseReason::LocalClose | CloseReason::PeerDisconnected) => Poll::Ready(Ok(())),
             _ => Poll::Ready(Err(Error::ConnectionFault("rrsocket retirement failed"))),
         }

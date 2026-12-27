@@ -261,6 +261,17 @@ confirming terminal protocol closure. Preserve active-operation errors,
 failed DATA or required close controls, and retirement failures. A flush
 alone does not establish the cause of shutdown.
 
+Dropping the reader after a completed local SHUTDOWN requests a second
+control, DISCONNECT. The peer may already be sending its own DISCONNECT
+and closing the QP. For this follow-up WRITE only, defer `IBV_WC_WR_FLUSH_ERR`
+until ordered receives drain and the QP retires. Require a peer DISCONNECT
+control, `PeerDisconnected` and no [late CM failure](teardown.md).
+Otherwise report the failure. Never retry the WRITE or count a flush as a
+successful local DISCONNECT. All other completion errors remain fatal,
+regardless of CM event ordering. Applications expecting no more data can
+avoid the race by reading through EOF under a deadline before dropping
+the stream.
+
 ## Live validation status
 
 On 2026-12-27, Azure MANA loopback with rdma-core 61 and the MANA-specific
@@ -285,6 +296,40 @@ counter advanced and aggregate RDMA resources returned to baseline. The
 test now has an in-process deadline for orderly teardown. Since the VM
 also rebooted, this does not isolate receive headroom as the sole cause
 of the improvement.
+
+### MANA close race versus CM failure
+
+The observed failure was a **work completion error**, not a reported
+RDMA CM disconnect failure. Cross-host MANA testing reproduced client
+WC 21/vendor `0x3ff` with eight dedicated-FD connections, 4,097-byte
+echoes and depth 16. The
+failed WRITE was the follow-up DISCONNECT after successful SHUTDOWN;
+the peer DISCONNECT and CM event had both arrived. `PeerDisconnected`
+means the peer initiated CM teardown, not that CM failed. The timing
+does not establish the cause of the WRITE error.
+
+MANA defines `0x3ff` as the [hardware error range
+maximum](https://github.com/linux-rdma/rdma-core/blob/v61.0/providers/mana/gdma.h#L287-L289),
+not a [flush](https://github.com/linux-rdma/rdma-core/blob/v61.0/providers/mana/cq.c#L386-L395).
+An experimental exception for this code was rejected because the result
+depended on when CM stopped admission. In the same experiment, waiting for
+EOF before drop passed six eight-connection and three two-connection
+dedicated-FD repetitions plus two-connection SharedFd and busy checks
+without invoking the exception.
+
+On 2026-12-27, a review of 1,018 archived client and server logs from
+four net-bench campaigns (`rrsocket-mana`, `credit-regions`, `small-pipeline`
+and `rsocket-matched`) found no `CM disconnect failed` or
+`timed out waiting for CM disconnect` messages. Three client logs recorded
+WC 21/vendor `0x3ff`: two runs failed and one experimental run logged it
+at debug level and returned success under the rejected exception.
+These are log counts, not a failure rate.
+
+The [late CM failure check](teardown.md) addresses a separate case found
+in code review. A [local lifecycle test](../../../rdma-io/src/v3/remote.rs)
+injects `CmFailure` after `PeerDisconnected` and verifies that the failure
+remains observable even when DMA retirement succeeds. This case was not
+observed on the VMs.
 
 ## Implementation and acceptance gates
 

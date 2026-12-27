@@ -795,6 +795,11 @@ impl SendRecvDriver {
             Phase::Closing
                 if matches!(self.retirement, Retirement::Retired) && state.receives.is_empty() =>
             {
+                if control.qp.cm_failed() {
+                    return Poll::Ready(Err(Error::ConnectionFault(
+                        "SEND/RECV CM teardown failed",
+                    )));
+                }
                 return Poll::Ready(Ok(()));
             }
             _ => {}
