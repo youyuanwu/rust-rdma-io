@@ -323,6 +323,13 @@ impl RrsocketDriver {
         Ok(drained && self.controls.is_empty())
     }
 
+    fn fail_send(&mut self, error: Error) {
+        self.send_error = Some(error);
+        self.shared.state.lock().unwrap().failed = true;
+        self.shared.qp.abort();
+        self.shared.writer.wake();
+    }
+
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         self.shared.life.progress.register(cx.waker());
         if self.shared.life.aborted() {
@@ -331,17 +338,16 @@ impl RrsocketDriver {
                 error.unwrap_or(Error::ConnectionFault("rrsocket aborted"))
             ));
         }
-        self.drain_receives(cx)?;
+        if let Err(error) = self.drain_receives(cx) {
+            return Poll::Ready(Err(self.send_error.take().unwrap_or(error)));
+        }
         let sends_done = if self.send_error.is_some() {
             false
         } else {
             match self.progress_sends(cx) {
                 Ok(done) => done,
                 Err(error) => {
-                    self.send_error = Some(error);
-                    self.shared.state.lock().unwrap().failed = true;
-                    self.shared.qp.abort();
-                    self.shared.writer.wake();
+                    self.fail_send(error);
                     false
                 }
             }
@@ -350,8 +356,12 @@ impl RrsocketDriver {
         if terminal && sends_done && !self.shared.qp.is_closing() {
             self.shared.qp.request_close();
         }
-        if !self.retired {
-            ready!(self.retirement.as_mut().poll(cx))?;
+        if !self.retired
+            && let Poll::Ready(result) = self.retirement.as_mut().poll(cx)
+        {
+            if let Err(error) = result {
+                return Poll::Ready(Err(self.send_error.take().unwrap_or(error)));
+            }
             self.retired = true;
         }
         // An SQ failure or CM event can arrive before the final DATA and
@@ -359,8 +369,13 @@ impl RrsocketDriver {
         if !self.receives.keys.is_empty() || self.repost.is_some() || self.deferred.is_some() {
             return Poll::Pending;
         }
+        // An uncertain control post may never complete. The core retains its
+        // DMA resources; only a successful stream outcome requires retirement.
         if let Some(error) = self.send_error.take() {
             return Poll::Ready(Err(error));
+        }
+        if !self.retired {
+            return Poll::Pending;
         }
         let reason = self.shared.qp.close_reason();
         self.shared
@@ -397,7 +412,7 @@ impl Future for RrsocketDriver {
         if result.is_err() {
             shared.abort();
         }
-        shared.state.lock().unwrap().retired = true;
+        shared.state.lock().unwrap().retired = self.retired;
         shared.reader.wake();
         shared.writer.wake();
         Poll::Ready(result)
@@ -410,4 +425,75 @@ impl Drop for RrsocketDriver {
             self.shared.abort();
         }
     }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn uncertain_control_failure_drains_receives_without_waiting_for_retirement() {
+    use super::{RrsocketConfig, RrsocketStream};
+    use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture, listen_ephemeral};
+    use crate::v3::op::private::Direction;
+    use crate::v3::{RdmaDriver, TokioReactor};
+    use crate::wc::WorkCompletion;
+    use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+    use std::time::Duration;
+
+    let device = require_rdma_device!(rxe);
+    let _guard = CM_REMOVAL.lock().await;
+    let (ctx, addr) = cm_fixture(&device);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (handle, core) = RdmaDriver::builder()
+            .reactor(TokioReactor)
+            .build(ctx)
+            .unwrap();
+        let core = tokio::spawn(core.run());
+        let listener = listen_ephemeral(&handle, addr.ip()).await;
+        let config = RrsocketConfig::default();
+        let prepared = handle
+            .prepare_connect_with_sge(listener.local_addr(), config.queue_depths().unwrap(), 2)
+            .await
+            .unwrap();
+        let submitter = prepared.0.submitter.upgrade().unwrap();
+        let ((mut stream, mut driver), (mut peer, peer_driver)) = tokio::try_join!(
+            RrsocketStream::establish(prepared, config),
+            RrsocketStream::accept(&listener, config),
+        )
+        .unwrap();
+        let peer_driver = tokio::spawn(peer_driver);
+        peer.write_all(b"last").await.unwrap();
+        peer.flush().await.unwrap();
+
+        // No hardware WR backs this registration. Withhold its CQE until
+        // the driver reports the post error after draining the RQ.
+        let slot = driver.slots.try_acquire().unwrap();
+        let op = op::Write::with_imm(slot, driver.peer_table, 0, Control::Shutdown.immediate());
+        let posting = submitter
+            .registry
+            .try_register(op)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let mut wc = WorkCompletion::default();
+        wc.inner.qp_num = submitter.registry.qp_num();
+        wc.inner.wr_id = posting.wr_id();
+        posting.uncertain().unwrap();
+        driver.fail_send(Error::ConnectionFault("uncertain control"));
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut driver).await;
+        let pending = stream.shared.qp.retired().now_or_never().is_none();
+        let only_uncertain = submitter.registry.only_uncertain();
+        submitter.dispatch(Direction::Send, wc).unwrap();
+        drop(submitter);
+        handle.shutdown();
+        core.await.unwrap().unwrap();
+        assert!(pending && only_uncertain);
+        assert!(matches!(
+            result,
+            Ok(Err(Error::ConnectionFault("uncertain control")))
+        ));
+        let mut bytes = Vec::new();
+        assert!(stream.read_to_end(&mut bytes).await.is_err());
+        assert_eq!(bytes, b"last");
+        assert!(peer_driver.await.unwrap().is_err());
+    })
+    .await
+    .expect("rrsocket failure drain timed out");
 }

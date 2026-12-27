@@ -236,14 +236,16 @@ impl RrsocketStream {
             config.receive_capacity,
         )?)?;
         let send = RegisteredBufRing::new(pd, config.send_capacity)?;
+        let depth = config.send_depth - CONTROL_SLOTS;
         let receives = ring_io::prepost_notifications(&prepared, depths.recv as usize)?;
         let local = encode_handshake(table.descriptor(), receive.descriptor(), config.recv_window)?;
-        let (qp, response) = prepared.establish_with_handshake(local).await?;
+        let (qp, response, writes) = prepared
+            .establish_with_write_lane(local, depth.into())
+            .await?;
         let peer = match request {
             Some(peer) => peer,
             None => decode_handshake(&response.private_data)?,
         };
-        let depth = config.send_depth - CONTROL_SLOTS;
         let tx = Tx {
             window: SendWindow::new(peer, config.send_capacity, depth)?,
             send,
@@ -251,7 +253,7 @@ impl RrsocketStream {
         };
         let rx = ReceiveWindow::new(receive.descriptor(), config.recv_window, peer)?;
         let shared = Arc::new(Shared {
-            writes: qp.write_lane(depth.into())?,
+            writes,
             qp,
             table,
             receive,
@@ -569,6 +571,70 @@ impl tokio::io::AsyncWrite for RrsocketStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tokio")]
+    #[test_log::test(tokio::test(flavor = "current_thread"))]
+    async fn delayed_establishment_delivers_data_after_peer_retirement() {
+        use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture, listen_ephemeral};
+        use crate::v3::{RdmaDriver, TokioReactor};
+        use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+        use std::time::Duration;
+
+        let device = require_rdma_device!(rxe);
+        let _guard = CM_REMOVAL.lock().await;
+        let (ctx, addr) = cm_fixture(&device);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (handle, core) = RdmaDriver::builder()
+                .reactor(TokioReactor)
+                .build(ctx)
+                .unwrap();
+            let core = tokio::spawn(core.run());
+            let listener = listen_ephemeral(&handle, addr.ip()).await;
+            let addr = listener.local_addr();
+            let config = RrsocketConfig::default();
+            let depths = config.queue_depths().unwrap();
+            for passive in [true, false] {
+                let mut peer = std::pin::pin!(async {
+                    if passive {
+                        RrsocketStream::connect(&handle, addr, config).await
+                    } else {
+                        RrsocketStream::accept(&listener, config).await
+                    }
+                });
+                let prepared = if passive {
+                    tokio::select! {
+                        result = listener.prepare_accept_with_sge(depths, 2) => result.unwrap(),
+                        _ = &mut peer => panic!("peer completed before accept"),
+                    }
+                } else {
+                    handle
+                        .prepare_connect_with_sge(addr, depths, 2)
+                        .await
+                        .unwrap()
+                };
+                let life = prepared.0.life.clone();
+                // Submit the handshake, then leave the reply unpolled until
+                // the peer has sent DATA, disconnected and retired our QP.
+                let mut setup = std::pin::pin!(RrsocketStream::establish(prepared, config));
+                assert!(setup.as_mut().now_or_never().is_none());
+                let (mut sender, progress) = peer.await.unwrap();
+                sender.write_all(b"hello").await.unwrap();
+                drop(sender);
+                progress.await.unwrap();
+                life.exports.retired().await.unwrap();
+                let (mut stream, progress) = setup.await.unwrap();
+                progress.await.unwrap();
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, b"hello");
+                assert!(stream.write(b"x").await.is_err());
+            }
+            handle.shutdown();
+            core.await.unwrap().unwrap();
+        })
+        .await
+        .expect("delayed rrsocket establishment timed out");
+    }
 
     #[test]
     fn receive_headroom_is_not_advertised_as_data_credits() {

@@ -80,8 +80,12 @@ Example: endpoint A is little-endian, with 384 credits, table at `0x1000`, key
    with the same PD checks and [lifecycle-owned exports](../../../rdma-io/src/v3/remote.rs)
    as `QueuePair::publish_shared`. Register separate remote-write grants
    for the two-slot table and the full receive buffer. Prepost receives
-   before sending either CM header. The peer can write immediately, even
-   before the local establishment future returns. A timeout, cancellation,
+   and reserve the write completion lane before sending either CM header.
+   The peer can write and disconnect before the local establishment future
+   resumes. After a successful ESTABLISHED event, rrsocket can still drain
+   those queued receives after peer-initiated retirement. It does not reopen
+   posting or infer EOF from CM alone. Ordinary QP setup still requires a
+   live QP when collecting the handshake. A timeout, cancellation,
    reject or malformed response must retire the QP before freeing grants.
 4. **Send owned parameters.** `establish_with_handshake` passes an owned
    `CmHandshake` through `Control::Establish`. Check lengths before narrowing
@@ -222,6 +226,11 @@ return the accepted prefix or, if none, arm wakeups and return pending.
 After partial success surface a later fault through the driver and next I/O;
 never retry a possibly posted prefix. Keep uncertain DMA ownership until
 retirement. Apply the same rules to control buffers and slot rotation.
+On an outbound failure, abort the QP and drain the ordered receive queue
+before reporting the original error. An uncertain control WRITE may never
+produce a completion, so reporting failure must not wait for successful
+retirement. The core driver retains unresolved DMA resources. Successful
+stream completion still requires retirement.
 
 Reference defaults are 128 KiB per direction and requested SQ/RQ depths
 of 384, with four SQ entries for controls. Account for actual local QP,

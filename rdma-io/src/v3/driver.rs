@@ -492,11 +492,7 @@ impl Endpoint {
                 reply,
             })
             .map_err(|_| EXITED)?;
-        let response = rx.await.map_err(|_| EXITED)??;
-        self.submitter
-            .upgrade()
-            .ok_or(Error::ConnectionFault("QP retired during establishment"))?;
-        Ok(response)
+        rx.await.map_err(|_| EXITED)?
     }
 
     fn request(&self, level: u8) {

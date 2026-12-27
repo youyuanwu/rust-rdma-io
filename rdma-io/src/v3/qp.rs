@@ -144,8 +144,34 @@ impl PreparedQueuePair {
         self,
         handshake: CmHandshake,
     ) -> Result<(QueuePair, CmHandshake)> {
+        let (qp, peer) = self.exchange_handshake(handshake).await?;
+        qp.0.require_live()?;
+        Ok((qp, peer))
+    }
+
+    async fn exchange_handshake(self, handshake: CmHandshake) -> Result<(QueuePair, CmHandshake)> {
         let response = self.0.establish(None, handshake).await?;
         Ok((QueuePair(Arc::new(self.0)), self.1.unwrap_or(response)))
+    }
+
+    // A stream with both lanes prepared can drain queued receives even if
+    // the peer disconnected between ESTABLISHED and polling the reply.
+    pub(super) async fn establish_with_write_lane<B: op::Payload + 'static>(
+        self,
+        handshake: CmHandshake,
+        depth: usize,
+    ) -> Result<(QueuePair, CmHandshake, Lane<op::Write<B>>)>
+    where
+        op::Write<B>: LaneOp,
+    {
+        let writes = self.0.lane(depth)?;
+        let (qp, peer) = self.exchange_handshake(handshake).await?;
+        if let Err(error) = qp.0.require_live()
+            && qp.close_reason() != Some(CloseReason::PeerDisconnected)
+        {
+            return Err(error);
+        }
+        Ok((qp, peer, writes))
     }
 
     // Only the one-step setup paths may supply a pool, before the QP escapes.
@@ -161,6 +187,7 @@ impl PreparedQueuePair {
             None
         };
         self.0.establish(receives, CmHandshake::default()).await?;
+        self.0.require_live()?;
         Ok(QueuePair(Arc::new(self.0)))
     }
 }
@@ -184,6 +211,13 @@ pub struct QpCapabilities {
 }
 
 impl Endpoint {
+    fn require_live(&self) -> Result<()> {
+        self.submitter
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired during establishment"))?;
+        Ok(())
+    }
+
     fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
         self.check_export_open()?;
         self.life.publish_shared(&self.pd, memory)
