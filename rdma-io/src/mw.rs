@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rdma_io_sys::*;
 
-use crate::error::from_ptr;
+use crate::error::{from_errno_code, from_ptr};
 use crate::pd::ProtectionDomain;
 
 /// Memory Window type.
@@ -65,8 +65,8 @@ impl MemoryWindow {
 impl Drop for MemoryWindow {
     fn drop(&mut self) {
         let ret = unsafe { rdma_wrap_ibv_dealloc_mw(self.inner) };
-        if ret != 0 {
-            tracing::error!("ibv_dealloc_mw failed: {}", std::io::Error::last_os_error());
+        if let Err(error) = from_errno_code(ret) {
+            tracing::error!(%error, "ibv_dealloc_mw failed");
         }
     }
 }

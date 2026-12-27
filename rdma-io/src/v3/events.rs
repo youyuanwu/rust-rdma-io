@@ -2,27 +2,26 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::task::{Context, Poll};
 
-use futures::task::AtomicWaker;
-use rdma_io_sys::*;
-
 use super::cm::VerbsQp as QueuePair;
 use super::{FdNotifier, Reactor};
 use crate::comp_channel::set_nonblocking;
-use crate::cq::CompletionQueue;
-use crate::device;
+use crate::cq::{CompletionQueue, CqId};
+use crate::device::{self, AsyncEvent};
+use crate::qp::QpId;
 use crate::{Error, Result};
+use futures::task::AtomicWaker;
 
 const EVENT_BUDGET: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Resource {
-    Qp(usize),
-    Cq(usize),
+    Qp(QpId),
+    Cq(CqId),
 }
 
 #[derive(Default)]
@@ -97,21 +96,20 @@ impl Hub {
         }
     }
 
-    fn deliver(&self, event: &mut ibv_async_event, ack: impl FnOnce(&mut ibv_async_event)) {
-        let kind = event.event_type;
-        // SAFETY: only the event type's active union member is read. Capture
-        // the registration, not a pointer that could be reused after ack.
-        let key = match kind {
-            IBV_EVENT_QP_FATAL | IBV_EVENT_QP_REQ_ERR | IBV_EVENT_QP_ACCESS_ERR => {
-                Some(Resource::Qp(unsafe { event.element.qp } as usize))
-            }
-            IBV_EVENT_CQ_ERR => Some(Resource::Cq(unsafe { event.element.cq } as usize)),
+    fn deliver(&self, event: AsyncEvent, ack: impl FnOnce()) {
+        let kind = event.event_type();
+        // Capture the registration before acknowledgement permits ID reuse.
+        let key = match event {
+            AsyncEvent::QpFatal(id)
+            | AsyncEvent::QpRequestError(id)
+            | AsyncEvent::QpAccessError(id) => Some(Resource::Qp(id)),
+            AsyncEvent::CqError(id) => Some(Resource::Cq(id)),
             _ => None,
         };
         let target = key.and_then(|key| self.resources.lock().unwrap().get(&key).cloned());
         // Waking a driver may synchronously cause destruction of the object.
-        ack(event);
-        if kind == IBV_EVENT_DEVICE_FATAL {
+        ack();
+        if event == AsyncEvent::DeviceFatal {
             self.removed.store(true, Ordering::Release);
             self.fail();
         } else if let Some(target) = target {
@@ -124,13 +122,8 @@ impl Hub {
     }
 
     fn read(&self, ctx: &device::Context) -> Result<()> {
-        let mut event = ibv_async_event::default();
-        // SAFETY: the elected reader holds the context and uses its nonblocking fd.
-        if unsafe { ibv_get_async_event(ctx.as_raw(), &mut event) } != 0 {
-            return Err(Error::Verbs(io::Error::last_os_error()));
-        }
-        // SAFETY: the read succeeded and deliver acknowledges this event once.
-        self.deliver(&mut event, |event| unsafe { ibv_ack_async_event(event) });
+        let guard = ctx.get_async_event()?;
+        self.deliver(guard.event(), || guard.ack());
         Ok(())
     }
 }
@@ -185,14 +178,14 @@ impl<N: FdNotifier> DeviceEvents<N> {
     }
 
     pub(super) fn watch_qp(&self, qp: &QueuePair) -> Watch {
-        self.watch(Resource::Qp(qp.as_raw() as usize))
+        self.watch(Resource::Qp(qp.id()))
     }
 
     pub(super) fn watch_cqs(
         &self,
         (send, recv): (&Arc<CompletionQueue>, &Arc<CompletionQueue>),
     ) -> [Watch; 2] {
-        [send, recv].map(|cq| self.watch(Resource::Cq(cq.as_raw() as usize)))
+        [send, recv].map(|cq| self.watch(Resource::Cq(cq.id())))
     }
 
     pub(super) fn poll(
@@ -215,11 +208,8 @@ impl<N: FdNotifier> DeviceEvents<N> {
                 return Ok(());
             }
             self.owner = true;
-            // SAFETY: ctx owns the async event fd and is alive for registration.
-            let raw = unsafe { (*ctx.as_raw()).async_fd };
-            set_nonblocking(raw)?;
-            // SAFETY: fcntl succeeded on the live context's descriptor.
-            let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+            let fd = ctx.async_fd()?;
+            set_nonblocking(fd.as_raw_fd())?;
             self.notifier = Some(reactor.register(fd)?);
         }
         let notifier = self.notifier.as_mut().expect("reader registered");
@@ -310,16 +300,11 @@ mod tests {
         let b = Arc::new(Counter::default());
         first.wake.register(&Waker::from(a.clone()));
         second.wake.register(&Waker::from(b.clone()));
-        let qp = first.watch(Resource::Qp(1));
-        let cq = second.watch(Resource::Cq(1));
-        let other = first.watch(Resource::Qp(2));
+        let qp = first.watch(Resource::Qp(QpId(1)));
+        let cq = second.watch(Resource::Cq(CqId(1)));
+        let other = first.watch(Resource::Qp(QpId(2)));
         let mut acks = 0;
-        let mut event = ibv_async_event {
-            event_type: IBV_EVENT_QP_FATAL,
-            ..Default::default()
-        };
-        event.element.qp = std::ptr::without_provenance_mut(1);
-        hub.deliver(&mut event, |_| {
+        hub.deliver(AsyncEvent::QpFatal(QpId(1)), || {
             assert_eq!(a.0.load(Ordering::Relaxed), 0);
             acks += 1;
         });
@@ -327,9 +312,7 @@ mod tests {
         assert!(!cq.failed());
         assert_eq!(a.0.load(Ordering::Relaxed), 1);
         assert_eq!(b.0.load(Ordering::Relaxed), 0);
-        event.event_type = IBV_EVENT_CQ_ERR;
-        event.element.cq = std::ptr::without_provenance_mut(1);
-        hub.deliver(&mut event, |_| acks += 1);
+        hub.deliver(AsyncEvent::CqError(CqId(1)), || acks += 1);
         assert!(cq.failed());
         assert!(!other.failed());
         assert_eq!(b.0.load(Ordering::Relaxed), 1);
@@ -340,16 +323,11 @@ mod tests {
     fn event_does_not_follow_a_reused_address_after_ack() {
         let hub = Arc::new(Hub::default());
         let driver = DeviceEvents::<Ready>::subscribe(hub.clone());
-        let old = driver.watch(Resource::Qp(42));
+        let old = driver.watch(Resource::Qp(QpId(42)));
         let mut new = None;
-        let mut event = ibv_async_event {
-            event_type: IBV_EVENT_QP_ACCESS_ERR,
-            ..Default::default()
-        };
-        event.element.qp = std::ptr::without_provenance_mut(42);
-        hub.deliver(&mut event, |_| {
+        hub.deliver(AsyncEvent::QpAccessError(QpId(42)), || {
             drop(old);
-            new = Some(driver.watch(Resource::Qp(42)));
+            new = Some(driver.watch(Resource::Qp(QpId(42))));
         });
         assert!(!new.unwrap().failed());
     }
@@ -362,11 +340,10 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         let mut acks = 0;
         hub.poll_batch(&mut cx, &mut Ready, || {
-            let mut event = ibv_async_event {
-                event_type: IBV_EVENT_PORT_ACTIVE,
-                ..Default::default()
-            };
-            hub.deliver(&mut event, |_| acks += 1);
+            hub.deliver(
+                AsyncEvent::Other(rdma_io_sys::IBV_EVENT_PORT_ACTIVE),
+                || acks += 1,
+            );
             Ok(())
         })
         .unwrap();
@@ -413,12 +390,7 @@ mod tests {
             let Resource::Cq(cq) = *hub.resources.lock().unwrap().keys().next().unwrap() else {
                 panic!("expected the shared CQ pair");
             };
-            let mut event = ibv_async_event {
-                event_type: IBV_EVENT_CQ_ERR,
-                ..Default::default()
-            };
-            event.element.cq = std::ptr::without_provenance_mut(cq);
-            hub.deliver(&mut event, |_| {});
+            hub.deliver(AsyncEvent::CqError(cq), || {});
             assert!(matches!(
                 shared.now_or_never(),
                 Some(Err(Error::ConnectionFault(
@@ -450,12 +422,8 @@ mod tests {
             assert!(run.as_mut().now_or_never().is_none());
             endpoints.push(setup.now_or_never().unwrap().unwrap());
         }
-        let mut qp_event = ibv_async_event {
-            event_type: IBV_EVENT_QP_FATAL,
-            ..Default::default()
-        };
-        qp_event.element.qp = endpoints[0].submitter.upgrade().unwrap().qp.as_raw();
-        hub.deliver(&mut qp_event, |_| {});
+        let qp = endpoints[0].submitter.upgrade().unwrap().qp.id();
+        hub.deliver(AsyncEvent::QpFatal(qp), || {});
         assert!(run.as_mut().now_or_never().is_none());
         assert!(endpoints[0].submitter.upgrade().is_none());
         assert_eq!(
@@ -464,19 +432,8 @@ mod tests {
         );
         assert!(endpoints[1].submitter.upgrade().is_some());
 
-        let mut cq_event = ibv_async_event {
-            event_type: IBV_EVENT_CQ_ERR,
-            ..Default::default()
-        };
-        cq_event.element.cq = endpoints[1]
-            .submitter
-            .upgrade()
-            .unwrap()
-            .qp
-            .cqs()
-            .1
-            .as_raw();
-        hub.deliver(&mut cq_event, |_| {});
+        let cq = endpoints[1].submitter.upgrade().unwrap().qp.cqs().1.id();
+        hub.deliver(AsyncEvent::CqError(cq), || {});
         assert!(run.as_mut().now_or_never().is_none());
         assert!(endpoints[1].submitter.upgrade().is_none());
         assert_eq!(
@@ -511,12 +468,8 @@ mod tests {
             counter.0.store(0, Ordering::Relaxed);
             running.push((handle, run, counter, waker));
         }
-        let mut event = ibv_async_event {
-            event_type: IBV_EVENT_DEVICE_FATAL,
-            ..Default::default()
-        };
         let mut acks = 0;
-        hub.deliver(&mut event, |_| acks += 1);
+        hub.deliver(AsyncEvent::DeviceFatal, || acks += 1);
         assert_eq!(acks, 1);
         for (_handle, mut run, counter, waker) in running {
             assert!(counter.0.load(Ordering::Relaxed) > 0);

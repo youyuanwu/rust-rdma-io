@@ -1,11 +1,14 @@
 //! RDMA device enumeration and context.
 
 use std::ffi::CStr;
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 use rdma_io_sys::*;
 
-use crate::error::{from_ptr, from_ret};
+use crate::cq::CqId;
+use crate::error::{from_errno_code, from_ptr, from_ret_errno};
+use crate::qp::QpId;
 use crate::{Error, Result};
 
 /// A discovered RDMA device (not yet opened).
@@ -104,6 +107,69 @@ impl Device {
     }
 }
 
+/// Resource identities are only valid while the event is unacknowledged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncEvent {
+    QpFatal(QpId),
+    QpRequestError(QpId),
+    QpAccessError(QpId),
+    CqError(CqId),
+    DeviceFatal,
+    Other(u32),
+}
+
+impl AsyncEvent {
+    /// Native event type without any identifying resource address.
+    pub fn event_type(self) -> u32 {
+        match self {
+            Self::QpFatal(_) => IBV_EVENT_QP_FATAL,
+            Self::QpRequestError(_) => IBV_EVENT_QP_REQ_ERR,
+            Self::QpAccessError(_) => IBV_EVENT_QP_ACCESS_ERR,
+            Self::CqError(_) => IBV_EVENT_CQ_ERR,
+            Self::DeviceFatal => IBV_EVENT_DEVICE_FATAL,
+            Self::Other(kind) => kind,
+        }
+    }
+
+    fn from_raw(raw: &ibv_async_event) -> Self {
+        // SAFETY: Only read the union member selected by the verbs event type.
+        match raw.event_type {
+            IBV_EVENT_QP_FATAL => Self::QpFatal(QpId(unsafe { raw.element.qp } as usize)),
+            IBV_EVENT_QP_REQ_ERR => Self::QpRequestError(QpId(unsafe { raw.element.qp } as usize)),
+            IBV_EVENT_QP_ACCESS_ERR => {
+                Self::QpAccessError(QpId(unsafe { raw.element.qp } as usize))
+            }
+            IBV_EVENT_CQ_ERR => Self::CqError(CqId(unsafe { raw.element.cq } as usize)),
+            IBV_EVENT_DEVICE_FATAL => Self::DeviceFatal,
+            kind => Self::Other(kind),
+        }
+    }
+}
+
+/// Acknowledge before waking any task that might destroy the resource.
+#[must_use = "dropping the guard acknowledges the event immediately"]
+pub struct AsyncEventGuard<'a> {
+    _context: &'a Context,
+    raw: ibv_async_event,
+}
+
+impl AsyncEventGuard<'_> {
+    pub fn event(&self) -> AsyncEvent {
+        AsyncEvent::from_raw(&self.raw)
+    }
+
+    pub fn ack(self) {
+        drop(self);
+    }
+}
+
+impl Drop for AsyncEventGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: The guard owns one successful read and retains its context.
+        unsafe { ibv_ack_async_event(&mut self.raw) };
+    }
+}
+
 /// An opened RDMA device context.
 ///
 /// Wraps `ibv_context*`. Create via [`Device::open`].
@@ -132,11 +198,8 @@ impl Drop for Context {
         match &self.ownership {
             ContextOwnership::Owned => {
                 let ret = unsafe { ibv_close_device(self.inner) };
-                if ret != 0 {
-                    tracing::error!(
-                        "ibv_close_device failed: {}",
-                        std::io::Error::from_raw_os_error(-ret)
-                    );
+                if let Err(error) = from_ret_errno(ret) {
+                    tracing::error!(%error, "ibv_close_device failed");
                 }
             }
             ContextOwnership::Borrowed => {}
@@ -146,6 +209,30 @@ impl Drop for Context {
 }
 
 impl Context {
+    /// Borrow the context's asynchronous event descriptor for registration.
+    pub fn async_fd(&self) -> Result<BorrowedFd<'_>> {
+        // SAFETY: The context owns the descriptor until close.
+        let fd = unsafe { (*self.inner).async_fd };
+        if fd < 0 {
+            return Err(Error::ConnectionFault(
+                "missing verbs async event descriptor",
+            ));
+        }
+        Ok(unsafe { BorrowedFd::borrow_raw(fd) })
+    }
+
+    /// Read one event, blocking unless the descriptor is nonblocking.
+    /// Do not compete with a v3 driver for events on the same context.
+    pub fn get_async_event(&self) -> Result<AsyncEventGuard<'_>> {
+        let mut raw = ibv_async_event::default();
+        // SAFETY: The live context and output remain valid throughout the call.
+        from_ret_errno(unsafe { ibv_get_async_event(self.inner, &mut raw) })?;
+        Ok(AsyncEventGuard {
+            _context: self,
+            raw,
+        })
+    }
+
     /// Wrap a raw `ibv_context` pointer.
     ///
     /// # Safety
@@ -181,21 +268,28 @@ impl Context {
     /// Query device attributes.
     pub fn query_device(&self) -> Result<ibv_device_attr> {
         let mut attr = ibv_device_attr::default();
-        from_ret(unsafe { ibv_query_device(self.inner, &mut attr) })?;
+        from_errno_code(unsafe { ibv_query_device(self.inner, &mut attr) })?;
         Ok(attr)
     }
 
     /// Query port attributes.
     pub fn query_port(&self, port_num: u8) -> Result<ibv_port_attr> {
         let mut attr = ibv_port_attr::default();
-        from_ret(unsafe { rdma_wrap____ibv_query_port(self.inner, port_num, &mut attr) })?;
+        from_errno_code(unsafe { rdma_wrap____ibv_query_port(self.inner, port_num, &mut attr) })?;
         Ok(attr)
     }
 
     /// Query a single GID entry by index.
     pub fn query_gid(&self, port_num: u8, index: i32) -> Result<ibv_gid> {
         let mut gid = ibv_gid::default();
-        from_ret(unsafe { ibv_query_gid(self.inner, port_num, index, &mut gid) })?;
+        // The legacy GID API collapses provider failures to -1 without
+        // guaranteeing that errno was set.
+        if unsafe { ibv_query_gid(self.inner, port_num, index, &mut gid) } != 0 {
+            return Err(std::io::Error::other(format!(
+                "ibv_query_gid failed for port {port_num}, index {index}"
+            ))
+            .into());
+        }
         Ok(gid)
     }
 
@@ -272,4 +366,33 @@ pub fn open_device_by_name(name: &str) -> Result<Context> {
         }
     }
     Err(Error::DeviceNotFound(name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_event_decodes_only_the_indicated_resource() {
+        let mut raw = ibv_async_event::default();
+        raw.element.qp = std::ptr::without_provenance_mut(17);
+        for (kind, expected) in [
+            (IBV_EVENT_QP_FATAL, AsyncEvent::QpFatal(QpId(17))),
+            (IBV_EVENT_QP_REQ_ERR, AsyncEvent::QpRequestError(QpId(17))),
+            (IBV_EVENT_QP_ACCESS_ERR, AsyncEvent::QpAccessError(QpId(17))),
+        ] {
+            raw.event_type = kind;
+            assert_eq!(AsyncEvent::from_raw(&raw), expected);
+        }
+        raw.element.cq = std::ptr::without_provenance_mut(17);
+        raw.event_type = IBV_EVENT_CQ_ERR;
+        assert_eq!(AsyncEvent::from_raw(&raw), AsyncEvent::CqError(CqId(17)));
+        raw.event_type = IBV_EVENT_DEVICE_FATAL;
+        assert_eq!(AsyncEvent::from_raw(&raw), AsyncEvent::DeviceFatal);
+        raw.event_type = IBV_EVENT_PORT_ACTIVE;
+        assert_eq!(
+            AsyncEvent::from_raw(&raw),
+            AsyncEvent::Other(IBV_EVENT_PORT_ACTIVE)
+        );
+    }
 }

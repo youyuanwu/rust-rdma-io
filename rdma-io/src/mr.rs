@@ -1,9 +1,12 @@
 //! Memory Region.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use rdma_io_sys::*;
 
+use crate::Result;
+use crate::error::{from_errno_code, from_ptr};
 use crate::pd::ProtectionDomain;
 
 #[cfg(not(test))]
@@ -46,11 +49,8 @@ unsafe impl Sync for MemoryRegion<'_> {}
 impl Drop for MemoryRegion<'_> {
     fn drop(&mut self) {
         let ret = unsafe { ibv_dereg_mr(self.inner) };
-        if ret != 0 {
-            tracing::error!(
-                "ibv_dereg_mr failed: {}",
-                std::io::Error::from_raw_os_error(-ret)
-            );
+        if let Err(error) = from_errno_code(ret) {
+            tracing::error!(%error, "ibv_dereg_mr failed");
         }
     }
 }
@@ -82,83 +82,160 @@ impl MemoryRegion<'_> {
     }
 }
 
-/// An owned memory region.
-///
-/// Drop deregisters the buffer before freeing it. If deregistration fails,
-/// retain the allocation and its protection domain rather than risk reuse.
-pub struct OwnedMemoryRegion {
-    pub(crate) inner: *mut ibv_mr,
-    pub(crate) _pd: Arc<ProtectionDomain>,
-    pub(crate) _buf: Vec<u8>,
+/// Owns a fixed allocation and its PD until successful deregistration.
+pub(crate) struct Registration<T: 'static> {
+    inner: *mut ibv_mr,
+    owners: Option<(Arc<ProtectionDomain>, T)>,
 }
 
-// Safety: ibv_mr is thread-safe once registered.
-unsafe impl Send for OwnedMemoryRegion {}
-unsafe impl Sync for OwnedMemoryRegion {}
+// SAFETY: The MR is thread-safe and only the owner can deregister it.
+unsafe impl<T: Send> Send for Registration<T> {}
+unsafe impl<T: Sync> Sync for Registration<T> {}
 
-impl Drop for OwnedMemoryRegion {
+impl<T> Drop for Registration<T> {
     fn drop(&mut self) {
-        if !self.inner.is_null()
-            && let Err(error) = self.deregister()
+        if self.owners.is_some()
+            && let Err(error) = self.release()
         {
             tracing::error!(%error, "ibv_dereg_mr failed; retaining owned memory and PD");
         }
     }
 }
 
-impl OwnedMemoryRegion {
+impl<T> Registration<T> {
+    /// # Safety
+    /// `storage` must own the stable range until deregistration and permit
+    /// the requested DMA accesses for its entire registered lifetime.
+    unsafe fn register(
+        pd: &Arc<ProtectionDomain>,
+        storage: T,
+        addr: *mut u8,
+        bytes: usize,
+        access: AccessFlags,
+    ) -> Result<Self> {
+        let inner =
+            from_ptr(unsafe { ibv_reg_mr(pd.as_raw(), addr.cast(), bytes, access.bits() as i32) })?;
+        Ok(Self {
+            inner,
+            owners: Some((pd.clone(), storage)),
+        })
+    }
+
+    pub(crate) fn pd(&self) -> &Arc<ProtectionDomain> {
+        &self.owners.as_ref().expect("live registration").0
+    }
+
+    pub(crate) fn storage(&self) -> &T {
+        &self.owners.as_ref().expect("live registration").1
+    }
+
+    pub(crate) fn rkey(&self) -> u32 {
+        unsafe { (*self.inner).rkey }
+    }
+
+    pub(crate) fn addr(&self) -> u64 {
+        unsafe { (*self.inner).addr as u64 }
+    }
+
+    pub(crate) fn as_raw(&self) -> *mut ibv_mr {
+        self.inner
+    }
+
     pub(crate) fn quarantine(self) {
         quarantine(self);
     }
 
-    fn deregister(&mut self) -> crate::Result<()> {
-        // Never retry a failed destroy from Drop.
-        let mr = std::mem::replace(&mut self.inner, std::ptr::null_mut());
-        let ret = unsafe { deregister_owned(mr) };
-        if ret != 0 {
+    fn release(&mut self) -> Result<T> {
+        // Take both owners before the call so Drop cannot retry a failure.
+        let owners = self.owners.take().expect("live registration");
+        if let Err(error) = from_errno_code(unsafe { deregister_owned(self.inner) }) {
             Self {
-                inner: mr,
-                _pd: Arc::clone(&self._pd),
-                _buf: std::mem::take(&mut self._buf),
+                inner: self.inner,
+                owners: Some(owners),
             }
             .quarantine();
-            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
+            return Err(error.into());
         }
-        Ok(())
+        Ok(owners.1)
     }
 
-    pub(crate) fn into_vec(mut self) -> crate::Result<Vec<u8>> {
-        self.deregister()?;
-        Ok(std::mem::take(&mut self._buf))
+    pub(crate) fn deregister(mut self) -> Result<T> {
+        self.release()
+    }
+}
+
+impl Registration<Arc<[AtomicU32]>> {
+    pub(crate) fn register_words(
+        pd: &Arc<ProtectionDomain>,
+        words: Arc<[AtomicU32]>,
+    ) -> Result<Self> {
+        let addr = words.as_ptr().cast_mut().cast();
+        let bytes = std::mem::size_of_val(&*words);
+        // SAFETY: The Arc retains the fixed slice (not its header). DMA only
+        // reads these words and CPU updates use atomic stores.
+        unsafe { Self::register(pd, words, addr, bytes, AccessFlags::REMOTE_READ) }
+    }
+}
+
+/// An owned byte registration. Failed deregistration retains the allocation
+/// and its protection domain rather than risk reuse.
+pub struct OwnedMemoryRegion(Registration<Vec<u8>>);
+
+impl OwnedMemoryRegion {
+    pub(crate) fn register(
+        pd: &Arc<ProtectionDomain>,
+        mut buf: Vec<u8>,
+        access: AccessFlags,
+    ) -> Result<Self> {
+        let addr = buf.as_mut_ptr();
+        let bytes = buf.len();
+        // SAFETY: Moving the Vec preserves its allocation. The wrapper never resizes it.
+        unsafe { Registration::register(pd, buf, addr, bytes, access) }.map(Self)
+    }
+
+    pub(crate) fn pd(&self) -> &Arc<ProtectionDomain> {
+        self.0.pd()
+    }
+
+    pub(crate) fn buffer(&self) -> &Vec<u8> {
+        self.0.storage()
+    }
+
+    pub(crate) fn quarantine(self) {
+        self.0.quarantine();
+    }
+
+    pub(crate) fn into_vec(self) -> Result<Vec<u8>> {
+        self.0.deregister()
     }
 
     /// The local key.
     pub fn lkey(&self) -> u32 {
-        unsafe { (*self.inner).lkey }
+        unsafe { (*self.0.inner).lkey }
     }
 
     /// The remote key.
     pub fn rkey(&self) -> u32 {
-        unsafe { (*self.inner).rkey }
+        self.0.rkey()
     }
 
     /// The registered address as a u64 (for WR construction).
     pub fn addr(&self) -> u64 {
-        unsafe { (*self.inner).addr as u64 }
+        self.0.addr()
     }
 
     /// Access the registered buffer.
     pub fn as_slice(&self) -> &[u8] {
-        &self._buf
+        self.buffer()
     }
 
     /// Mutably access the registered buffer.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self._buf
+        &mut self.0.owners.as_mut().expect("live registration").1
     }
 
     /// Raw pointer (for advanced/FFI use).
     pub fn as_raw(&self) -> *mut ibv_mr {
-        self.inner
+        self.0.as_raw()
     }
 }

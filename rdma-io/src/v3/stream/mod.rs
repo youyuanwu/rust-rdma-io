@@ -5,6 +5,7 @@ mod lifecycle;
 mod read;
 pub mod ring;
 mod ring_io;
+pub mod rsocket;
 mod send_recv;
 
 pub use credit::{CreditRingConfig, CreditRingDriver, CreditRingStream};

@@ -14,9 +14,9 @@ use super::receive::Managed;
 use super::registry::{Lane, LaneKey, LaneOp};
 use super::remote::Exports;
 use super::{
-    ExportId, ExportedWords, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut,
-    ReceivedBuf, RecvEvent, RegisteredBuf, RegisteredWords, RemoteAccess, RemoteRegion,
-    SharedExport, SharedRegisteredMemory, Submitted, op,
+    CmHandshake, ExportId, ExportedWords, Operation, PoolConfig, PostError, PreparedExport,
+    RdmaBuf, RdmaBufMut, ReceivedBuf, RecvEvent, RegisteredBuf, RegisteredWords, RemoteAccess,
+    RemoteRegion, SharedExport, SharedRegisteredMemory, Submitted, op,
 };
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -78,7 +78,7 @@ impl Lifecycle {
 
 /// An RC QP in INIT. Only receives can be posted before the CM handshake.
 #[must_use = "call establish after posting any initial receives"]
-pub struct PreparedQueuePair(pub(super) Endpoint);
+pub struct PreparedQueuePair(pub(super) Endpoint, pub(super) Option<CmHandshake>);
 
 impl PreparedQueuePair {
     pub(super) fn recv_lane(&self, depth: usize) -> Result<Lane<op::Recv<RegisteredBuf>>> {
@@ -103,6 +103,18 @@ impl PreparedQueuePair {
         &self.0.pd
     }
 
+    /// The incoming CM request on an acceptor, or `None` on a connector.
+    /// Dropping an unestablished acceptor requests rejection of this child.
+    pub fn request(&self) -> Option<&CmHandshake> {
+        self.1.as_ref()
+    }
+
+    /// Publish a remote-write grant before advertising its descriptor in CM
+    /// private data. The QP retains it even if establishment is cancelled.
+    pub fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
+        self.0.publish_shared(memory)
+    }
+
     /// Post a receive now. Await its ticket after establishing the connection.
     pub fn try_submit<B: RdmaBufMut + 'static>(
         &self,
@@ -114,6 +126,17 @@ impl PreparedQueuePair {
     /// Initiate the connection, or accept it for a listener's incoming QP.
     pub async fn establish(self) -> Result<QueuePair> {
         self.establish_with_pool(None).await
+    }
+
+    /// Send a CM request or response and return the peer's handshake.
+    /// On an acceptor the returned handshake is the original request, not
+    /// the passive ESTABLISHED event, which can omit connection parameters.
+    pub async fn establish_with_handshake(
+        self,
+        handshake: CmHandshake,
+    ) -> Result<(QueuePair, CmHandshake)> {
+        let response = self.0.establish(None, handshake).await?;
+        Ok((QueuePair(Arc::new(self.0)), self.1.unwrap_or(response)))
     }
 
     // Only the one-step setup paths may supply a pool, before the QP escapes.
@@ -128,7 +151,7 @@ impl PreparedQueuePair {
         } else {
             None
         };
-        self.0.establish(receives).await?;
+        self.0.establish(receives, CmHandshake::default()).await?;
         Ok(QueuePair(Arc::new(self.0)))
     }
 }
@@ -152,6 +175,11 @@ pub struct QpCapabilities {
 }
 
 impl Endpoint {
+    fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
+        self.check_export_open()?;
+        self.life.publish_shared(&self.pd, memory)
+    }
+
     fn capabilities(&self) -> Result<QpCapabilities> {
         let qp = self
             .submitter
@@ -307,8 +335,7 @@ impl QueuePair {
 
     /// Publish a copy-only remote-write buffer registered on this QP's PD.
     pub fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
-        self.0.check_export_open()?;
-        self.0.life.publish_shared(&self.0.pd, memory)
+        self.0.publish_shared(memory)
     }
 
     /// Publish remote-read-only words registered on this QP's PD.

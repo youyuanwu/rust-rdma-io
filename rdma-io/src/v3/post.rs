@@ -1,11 +1,11 @@
 //! Direct, single-WR posting. The caller owns the operation until admission;
 //! from then on the registry retains the buffer independently of the ticket.
 
+use std::fmt;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{fmt, ptr};
 
-use rdma_io_sys::{ibv_recv_wr, ibv_send_wr, rdma_wrap_ibv_post_recv, rdma_wrap_ibv_post_send};
+use rdma_io_sys::{ibv_recv_wr, ibv_send_wr};
 
 use super::cm::VerbsQp;
 use super::op::private::{Direction, Prepared};
@@ -62,11 +62,11 @@ impl Target for VerbsQp {
     }
 
     unsafe fn post_send(&self, wr: &mut ibv_send_wr, bad: &mut *mut ibv_send_wr) -> i32 {
-        unsafe { rdma_wrap_ibv_post_send(self.as_raw(), wr, bad) }
+        unsafe { self.handle().post_send(wr, bad) }
     }
 
     unsafe fn post_recv(&self, wr: &mut ibv_recv_wr, bad: &mut *mut ibv_recv_wr) -> i32 {
-        unsafe { rdma_wrap_ibv_post_recv(self.as_raw(), wr, bad) }
+        unsafe { self.handle().post_recv(wr, bad) }
     }
 }
 
@@ -155,14 +155,9 @@ impl<Q: Target> Submitter<Q> {
     fn issue<T: Token>(
         &self,
         posting: Posting<'_, T>,
-        mut prepared: Prepared,
+        prepared: Prepared,
     ) -> std::result::Result<T, PostError<T::Op>> {
         let id = posting.wr_id();
-        let sg_list = prepared
-            .sge
-            .as_mut()
-            .map_or(ptr::null_mut(), |sge| &mut sge.inner);
-        let num_sge = i32::from(!sg_list.is_null());
         let (ret, rejected) = match <T::Op as super::op::private::Sealed<_>>::KIND
             .send_opcode(prepared.imm)
         {
@@ -174,31 +169,25 @@ impl<Q: Target> Submitter<Q> {
                         None => request.rdma(addr, rkey),
                     };
                 }
-                let mut wr = request.build_raw();
-                wr.sg_list = sg_list;
-                wr.num_sge = num_sge;
-                let mut bad = ptr::null_mut();
-                // SAFETY: the stack SGE lives through the call. The route
-                // retains the registered payload independently of the ticket.
-                let ret = unsafe { self.qp.post_send(&mut wr, &mut bad) };
-                (ret, ptr::eq(bad, &wr))
+                // SAFETY: post_single retains the SGE through the call, and
+                // the registry retains the DMA payload through completion.
+                request.post_single(prepared.sge, |wr, bad| unsafe {
+                    self.qp.post_send(wr, bad)
+                })
             }
             None => {
-                let mut wr = RecvWr::new(id).build_raw();
-                wr.sg_list = sg_list;
-                wr.num_sge = num_sge;
-                let mut bad = ptr::null_mut();
                 // SAFETY: as for SEND, with an exclusive destination lease.
-                let ret = unsafe { self.qp.post_recv(&mut wr, &mut bad) };
-                (ret, ptr::eq(bad, &wr))
+                RecvWr::post_single(id, prepared.sge, |wr, bad| unsafe {
+                    self.qp.post_recv(wr, bad)
+                })
             }
         };
-        if ret == 0 {
+        let Err(error) = crate::error::from_errno_code(ret) else {
             return posting.posted().map_err(PostError::Fault);
-        }
+        };
 
         // ibv_post_* returns an errno value, not an admission signal.
-        let error = Error::Verbs(std::io::Error::from_raw_os_error(ret.saturating_abs()));
+        let error = Error::Verbs(error);
         if rejected {
             match posting.unposted() {
                 Ok(op) => return Err(PostError::Rejected(error, op)),
@@ -341,14 +330,21 @@ mod tests {
 
     #[test_log::test]
     fn live_rxe_send_recv() {
+        use crate::comp_channel::CompletionChannel;
+        use crate::cq::CompletionQueue;
         use crate::v3::completion::CompletionDriver;
         use std::time::{Duration, Instant};
 
         let ctx = require_rdma_device!(rxe);
         let pd = ctx.alloc_pd().unwrap();
-        let send_cq = ctx.create_cq(16).unwrap();
-        let recv_cq = ctx.create_cq(16).unwrap();
+        let channel = Arc::new(CompletionChannel::new(&ctx).unwrap());
+        let new_cq =
+            || CompletionQueue::with_shared_channel(ctx.clone(), 16, channel.clone()).unwrap();
+        let send_cq = new_cq();
+        let recv_cq = new_cq();
         let qp = loopback_qp(&pd, &send_cq, &recv_cq);
+        send_cq.req_notify(false).unwrap();
+        recv_cq.req_notify(false).unwrap();
         let mut driver = CompletionDriver::new(send_cq, recv_cq).unwrap();
         let submitter = driver.attach(VerbsQp::Raw(qp), LIMITS, LIMITS).unwrap();
         let mut dst = RegisteredBuf::register(&pd, vec![0; 64]).unwrap();
@@ -372,6 +368,31 @@ mod tests {
         let (result, dst) = recv.now_or_never().unwrap();
         result.unwrap();
         assert_eq!(dst.as_slice(), b"ping");
+
+        let (send_cq, recv_cq) = driver.cqs();
+        let mut notified = (false, false);
+        while notified != (true, true) {
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for CQ notifications"
+            );
+            match channel.get_cq_event() {
+                Ok(event) if event.matches(send_cq) => {
+                    assert!(!notified.0);
+                    notified.0 = true;
+                    event.ack();
+                }
+                Ok(event) => {
+                    assert!(event.matches(recv_cq) && !notified.1);
+                    notified.1 = true;
+                    // Exercise acknowledgement by Drop on the receive CQ.
+                }
+                Err(Error::Verbs(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now()
+                }
+                Err(error) => panic!("CQ notification failed: {error}"),
+            }
+        }
     }
 
     #[cfg(feature = "tokio")]

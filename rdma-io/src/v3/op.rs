@@ -76,7 +76,7 @@ pub(super) mod private {
             offset: usize,
             access: RemoteAccess,
         ) -> Result<Self> {
-            let len = self.sge.as_ref().map_or(0, |sge| sge.inner.length as usize);
+            let len = self.sge.as_ref().map_or(0, Sge::length);
             // SIW consumes the first destination SGE even for a zero-SGE READ.
             if access == RemoteAccess::Read && len == 0 {
                 return Err(Error::InvalidArg("RDMA READ requires a destination".into()));
@@ -475,8 +475,7 @@ pub enum RecvEvent {
 impl RecvEvent {
     fn decode(wc: WorkCompletion) -> Result<Self> {
         let len = wc.byte_len() as usize;
-        let imm = (wc.wc_flags() & rdma_io_sys::IBV_WC_WITH_IMM != 0).then(|| wc.imm_data());
-        match (wc.opcode(), imm) {
+        match (wc.opcode(), wc.immediate()) {
             (WcOpcode::Recv, imm) => Ok(Self::Message { len, imm }),
             (WcOpcode::RecvRdmaWithImm, Some(imm)) => Ok(Self::RemoteWrite { len, imm }),
             _ => Err(Error::ConnectionFault("invalid RECV completion")),
@@ -564,5 +563,8 @@ pub(super) mod tests {
         );
         wc.inner.wc_flags = 0;
         assert!(RecvEvent::decode(wc).is_err());
+        wc.inner.wc_flags = rdma_io_sys::IBV_WC_WITH_IMM;
+        wc.inner.status = rdma_io_sys::IBV_WC_WR_FLUSH_ERR;
+        assert_eq!(wc.immediate(), None);
     }
 }

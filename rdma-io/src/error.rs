@@ -8,7 +8,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors returned by RDMA operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// An ibverbs call returned an error (typically sets `errno`).
+    /// A native RDMA call failed.
     #[error("ibverbs error: {0}")]
     Verbs(#[from] io::Error),
 
@@ -54,19 +54,23 @@ pub enum Error {
     Timeout(&'static str),
 }
 
-/// Convert a C return code (0 = success, negative = -errno) to a `Result`.
-pub(crate) fn from_ret(ret: i32) -> Result<()> {
+/// Verbs calls returning zero or an errno value directly. Some providers
+/// return the negated errno; neither convention uses thread-local errno.
+pub(crate) fn from_errno_code(ret: i32) -> io::Result<()> {
     if ret == 0 {
         Ok(())
     } else {
-        Err(Error::Verbs(io::Error::from_raw_os_error(-ret)))
+        Err(io::Error::from_raw_os_error(ret.saturating_abs()))
     }
 }
 
-/// Convert a C return code (-1 = failure, errno set) to a `Result`.
-///
-/// Used for rdma_cm functions which return -1 on error and set `errno`,
-/// unlike ibverbs functions which return negative errno values directly.
+/// `ibv_poll_cq` promises a count or a negative status, not an errno.
+pub(crate) fn from_poll_count(ret: i32) -> Result<usize> {
+    usize::try_from(ret)
+        .map_err(|_| io::Error::other(format!("ibv_poll_cq failed with status {ret}")).into())
+}
+
+/// Calls returning zero on success and -1 with errno set on failure.
 pub(crate) fn from_ret_errno(ret: i32) -> Result<()> {
     if ret == 0 {
         Ok(())
@@ -81,5 +85,27 @@ pub(crate) fn from_ptr<T>(ptr: *mut T) -> Result<*mut T> {
         Err(Error::Verbs(io::Error::last_os_error()))
     } else {
         Ok(ptr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_errno_and_poll_counts_have_distinct_conventions() {
+        for status in [libc::ENOMEM, -libc::ENOMEM] {
+            assert_eq!(
+                from_errno_code(status).unwrap_err().raw_os_error(),
+                Some(libc::ENOMEM)
+            );
+        }
+        assert_eq!(from_poll_count(0).unwrap(), 0);
+        assert_eq!(from_poll_count(12).unwrap(), 12);
+        let Err(Error::Verbs(error)) = from_poll_count(-1) else {
+            panic!("negative CQ status must fail");
+        };
+        assert_eq!(error.raw_os_error(), None);
+        assert!(error.to_string().contains("-1"));
     }
 }

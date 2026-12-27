@@ -1,0 +1,265 @@
+# Native rsocket stream: wire protocol and v3 design
+
+**In progress.** The generic CM handshake, prepared remote-write grants and
+[v1 header codec](../../../rdma-io/src/v3/stream/rsocket.rs) are implemented.
+The data path, shutdown and live interoperability checks remain pending.
+Test the native v3 stream against the
+existing [Rust rsocket wrapper](../rsocket/README.md) in both client and
+server roles. The wrapper calls librdmacm directly, so it provides an
+independent wire implementation without a separate C test peer. Keep the
+credit ring until both mixed pairings pass. The native stream must not
+negotiate a native ring tag or fall back to the wrapper.
+
+Target Linux `SOCK_STREAM` over IP-addressed RC with WRITE_WITH_IMM
+(RoCE or InfiniBand). This describes [rdma-core v61.0
+rsocket.c](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c),
+not a standardized ABI. Exclude AF_IB headers, iWARP's separate SEND path,
+datagrams, mapped I/O and active keepalive timers. Keep provider workarounds
+out of the protocol.
+
+## Connection setup
+
+Both peers send the same **40-byte** `rs_conn_data` layout in RDMA CM
+private data. All multibyte fields here are **big-endian**, including both
+16-byte scatter/gather entries (SGEs). Encode fields explicitly, without
+casting a Rust struct. See [format and save](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L1101-L1147).
+
+| Byte offsets (inclusive) | Field | Meaning |
+|---|---|---|
+| 0 | version | 1 |
+| 1 | flags | Bit 0: sender is big-endian. Bit 1: IOMAP extension present. |
+| 2-3 | credits | Initial DATA message limit, `u16`, advertised by this endpoint |
+| 4-6 | reserved | Send zeros |
+| 7 | target_iomap_size | Scaled mapping count; advertise zero |
+| 8-15, 16-19, 20-23 | target_sgl | `u64` address, `u32` rkey, `u32` **entry count** (2) |
+| 24-31, 32-35, 36-39 | data_buf | `u64` address, `u32` rkey, `u32` **byte length** of the first receive half |
+
+Match librdmacm's default peer: set bit 1 even with zero mappings. Never use
+any advertised mapping extension. Parse the first 40 bytes, allowing
+CM padding. Native validation is stricter than librdmacm's version check:
+reject a short header, unknown version, unsupported flags,
+nonzero reserved bytes, zero credits, an unexpected slot count, an empty
+half or overflowing address ranges. Check the table as **32 bytes**, not
+two bytes. Never allocate local buffers based on the peer's queue size.
+
+Example: endpoint A is little-endian, with 384 credits, table at `0x1000`, key
+`0x11223344`, first 64 KiB at `0x20000`, key `0x55667788`:
+
+```text
+01 02 01 80 00 00 00 00
+00 00 00 00 00 00 10 00 11 22 33 44 00 00 00 02
+00 00 00 00 00 02 00 00 55 66 77 88 00 01 00 00
+```
+
+### CM integration in v3
+
+1. **Own event data before acknowledgement.** In [the CM wrapper](../../../rdma-io/src/cm.rs),
+   `CmEvent::into_rc_event` validates the ID, copies handshake data before
+   acknowledgement and takes ownership of a request's child ID afterward.
+   The [v3 event reader](../../../rdma-io/src/v3/cm.rs) consumes the owned
+   `RcEvent` and migrates the child. Never retain native event pointers or
+   expose private data in logs.
+2. **Expose the request before accepting.** Carry the owned `CONNECT_REQUEST`
+   data with the child through [driver setup](../../../rdma-io/src/v3/driver.rs)
+   to the passive `PreparedQueuePair::request()`. Validate it before `rdma_accept`;
+   reject malformed requests without closing the listener. On the active
+   side return the response from `ESTABLISHED` through the establishment
+   reply. With a managed QP, [librdmacm converts CONNECT_RESPONSE](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/cma.c#L2696-L2720)
+   to this event. By then the [active QP is established](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/cma.c#L2365-L2387).
+   On a malformed response, fail setup, disconnect and retire the QP;
+   it is too late to reject the request. Do not wait for a second header
+   on the passive side.
+3. **Publish before connecting.** Extend [PreparedQueuePair](../../../rdma-io/src/v3/qp.rs)
+   with the same PD checks and [lifecycle-owned exports](../../../rdma-io/src/v3/remote.rs)
+   as `QueuePair::publish_shared`. Register separate remote-write grants
+   for the two-slot table and the full receive buffer. Prepost receives
+   before sending either CM header. The peer can write immediately, even
+   before the local establishment future returns. A timeout, cancellation,
+   reject or malformed response must retire the QP before freeing grants.
+4. **Send owned parameters.** `establish_with_handshake` passes an owned
+   `CmHandshake` through `Control::Establish`. Check lengths before narrowing
+   to the CM API's `u8`; build raw pointers only for the synchronous CM call.
+   Match [active setup](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L1438-L1469)
+   (flow control on, retry count 7, no READ resources) and respect the
+   [incoming negotiation](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L1321-L1336)
+   on accept. Set `rnr_retry_count = 7` (unlimited receiver-not-ready
+   retries) on both connect and accept: each side specifies the **peer's**
+   retry policy. Ordinary `retry_count` is ignored on accept. Preserve
+   the current no-data `establish()` and READ defaults for other users.
+   Keep the CM layer unaware of rsocket field layouts.
+
+## Messages after establishment
+
+Use RDMA WRITE_WITH_IMM, including for empty notifications. Each consumes
+one posted receive. The 32-bit immediate is `(opcode << 29) | value` in
+**network order**. The [v3 operation API](../../../rdma-io/src/v3/op.rs)
+passes raw words: use `to_be()` on submission and `from_be()` on receipt
+exactly once. Check the receive opcode, immediate and completion byte length
+before changing state. See [message definitions](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L138-L233)
+and [CQ handling](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L2007-L2090).
+
+| Opcode | Value (low 29 bits) | WRITE payload |
+|---|---|---|
+| 0 DATA | Nonzero byte count, **not** an offset | Exactly that many bytes in the current grant |
+| 4 SGL | Cumulative message limit | 0 bytes for credits alone, or one 16-byte SGE in the next table slot |
+| 7 CTRL | 0 DISCONNECT, 1 KEEPALIVE, 2 SHUTDOWN | 0 bytes |
+
+Reject other operations, including IOMAP_SGL (6), for this profile.
+Use a valid peer table descriptor at offset zero for an empty WRITE;
+send no payload and do not advance the slot. Never use uninitialized
+address/key fields. Empty controls are not SEND_WITH_IMM. The C
+[keepalive timer](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L4556-L4569)
+actually posts an empty plain WRITE with a local work ID; it needs no reply.
+
+### Two independent limits per direction
+
+- **Messages.** `W_local` is the DATA window we advertise in CM; `W_peer`
+  is the window we receive. They need not match. Start `sent = consumed = 0`
+  with send limit `W_peer`. Each accepted DATA consumes one credit.
+  SGL and CTRL consume receive work requests but no DATA credits. Reserve
+  metadata for `W_local` unread records. A full record read advances
+  `consumed`; a partial read releases bytes only. Repost notifications
+  independently of application reads. Defer credit updates until the
+  corresponding receives have been reposted.
+- **Credit updates.** [C sends](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L1926-L2005)
+  `consumed + W_local` after `floor(W_local / 2)` records have been
+  consumed since the last update **or** a half-buffer is available.
+  Reset the threshold after either update. For a one-record native window,
+  use a threshold of one to avoid sending empty updates continuously.
+  C adds two `u16` values as integers:
+  `0xffff + 384` gives immediate bytes `80 01 01 7f`, not `80 00 01 7f`.
+  Match that widened sum when sending. On receipt accept the carry and
+  use the low 16 bits as the **new limit**, not a delta. With wrapping
+  `u16` arithmetic, reject an advance greater than
+  `sent - (old_limit - W_peer)`, the outstanding DATA count. A zero
+  advance can carry a new byte grant. Never order sequence numbers with
+  ordinary integer comparisons.
+- **Bytes.** Initialize the private send cursor with the peer's CM grant
+  (logical slot 0). Each endpoint initially has its second receive half
+  available: advertise it in peer slot **1** on first progress, without
+  waiting for data or a read. Thereafter advertise fully reusable halves
+  alternately in slots 0, 1, ... . Only a descriptor-bearing SGL advances
+  the slot. Count bytes copied out in stream order, subtract one half per
+  accepted grant and never advertise unread bytes. A local WRITE completion
+  releases local storage only; it does not replenish either peer limit.
+- **Placement.** Write consecutive DATA at the current grant cursor. Never
+  straddle grants, skip a tail or advance to the next grant until the
+  current one is full. Even a tail shorter than 2048 bytes must be used:
+  the send low-water mark applies to local storage, not the remote grant.
+  The [receiver](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L2557-L2581)
+  locates bytes with its own sequential cursor, wrapping at the buffer
+  end. Neither the immediate nor the completion supplies a byte offset.
+- **SGE byte order changes after CM.** Write `addr, key, length` in the
+  **recipient's host byte order**, using its CM flag. Suppose little-endian
+  B advertises a table at `0x9000`. A advertises its second half at
+  `0x30000` by writing `00 00 03 00 00 00 00 00 88 77 66 55 00 00 01 00`
+  to **B's** slot 1 at `0x9010` using B's table key. The reverse update
+  from B targets A's slot 1 at `0x1010` using `0x11223344`.
+  After a 16-byte SGL completion, copy the expected slot through
+  [shared memory](../../../rdma-io/src/v3/shared.rs) into private storage.
+  Validate bounds and slot availability before use. A completion does
+  not prove a destination address or freeze DMA memory. Never follow
+  peer data as a local pointer or mutate a live remote-write table.
+
+## Native stream and progress
+
+Follow the existing [stream split](../../../rdma-io/src/v3/stream/mod.rs):
+`RsocketStream` handles application I/O, `RsocketDriver` processes ordered
+notifications, reposts, credits and shutdown, and the v3 driver polls the
+hardware. The protocol must progress even with no reader or writer polling.
+Use separate rsocket state, not the credit ring's offset, fixed-size
+record, padding, or final READ logic.
+
+Match [C send policy](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L2797-L2878)
+for comparisons, not as a condition for accepting a peer. Require a free
+data SQ entry, 2048 local send bytes, a message credit and a nonempty
+target. Start each scalar or vectored call at 2048 bytes; double up to
+65536 when the remaining input exceeds the current step. Clip each step
+to input, free send bytes and remaining target bytes. With a fresh 64 KiB
+grant and no stalls, a 64 KiB call produces 2, 4, 8, 16, 32, 2 KiB WRITEs.
+Support 65536-byte DATA (`00 01 00 00`); `u16` record lengths are too small.
+
+Keep local send storage independent of the remote cursor. Hold each lease
+through local completion. Serialize admission without holding a state
+lock over verbs. Commit cursors only for accepted posts. On backpressure
+return the accepted prefix or, if none, arm wakeups and return pending.
+After partial success surface a later fault through the driver and next I/O;
+never retry a possibly posted prefix. Keep uncertain DMA ownership until
+retirement. Apply the same rules to control buffers and slot rotation.
+
+Reference defaults are 128 KiB per direction and requested SQ/RQ depths
+of 384, with four SQ entries for controls. Account for actual local QP,
+CQ and memory budgets; these values are not wire requirements. For example,
+eight 384-entry receive queues cannot share a 1024-entry v3 busy CQ.
+Reserve SQ space for controls even when DATA is blocked. The reference
+[preposts exactly its advertised window](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L950-L959).
+Native receive headroom is optional, not a wire requirement or a guarantee
+against RNR. Budget all physical receives, but never include extra slots
+in credit updates. With `W_local = 32`, 36 posted receives and 16 records
+consumed, advertise 48, not 52. Do not silently increase shared CQ limits
+or advertise unposted receives.
+
+### Shutdown
+
+Follow [rshutdown](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L3484-L3538).
+Order local write shutdown after accepted DATA. Send SHUTDOWN
+(`e0 00 00 02`) if still reading, otherwise DISCONNECT (`e0 00 00 00`).
+Peer SHUTDOWN ends inbound DATA, not outbound writes. Deliver queued bytes
+before EOF and continue processing feedback for the reverse direction.
+
+Peer DISCONNECT, local DISCONNECT or crossed SHUTDOWNs end both directions.
+Either role may initiate CM teardown after its accepted DATA and any required
+final control complete locally. Do not wait for another control, a native
+DRAINED message or an RDMA READ. Drain ordered completions even when CM
+disconnect is observed first. A bare CM disconnect is not proof of clean
+EOF, even though [librdmacm can report it as EOF](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L4611-L4625).
+
+The reference [updates credits before polling completions](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L2132-L2163),
+so an SGL can follow even DISCONNECT. After a one-way SHUTDOWN, still
+apply credits for the open direction. After both directions close, retire
+late SGL notifications without reopening admission. Keep both the table
+and payload registered through [local retirement](teardown.md#remote-access).
+Treat a flushed, now-redundant credit update as expected only after
+confirming terminal protocol closure. Preserve active-operation errors,
+failed DATA or required close controls, and retirement failures. A flush
+alone does not establish the cause of shutdown.
+
+## Implementation and acceptance gates
+
+1. Test generic CM request/response round trips, empty data, acknowledgement
+   lifetime, rejected children, cancellation and early writes to prepared
+   grants. Existing streams must still establish without private data.
+2. Test codecs against the bytes above, including padded and truncated CM
+   data, both descriptor byte orders, credit rollover and invalid advances.
+   Exercise partial reads, a stall with a sub-2048-byte grant tail, distinct
+   peer table addresses, extra receive headroom, stalled reposts, exhausted
+   slots and failed posts. Test late SGLs after half-close and full close,
+   crossed shutdowns and both orders of terminal control and local flush.
+3. Write interoperability tests in Rust using the [existing async rsocket
+   tests](../../../rdma-io-tests/tests/rsocket_async_tests.rs) as a model.
+   Exercise both mixed pairings below with deadlines, patterned duplex
+   traffic over repeated wraps, more than 65536 DATA records, asymmetric
+   queues, half-close with a reply, and immediate close after the last
+   reply. Vary native queue depths first; no wrapper changes are needed
+   for basic interoperability. Drive wrapper I/O when progress is needed:
+   its [poller](../../../rdma-io-rsocket/src/driver.rs) watches sockets
+   with waiters, not idle streams. Check payloads and byte counts, not
+   EOF alone, including on abort. Verify WRITE_WITH_IMM completion lengths
+   for empty controls, descriptors and DATA on RXE or hardware. A skipped
+   device test or successful build does not qualify.
+4. Benchmark all four pairings with matched loads. Record the exact loaded
+   librdmacm version and patches; [prior scaling results](../rsocket/README.md#connection-scaling-and-blocking-overhead)
+   do not establish a minimum working version. Report requested and
+   effective queue depths separately. For reference-side configuration
+   and reporting, extend the Rust wrapper using the existing bindings:
+   set `RDMA_SQSIZE` and `RDMA_RQSIZE` before connect or listen, and
+   query them on connected or accepted streams. These are librdmacm's
+   queue sizes, not necessarily hardware allocations. Only then consider
+   removing the custom credit ring and migrating its callers.
+
+| Client | Server | Purpose |
+|---|---|---|
+| Native v3 | Rust rsocket wrapper | Verify native connection initiation and data exchange |
+| Rust rsocket wrapper | Native v3 | Verify native acceptance and data exchange |
+| Native v3 | Native v3 | Verify native end-to-end behavior |
+| Rust rsocket wrapper | Rust rsocket wrapper | Establish the librdmacm baseline |

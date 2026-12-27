@@ -84,11 +84,18 @@ The adapter keeps Tokio's readiness guard through the read, so a newer
 edge cannot be cleared by an earlier stale notification. FD completion
 and both CM and device events use this contract.
 
+`CompletionChannel::get_cq_event()` now returns a `CqEvent` guard instead
+of a raw CQ pointer. Use `event.matches(&cq)` or `event.id()` to identify
+the queue and `event.ack()` to acknowledge it immediately. Dropping the
+guard also acknowledges it; do not call `ibv_ack_cq_events` separately.
+Release the guard before destroying the queue, since destruction waits
+for outstanding notifications.
+
 ## Connection management
 
 The [CM backend](../../../rdma-io/src/v3/cm.rs) uses a private nonblocking
-channel per listener and per connection. The driver checks the event's
-ID, type and status. It acknowledges each request before migrating its
+channel per listener and per connection. The CM wrapper checks the event's
+ID, type and status and returns an owned `RcEvent`. It acknowledges each request before migrating its
 child ID to a new channel, before `rdma_accept`. Concurrent handshakes never
 read each other's events. A turn takes at most one request per listener
 with a waiting accept and one event per prepared or established QP.
@@ -137,9 +144,13 @@ CQ sweeps, even under continuous load. On readiness, drain the nonblocking
 descriptor with `ibv_get_async_event` until `WouldBlock`. After 32 reads,
 retain readiness and self-wake to resume on the next turn.
 
-Capture the affected registration while the event is live. Then
+`Context::async_fd()` borrows the context's descriptor. The elected reader
+uses `Context::get_async_event()` to obtain an `AsyncEventGuard` and
+matches its typed `AsyncEvent` without reading native unions.
+Capture the affected registration while the guard is live. Then
 [acknowledge every retrieved event](https://man7.org/linux/man-pages/man3/ibv_get_async_event.3.html)
-exactly once before waking a task that could destroy the object. Do not
+exactly once by consuming or dropping the guard before waking a task
+that could destroy the object. Do not
 route by a saved raw address after acknowledgement: it could already refer
 to a new registration.
 

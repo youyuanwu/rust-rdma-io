@@ -43,7 +43,7 @@ impl RegisteredStorage {
             .map_err(|err| Error::InvalidArg(format!("cannot allocate buffer pool: {err}")))?;
         bytes.resize(size, 0);
         let mut mr = pd.reg_mr_owned(bytes, AccessFlags::LOCAL_WRITE)?;
-        let base = mr._buf.as_mut_ptr();
+        let base = mr.as_mut_slice().as_mut_ptr();
         Ok(Arc::new(Self {
             mr,
             base,

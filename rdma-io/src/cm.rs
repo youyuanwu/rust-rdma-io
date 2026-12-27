@@ -4,7 +4,7 @@
 //! way to use iWARP (siw) and the recommended approach for RoCE.
 
 use std::net::SocketAddr;
-use std::os::unix::io::RawFd;
+use std::os::fd::{AsFd, BorrowedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use crate::cq::CompletionQueue;
 use crate::device::{Context, ContextAnchor};
 use crate::error::{from_ptr, from_ret_errno};
 use crate::pd::ProtectionDomain;
-use crate::qp::QpInitAttr;
+use crate::qp::{QpHandle, QpId, QpInitAttr};
 
 /// Port space for CM connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +119,56 @@ impl ConnParam {
     }
 }
 
+/// Owned RC connection parameters. Private data is opaque and may include
+/// transport padding on receipt. The transport can impose a limit below 255 bytes.
+#[derive(Clone, Default)]
+pub struct CmHandshake {
+    pub params: ConnParam,
+    pub flow_control: bool,
+    pub private_data: Vec<u8>,
+}
+
+impl CmHandshake {
+    /// # Safety
+    /// Non-null private data must remain readable and unchanged for
+    /// `raw.private_data_len` bytes until this copy completes.
+    unsafe fn from_raw(raw: &rdma_conn_param) -> Result<Self> {
+        let private_data = if raw.private_data_len == 0 {
+            Vec::new()
+        } else {
+            if raw.private_data.is_null() {
+                return Err(crate::Error::ConnectionFault("missing CM private data"));
+            }
+            // SAFETY: The caller guarantees the non-null range for this copy.
+            unsafe {
+                std::slice::from_raw_parts(raw.private_data.cast(), raw.private_data_len.into())
+            }
+            .to_vec()
+        };
+        Ok(Self {
+            params: ConnParam {
+                responder_resources: raw.responder_resources,
+                initiator_depth: raw.initiator_depth,
+                retry_count: raw.retry_count,
+                rnr_retry_count: raw.rnr_retry_count,
+            },
+            flow_control: raw.flow_control != 0,
+            private_data,
+        })
+    }
+
+    fn to_raw(&self) -> Result<rdma_conn_param> {
+        let mut raw = self.params.to_raw();
+        raw.flow_control = u8::from(self.flow_control);
+        raw.private_data_len = u8::try_from(self.private_data.len())
+            .map_err(|_| crate::Error::InvalidArg("CM private data exceeds 255 bytes".into()))?;
+        if !self.private_data.is_empty() {
+            raw.private_data = self.private_data.as_ptr().cast();
+        }
+        Ok(raw)
+    }
+}
+
 /// An rdma_cm event channel.
 ///
 /// Used to receive CM events (address resolved, connected, etc.).
@@ -133,6 +183,13 @@ unsafe impl Sync for EventChannel {}
 impl Drop for EventChannel {
     fn drop(&mut self) {
         unsafe { rdma_destroy_event_channel(self.inner) };
+    }
+}
+
+impl AsFd for EventChannel {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: The channel owns its descriptor until destruction.
+        unsafe { BorrowedFd::borrow_raw(self.fd()) }
     }
 }
 
@@ -189,6 +246,43 @@ impl EventChannel {
     }
 }
 
+/// Owned RC notification, independent of the acknowledged native event.
+pub enum RcEvent {
+    AddrResolved,
+    RouteResolved,
+    /// The acceptor owns this child ID and the peer's request data.
+    ConnectRequest {
+        child: CmId,
+        handshake: CmHandshake,
+    },
+    Established {
+        handshake: CmHandshake,
+    },
+    Disconnected,
+    DeviceRemoval {
+        status: i32,
+    },
+    /// An unsuccessful or unsupported event, preserving its native status.
+    Failed {
+        kind: CmEventType,
+        status: i32,
+    },
+}
+
+impl RcEvent {
+    pub(crate) fn details(&self) -> (CmEventType, i32) {
+        match self {
+            Self::AddrResolved => (CmEventType::AddrResolved, 0),
+            Self::RouteResolved => (CmEventType::RouteResolved, 0),
+            Self::ConnectRequest { .. } => (CmEventType::ConnectRequest, 0),
+            Self::Established { .. } => (CmEventType::Established, 0),
+            Self::Disconnected => (CmEventType::Disconnected, 0),
+            Self::DeviceRemoval { status } => (CmEventType::DeviceRemoval, *status),
+            Self::Failed { kind, status } => (*kind, *status),
+        }
+    }
+}
+
 /// A CM event received from an [`EventChannel`].
 ///
 /// **Must be acknowledged** via [`ack`](CmEvent::ack) (consumed on ack).
@@ -223,8 +317,72 @@ impl CmEvent {
         unsafe { (*self.inner).listen_id }
     }
 
+    /// Consume an event from the owner's private RC channel. Only the
+    /// exclusive channel reader may take ownership of an incoming child.
+    pub(crate) fn into_rc_event(self, owner: &CmId) -> Result<RcEvent> {
+        let kind = self.event_type();
+        let status = self.status();
+        let id = self.cm_id_raw();
+        let request = kind == CmEventType::ConnectRequest;
+        let matches = if request {
+            self.listen_id_raw() == owner.as_raw() && !id.is_null() && id != owner.as_raw()
+        } else {
+            id == owner.as_raw()
+        };
+        if !matches {
+            self.ack_checked()?;
+            return Err(crate::Error::ConnectionFault(
+                "unexpected ID on private CM channel",
+            ));
+        }
+        if request {
+            let handshake = (status == 0).then(|| self.rc_handshake());
+            self.ack_checked()?;
+            // SAFETY: This sole reader owns the distinct child after ack,
+            // including when the request failed or its data was malformed.
+            let child = unsafe { CmId::from_raw(id, true) };
+            return match handshake {
+                Some(result) => {
+                    result.map(|handshake| RcEvent::ConnectRequest { child, handshake })
+                }
+                None => Ok(RcEvent::Failed { kind, status }),
+            };
+        }
+        let result = match (kind, status) {
+            (CmEventType::AddrResolved, 0) => Ok(RcEvent::AddrResolved),
+            (CmEventType::RouteResolved, 0) => Ok(RcEvent::RouteResolved),
+            (CmEventType::Established, 0) => self
+                .rc_handshake()
+                .map(|handshake| RcEvent::Established { handshake }),
+            (CmEventType::Disconnected, 0) => Ok(RcEvent::Disconnected),
+            (CmEventType::DeviceRemoval, _) => Ok(RcEvent::DeviceRemoval { status }),
+            _ => Ok(RcEvent::Failed { kind, status }),
+        };
+        self.ack_checked()?;
+        result
+    }
+
+    fn rc_handshake(&self) -> Result<CmHandshake> {
+        let id = self.cm_id_raw();
+        if !matches!(
+            self.event_type(),
+            CmEventType::ConnectRequest | CmEventType::Established
+        ) || self.status() != 0
+            || id.is_null()
+            // SAFETY: An unacknowledged connection event keeps its ID live.
+            || unsafe { (*id).qp_type } != IBV_QPT_RC
+        {
+            return Err(crate::Error::ConnectionFault(
+                "expected an RC handshake event",
+            ));
+        }
+        // SAFETY: These RC events use the conn arm and own the private
+        // data until acknowledgement, which consumes this event.
+        unsafe { CmHandshake::from_raw(&(*self.inner).param.conn) }
+    }
+
     /// Acknowledge and consume this event, preserving acknowledgement errors.
-    pub(crate) fn ack_checked(mut self) -> Result<()> {
+    fn ack_checked(mut self) -> Result<()> {
         let event = std::mem::replace(&mut self.inner, std::ptr::null_mut());
         let ret = unsafe { rdma_ack_cm_event(event) };
         from_ret_errno(ret)
@@ -362,23 +520,11 @@ impl CmId {
         recv_cq: Option<&Arc<CompletionQueue>>,
     ) -> Result<CmQueuePair> {
         pd.check_qp_creation()?;
-        let mut raw_attr = ibv_qp_init_attr {
-            send_cq: send_cq.map_or(std::ptr::null_mut(), |cq| cq.inner),
-            recv_cq: recv_cq.map_or(std::ptr::null_mut(), |cq| cq.inner),
-            cap: ibv_qp_cap {
-                max_send_wr: init_attr.max_send_wr,
-                max_recv_wr: init_attr.max_recv_wr,
-                max_send_sge: init_attr.max_send_sge,
-                max_recv_sge: init_attr.max_recv_sge,
-                max_inline_data: init_attr.max_inline_data,
-            },
-            qp_type: init_attr.qp_type.as_raw(),
-            sq_sig_all: i32::from(init_attr.sq_sig_all),
-            ..Default::default()
-        };
+        let mut raw_attr = init_attr.to_raw(send_cq.map(Arc::as_ref), recv_cq.map(Arc::as_ref));
         from_ret_errno(unsafe { rdma_create_qp(self.inner, pd.inner, &mut raw_attr) })?;
         Ok(CmQueuePair {
-            qp: self.qp_raw(),
+            // SAFETY: CmQueuePair retains the created QP until rdma_destroy_qp.
+            qp: unsafe { QpHandle::new(self.qp_raw()) },
             cm_id_raw: Some(
                 NonNull::new(self.inner).expect("rdma_create_qp requires a non-null CM ID"),
             ),
@@ -390,13 +536,29 @@ impl CmId {
 
     /// Connect to a remote peer (client side).
     pub fn connect(&self, param: &ConnParam) -> Result<()> {
-        let mut raw = param.to_raw();
-        from_ret_errno(unsafe { rdma_connect(self.inner, &mut raw) })
+        self.connect_with(&CmHandshake {
+            params: param.clone(),
+            ..Default::default()
+        })
     }
 
     /// Accept an incoming connection (server side).
     pub fn accept(&self, param: &ConnParam) -> Result<()> {
-        let mut raw = param.to_raw();
+        self.accept_with(&CmHandshake {
+            params: param.clone(),
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn connect_with(&self, handshake: &CmHandshake) -> Result<()> {
+        let mut raw = handshake.to_raw()?;
+        // SAFETY: librdmacm copies the borrowed private data during the call.
+        from_ret_errno(unsafe { rdma_connect(self.inner, &mut raw) })
+    }
+
+    pub(crate) fn accept_with(&self, handshake: &CmHandshake) -> Result<()> {
+        let mut raw = handshake.to_raw()?;
+        // SAFETY: librdmacm copies the borrowed private data during the call.
         from_ret_errno(unsafe { rdma_accept(self.inner, &mut raw) })
     }
 
@@ -416,6 +578,17 @@ impl CmId {
     /// Disconnect from the remote peer.
     pub fn disconnect(&self) -> Result<()> {
         from_ret_errno(unsafe { rdma_disconnect(self.inner) })
+    }
+
+    pub(crate) fn rts_read_depth(&self) -> Result<(i32, u8)> {
+        let mut attr = ibv_qp_attr {
+            qp_state: IBV_QPS_RTS,
+            ..Default::default()
+        };
+        let mut mask = 0;
+        // SAFETY: CM progress serializes the established ID with disconnect.
+        from_ret_errno(unsafe { rdma_init_qp_attr(self.inner, &mut attr, &mut mask) })?;
+        Ok((mask, attr.max_rd_atomic))
     }
 
     /// Get the QP number (if a QP has been created on this CM ID).
@@ -542,7 +715,7 @@ impl CmId {
 /// `rdma_destroy_id` requires the QP to be destroyed first). The v3 driver
 /// retains the creating ID until the QP is destroyed.
 pub struct CmQueuePair {
-    qp: *mut ibv_qp,
+    pub(crate) qp: QpHandle,
     cm_id_raw: Option<NonNull<rdma_cm_id>>,
     pub(crate) _pd: Arc<ProtectionDomain>,
     pub(crate) _send_cq: Option<Arc<CompletionQueue>>,
@@ -572,12 +745,16 @@ impl CmQueuePair {
 
     /// Raw QP pointer for posting work requests.
     pub fn as_raw(&self) -> *mut ibv_qp {
-        self.qp
+        self.qp.as_raw()
+    }
+
+    pub fn id(&self) -> QpId {
+        self.qp.id()
     }
 
     /// QP number assigned by the HCA.
     pub fn qp_num(&self) -> u32 {
-        unsafe { (*self.qp).qp_num }
+        self.qp.qp_num()
     }
 
     /// Transition the QP to the ERROR state (`IBV_QPS_ERR`).
@@ -586,14 +763,7 @@ impl CmQueuePair {
     /// a removed device or an unconfirmed post may never produce a CQE.
     /// No-op if the QP is already in ERROR.
     pub fn to_error(&self) -> Result<()> {
-        if unsafe { (*self.qp).state } == IBV_QPS_ERR {
-            return Ok(());
-        }
-        let mut attr = ibv_qp_attr {
-            qp_state: IBV_QPS_ERR,
-            ..Default::default()
-        };
-        crate::error::from_ret(unsafe { ibv_modify_qp(self.qp, &mut attr, IBV_QP_STATE as i32) })
+        self.qp.to_error()
     }
 }
 
@@ -804,6 +974,85 @@ unsafe fn sockaddr_to_std(sa: *const libc::sockaddr) -> Option<SocketAddr> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use std::mem::ManuallyDrop;
+
+    fn copy_event(
+        kind: rdma_cm_event_type,
+        qp_type: ibv_qp_type,
+        conn: rdma_conn_param,
+    ) -> Result<CmHandshake> {
+        let mut id = rdma_cm_id {
+            qp_type,
+            ..Default::default()
+        };
+        let mut raw = rdma_cm_event {
+            id: &raw mut id,
+            event: kind,
+            param: rdma_cm_event__bindgen_ty_1 { conn },
+            ..Default::default()
+        };
+        // A synthetic event must not be acknowledged through librdmacm.
+        ManuallyDrop::new(CmEvent {
+            inner: &raw mut raw,
+        })
+        .rc_handshake()
+    }
+
+    #[test]
+    fn rc_event_copies_data_before_acknowledgement() {
+        let mut local = CmHandshake {
+            flow_control: true,
+            private_data: vec![0x80, 0, 0xff],
+            ..Default::default()
+        };
+        local.params.initiator_depth = 0;
+        local.params.rnr_retry_count = 5;
+        let request = copy_event(
+            RDMA_CM_EVENT_CONNECT_REQUEST,
+            IBV_QPT_RC,
+            local.to_raw().unwrap(),
+        )
+        .unwrap();
+        local.private_data.fill(0);
+        assert_eq!(request.private_data, [0x80, 0, 0xff]);
+        assert!(request.flow_control);
+        assert_eq!(request.params.initiator_depth, 0);
+        assert_eq!(request.params.rnr_retry_count, 5);
+
+        let empty = CmHandshake::default().to_raw().unwrap();
+        assert!(
+            copy_event(RDMA_CM_EVENT_ESTABLISHED, IBV_QPT_RC, empty)
+                .unwrap()
+                .private_data
+                .is_empty()
+        );
+        let missing = rdma_conn_param {
+            private_data_len: 1,
+            ..empty
+        };
+        assert!(copy_event(RDMA_CM_EVENT_ESTABLISHED, IBV_QPT_RC, missing).is_err());
+        assert!(copy_event(RDMA_CM_EVENT_DISCONNECTED, IBV_QPT_RC, empty).is_err());
+        assert!(copy_event(RDMA_CM_EVENT_CONNECT_REQUEST, IBV_QPT_UD, empty).is_err());
+    }
+
+    #[test]
+    fn private_data_length_is_not_truncated() {
+        let mut handshake = CmHandshake {
+            private_data: vec![0; 255],
+            ..Default::default()
+        };
+        assert_eq!(handshake.to_raw().unwrap().private_data_len, 255);
+        handshake.private_data.push(0);
+        assert!(matches!(
+            handshake.to_raw(),
+            Err(crate::Error::InvalidArg(_))
+        ));
     }
 }
 

@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 use super::{BATCH, CompletionDriver};
 use crate::comp_channel::CompletionChannel;
-use crate::cq::CompletionQueue;
+use crate::cq::{CompletionQueue, CqId};
 use crate::device;
 use crate::v3::{FdNotifier, Reactor};
 use crate::{Error, Result};
@@ -69,11 +69,11 @@ impl<N: FdNotifier> FdCompletion<N> {
     fn poll_events(&mut self, cx: &mut Context<'_>) -> Result<()> {
         for _ in 0..BATCH {
             let event = self.notifier.poll_read(cx, || {
-                let cq = self.channel.get_cq_event()?;
-                // SAFETY: the channel is private to this pair, and both CQs
-                // are alive. Ack each retrieved event before leaving the read.
-                unsafe { rdma_io_sys::ibv_ack_cq_events(cq, 1) };
-                Ok(cq)
+                let event = self.channel.get_cq_event()?;
+                // This driver retains both queues through dispatch.
+                let id = event.id();
+                event.ack();
+                Ok(id)
             });
             let Poll::Ready(event) = event else {
                 return Ok(());
@@ -85,10 +85,10 @@ impl<N: FdNotifier> FdCompletion<N> {
         Ok(())
     }
 
-    fn on_event(&mut self, cq: *mut rdma_io_sys::ibv_cq) -> Result<()> {
-        if cq == self.driver.send.cq.as_raw() {
+    fn on_event(&mut self, cq: CqId) -> Result<()> {
+        if cq == self.driver.send.cq.id() {
             self.driver.send.armed = false;
-        } else if cq == self.driver.recv.cq.as_raw() {
+        } else if cq == self.driver.recv.cq.id() {
             self.driver.recv.armed = false;
         } else {
             return Err(Error::ConnectionFault("unexpected CQ on private channel"));
@@ -151,11 +151,11 @@ pub(crate) mod tests {
         assert!(fd.driver.send.armed && fd.driver.recv.armed);
         assert_eq!(fd.poll_progress(&mut cx, |_, e| Err(e)).unwrap(), 0);
 
-        assert!(fd.on_event(std::ptr::null_mut()).is_err());
+        assert!(fd.on_event(CqId(0)).is_err());
         assert!(fd.waiting && fd.driver.send.armed && fd.driver.recv.armed);
-        fd.on_event(fd.driver.recv.cq.as_raw()).unwrap();
+        fd.on_event(fd.driver.recv.cq.id()).unwrap();
         assert!(!fd.waiting && fd.driver.send.armed && !fd.driver.recv.armed);
-        fd.on_event(fd.driver.send.cq.as_raw()).unwrap();
+        fd.on_event(fd.driver.send.cq.id()).unwrap();
         assert!(!fd.driver.send.armed && !fd.driver.recv.armed);
     }
 

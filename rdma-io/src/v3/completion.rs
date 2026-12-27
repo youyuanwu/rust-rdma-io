@@ -77,10 +77,8 @@ impl CompletionDriver {
             ));
         }
         fn source(cq: Arc<CompletionQueue>) -> Result<Source<Arc<CompletionQueue>>> {
-            // SAFETY: the Arc keeps the CQ alive; v3 never resizes a CQ.
-            let reported = unsafe { (*cq.as_raw()).cqe };
             let capacity =
-                provider::for_context(&cq.ctx).cq_capacity(reported, cq.requested_cqe)?;
+                provider::for_context(&cq.ctx).cq_capacity(cq.capacity(), cq.requested_cqe)?;
             Ok(Source::new(cq, capacity))
         }
         Ok(Self::from_sources(source(send)?, source(recv)?))

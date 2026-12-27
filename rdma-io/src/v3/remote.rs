@@ -16,15 +16,16 @@ use super::SharedRegisteredMemory;
 use super::cm::VerbsQp;
 use super::driver::Endpoint;
 use super::qp::Lifecycle;
-use crate::mr::{AccessFlags, OwnedMemoryRegion};
+use crate::mr::{AccessFlags, OwnedMemoryRegion, Registration};
 use crate::pd::ProtectionDomain;
+use crate::wr::QpState;
 use crate::{Error, Result};
 
-fn terminal_state(pd: &ProtectionDomain) -> Result<rdma_io_sys::ibv_qp_state> {
-    use rdma_io_sys::*;
+fn terminal_state(pd: &ProtectionDomain) -> Result<QpState> {
+    use rdma_io_sys::{IBV_TRANSPORT_IB, IBV_TRANSPORT_IWARP};
     match pd.context().transport_type() {
-        Some(IBV_TRANSPORT_IB) => Ok(IBV_QPS_RESET),
-        Some(IBV_TRANSPORT_IWARP) => Ok(IBV_QPS_ERR),
+        Some(IBV_TRANSPORT_IB) => Ok(QpState::Reset),
+        Some(IBV_TRANSPORT_IWARP) => Ok(QpState::Err),
         _ => Err(Error::InvalidArg(
             "unsupported remote access transport".into(),
         )),
@@ -184,15 +185,7 @@ pub struct ExportId(u64);
 
 /// Unpublished, aligned native-endian words registered for remote READ only.
 /// Pass ownership to [`super::QueuePair::publish_words`] to expose a descriptor.
-pub struct RegisteredWords {
-    mr: *mut rdma_io_sys::ibv_mr,
-    pd: Arc<ProtectionDomain>,
-    words: Arc<[AtomicU32]>,
-}
-
-// SAFETY: only the exclusive registration owner can deregister the MR.
-// CPU accesses to its stable, remote-read-only allocation are atomic.
-unsafe impl Send for RegisteredWords {}
+pub struct RegisteredWords(Registration<Arc<[AtomicU32]>>);
 
 impl RegisteredWords {
     /// Copy a nonempty slice into one fixed-size registration. On iWARP the
@@ -204,43 +197,7 @@ impl RegisteredWords {
         let bytes = size_of_val(initial);
         check_export(pd, bytes, RemoteAccess::Read)?;
         let words: Arc<[AtomicU32]> = initial.iter().copied().map(AtomicU32::new).collect();
-        // SAFETY: AtomicU32 has the size of u32. Register only the stable
-        // slice, not the Arc header, and retain it and the PD until deregistration.
-        let mr = crate::error::from_ptr(unsafe {
-            rdma_io_sys::ibv_reg_mr(
-                pd.as_raw(),
-                words.as_ptr().cast_mut().cast(),
-                bytes,
-                AccessFlags::REMOTE_READ.bits() as i32,
-            )
-        })?;
-        Ok(Self {
-            mr,
-            pd: pd.clone(),
-            words,
-        })
-    }
-
-    fn deregister(&mut self) -> Result<()> {
-        let mr = std::mem::replace(&mut self.mr, std::ptr::null_mut());
-        // SAFETY: the registration and its owners are live, with no prior destroy.
-        let ret = unsafe { rdma_io_sys::ibv_dereg_mr(mr) };
-        if ret != 0 {
-            std::mem::forget(self.pd.clone());
-            std::mem::forget(self.words.clone());
-            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for RegisteredWords {
-    fn drop(&mut self) {
-        if !self.mr.is_null()
-            && let Err(error) = self.deregister()
-        {
-            tracing::error!(%error, "ibv_dereg_mr failed; retaining registered words and PD");
-        }
+        Registration::register_words(pd, words).map(Self)
     }
 }
 
@@ -286,7 +243,7 @@ impl ExportedWords {
 struct Grants {
     owned: HashMap<ExportId, OwnedMemoryRegion>,
     shared: HashMap<ExportId, Arc<SharedRegisteredMemory>>,
-    words: HashMap<ExportId, RegisteredWords>,
+    words: HashMap<ExportId, Registration<Arc<[AtomicU32]>>>,
     sender: Option<oneshot::Sender<bool>>,
     retired: bool,
 }
@@ -313,19 +270,17 @@ impl Lifecycle {
     pub(super) fn publish_words(
         self: &Arc<Self>,
         pd: &Arc<ProtectionDomain>,
-        registration: RegisteredWords,
+        RegisteredWords(registration): RegisteredWords,
     ) -> Result<ExportedWords> {
-        if !Arc::ptr_eq(pd, &registration.pd) {
+        if !Arc::ptr_eq(pd, registration.pd()) {
             return Err(Error::InvalidArg(
                 "word registration belongs to another PD".into(),
             ));
         }
-        let words = registration.words.clone();
-        // SAFETY: registration owns this live MR.
-        let key = unsafe { (*registration.mr).rkey };
+        let words = registration.storage().clone();
         let descriptor = RemoteRegion::new(
-            words.as_ptr() as u64,
-            key,
+            registration.addr(),
+            registration.rkey(),
             size_of_val(&*words),
             RemoteAccess::Read,
         )?;
@@ -343,7 +298,7 @@ impl Lifecycle {
     pub(super) async fn reclaim_words(&self, id: ExportId) -> Result<()> {
         self.wait_for_drain(id, |grants| grants.words.contains_key(&id))
             .await?;
-        let mut registration = self
+        let registration = self
             .exports
             .grants
             .lock()
@@ -351,7 +306,7 @@ impl Lifecycle {
             .words
             .remove(&id)
             .ok_or_else(|| unknown_export(id))?;
-        registration.deregister()
+        registration.deregister().map(drop)
     }
 
     fn publish(
@@ -512,8 +467,8 @@ impl Drop for Exports {
             for (_, memory) in grants.shared.drain() {
                 std::mem::forget(memory);
             }
-            for (_, word) in grants.words.drain() {
-                std::mem::forget(word);
+            for (_, registration) in grants.words.drain() {
+                registration.quarantine();
             }
             tracing::error!(
                 count,
@@ -630,6 +585,41 @@ mod tests {
             drop(mr);
             assert!(weak.upgrade().is_none());
         }
+    }
+
+    #[test_log::test]
+    fn failed_word_release_retains_the_same_atomic_storage_and_pd() {
+        use crate::mr::release_test::fail_registration;
+
+        let ctx = require_rdma_device!();
+        let pd = ctx.alloc_pd().unwrap();
+        let weak = Arc::downgrade(&pd);
+        let life = Arc::new(Lifecycle::new());
+        let words = RegisteredWords::register(&pd, &[1, 2]).unwrap();
+        let raw = words.0.as_raw();
+        let export = life.publish_words(&pd, words).unwrap();
+        let descriptor = export.descriptor();
+        drop(pd);
+        let (attempts, retained) = fail_registration::<Arc<[AtomicU32]>>(raw, || {
+            // No QP exists in this fixture.
+            life.request
+                .store(super::super::driver::ABORT, Ordering::Release);
+            life.exports.finish(true);
+            let Err(Error::Verbs(error)) = export.reclaim().now_or_never().unwrap() else {
+                panic!("expected word deregistration failure");
+            };
+            assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
+            assert!(export.reclaim().now_or_never().unwrap().is_err());
+            export.store(1, 42).unwrap();
+            drop(export);
+            drop(life);
+        });
+        assert_eq!(attempts, 1);
+        assert_eq!(retained.storage().as_ptr() as u64, descriptor.addr());
+        assert_eq!(retained.storage()[1].load(Ordering::Acquire), 42);
+        assert!(weak.upgrade().is_some());
+        drop(retained);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

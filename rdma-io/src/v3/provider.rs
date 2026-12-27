@@ -5,8 +5,7 @@ use std::io;
 use std::sync::OnceLock;
 
 use rdma_io_sys::{
-    IBV_QP_MAX_QP_RD_ATOMIC, IBV_QP_STATE, IBV_QPS_RESET, IBV_QPS_RTS, IBV_TRANSPORT_IB,
-    ibv_qp_attr, ibv_qp_init_attr, ibv_qp_state, ibv_query_qp, rdma_init_qp_attr,
+    IBV_QP_MAX_QP_RD_ATOMIC, IBV_QP_STATE, IBV_QPS_RESET, IBV_TRANSPORT_IB, ibv_qp_state,
 };
 
 use super::cm::VerbsQp;
@@ -17,22 +16,16 @@ use crate::{Error, Result};
 
 pub(super) trait Provider: Send + Sync {
     fn query_read_depth(&self, qp: &VerbsQp, id: &CmId) -> Result<u8> {
-        let depth = query_qp(qp, IBV_QP_MAX_QP_RD_ATOMIC as i32).map(|attr| attr.max_rd_atomic);
+        let depth = qp
+            .handle()
+            .query(IBV_QP_MAX_QP_RD_ATOMIC)
+            .map(|(attr, _)| attr.max_rd_atomic);
         read_depth(depth, || {
             if qp.pd().context().transport_type() != Some(IBV_TRANSPORT_IB) {
                 return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP).into());
             }
             // The passive ESTABLISHED event can omit the negotiated depth.
-            let mut rts = ibv_qp_attr {
-                qp_state: IBV_QPS_RTS,
-                ..Default::default()
-            };
-            let mut mask = 0;
-            // SAFETY: CM progress serializes the established ID with disconnect.
-            crate::error::from_ret_errno(unsafe {
-                rdma_init_qp_attr(id.as_raw(), &mut rts, &mut mask)
-            })?;
-            Ok((mask, rts.max_rd_atomic))
+            id.rts_read_depth()
         })
     }
 
@@ -140,8 +133,8 @@ pub(super) fn atomic_responder(qp: &VerbsQp) -> bool {
         return false;
     }
     let mask = rdma_io_sys::IBV_QP_ACCESS_FLAGS | rdma_io_sys::IBV_QP_MAX_DEST_RD_ATOMIC;
-    match query_qp(qp, mask as i32) {
-        Ok(attr) => {
+    match qp.handle().query(mask) {
+        Ok((attr, _)) => {
             attr.max_dest_rd_atomic != 0
                 && attr.qp_access_flags & rdma_io_sys::IBV_ACCESS_REMOTE_ATOMIC != 0
         }
@@ -194,19 +187,11 @@ pub(super) fn validate_read_completion(
     device_info(ctx).kind.validate_read_completion(wc, expected)
 }
 
-fn query_qp(qp: &VerbsQp, mask: i32) -> io::Result<ibv_qp_attr> {
-    let mut attr = ibv_qp_attr::default();
-    let mut init = ibv_qp_init_attr::default();
-    // SAFETY: the route owns the live QP and both outputs live through the call.
-    let ret = unsafe { ibv_query_qp(qp.as_raw(), &mut attr, mask, &mut init) };
-    if ret != 0 {
-        return Err(io::Error::from_raw_os_error(ret.saturating_abs()));
-    }
-    Ok(attr)
-}
-
 pub(super) fn verify_transition(qp: &VerbsQp, expected: ibv_qp_state) -> Result<()> {
-    let actual = query_qp(qp, IBV_QP_STATE as i32).map(|attr| attr.qp_state);
+    let actual = qp
+        .handle()
+        .query(IBV_QP_STATE)
+        .map(|(attr, _)| attr.qp_state);
     for_context(qp.pd().context()).verify_qp_transition(
         expected,
         matches!(qp, VerbsQp::Managed { .. }),
@@ -232,7 +217,7 @@ fn read_depth(query: io::Result<u8>, cm_rts: impl FnOnce() -> Result<(i32, u8)>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rdma_io_sys::{IBV_QPS_ERR, IBV_WC_RDMA_READ, IBV_WC_SEND};
+    use rdma_io_sys::{IBV_QPS_ERR, IBV_QPS_RTS, IBV_WC_RDMA_READ, IBV_WC_SEND};
 
     fn unsupported<T>() -> io::Result<T> {
         Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))

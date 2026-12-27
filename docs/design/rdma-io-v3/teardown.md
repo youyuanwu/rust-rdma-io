@@ -221,6 +221,9 @@ disconnect until the application requests release.
 aligned `Arc<[AtomicU32]>` storage. One remote-read-only MR covers exactly
 the words, not the allocation header. The length is fixed at registration;
 on iWARP the **total bytes** must be smaller than one system page.
+Words and owned byte buffers share a [registration owner](../../../rdma-io/src/mr.rs)
+that deregisters once. Failure quarantines the original storage and PD
+together without retrying in `Drop`.
 `qp.publish_words(memory)` requires the same PD and transfers the
 registration to the QP registry before exposing the descriptor.
 
