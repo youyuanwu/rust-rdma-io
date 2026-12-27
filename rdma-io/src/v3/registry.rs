@@ -1,7 +1,7 @@
 //! Per-QP routing for accepted and concurrently posting work requests.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::task::{Context, Waker};
 
 use futures::channel::oneshot;
@@ -13,6 +13,10 @@ use super::{Operation, Submitted};
 use crate::wc::WorkCompletion;
 use crate::{Error, Result};
 
+mod lane;
+pub(super) use lane::{Lane, LaneKey, LaneOp};
+use lane::{LaneState, Stored};
+
 #[derive(Clone)]
 pub(super) struct Registry {
     qp_num: u32,
@@ -21,7 +25,7 @@ pub(super) struct Registry {
 }
 
 type Queue = Arc<Mutex<Table>>;
-type Admission<'a, Op> = std::result::Result<Posting<'a, Op>, (Error, Op)>;
+type Admission<'a, Op, T = Submitted<Op>> = std::result::Result<Posting<'a, T>, (Error, Op)>;
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
@@ -31,6 +35,7 @@ pub(super) struct Limits {
 
 struct Table {
     slots: Vec<Slot>,
+    lane: Option<Box<LaneState>>,
     free: Vec<usize>,
     stride: u64,
     operation_limit: usize,
@@ -48,10 +53,33 @@ struct Slot {
 }
 
 struct Entry {
-    cell: Arc<dyn Complete>,
+    target: Target,
     phase: Phase,
     detached: bool,
     read: bool,
+}
+
+enum Target {
+    Ticket(Arc<dyn Complete>),
+    Lane(usize),
+}
+
+enum Publish {
+    Ticket(Arc<dyn Complete>),
+    Lane(Option<Waker>),
+    Detached(Stored),
+}
+
+impl Publish {
+    fn complete(self, wc: WorkCompletion) -> Result<()> {
+        match self {
+            Self::Ticket(cell) => return cell.complete(wc),
+            Self::Lane(Some(waker)) => waker.wake(),
+            Self::Lane(None) => {}
+            Self::Detached(op) => drop(op),
+        }
+        Ok(())
+    }
 }
 
 struct Waiting {
@@ -68,6 +96,16 @@ enum Phase {
 }
 
 impl Table {
+    fn try_admit(queue: &Queue, read: bool) -> Result<MutexGuard<'_, Self>> {
+        let state = match queue.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Err(Error::WouldBlock),
+            Err(TryLockError::Poisoned(err)) => panic!("registry poisoned: {err}"),
+        };
+        state.check_capacity(read)?;
+        Ok(state)
+    }
+
     fn new(direction: Direction, limits: Limits) -> Self {
         let capacity = limits.depth;
         // Low bit: CQ direction. Next bits: slot. All remaining bits: generation.
@@ -80,6 +118,7 @@ impl Table {
             .collect();
         Self {
             slots,
+            lane: None,
             free: (0..capacity as usize).rev().collect(),
             stride,
             operation_limit: limits.operations,
@@ -117,16 +156,30 @@ impl Table {
         Ok(())
     }
 
-    fn install<'a, Op: Operation>(&mut self, table: &'a Queue, op: Op) -> Posting<'a, Op> {
-        let index = self.free.pop().expect("capacity checked under table lock");
+    fn install<'a, Op: Operation>(
+        &mut self,
+        table: &'a Queue,
+        op: Op,
+    ) -> Posting<'a, Submitted<Op>> {
         let (cell, ticket) = OpCell::new(op);
-        self.reads += u8::from(Op::USES_READ_CREDIT);
+        self.route(table, Target::Ticket(cell), ticket, Op::USES_READ_CREDIT)
+    }
+
+    fn route<'a, T>(
+        &mut self,
+        table: &'a Queue,
+        target: Target,
+        ticket: T,
+        read: bool,
+    ) -> Posting<'a, T> {
+        let index = self.free.pop().expect("capacity checked under table lock");
+        self.reads += u8::from(read);
         let slot = &mut self.slots[index];
         slot.entry = Some(Entry {
-            cell,
+            target,
             phase: Phase::Posting,
             detached: false,
-            read: Op::USES_READ_CREDIT,
+            read,
         });
         Posting {
             table,
@@ -146,7 +199,7 @@ impl Table {
         Ok((index, entry))
     }
 
-    fn retire(&mut self, index: usize) -> (Arc<dyn Complete>, bool) {
+    fn retire(&mut self, index: usize) -> Entry {
         let slot = &mut self.slots[index];
         let entry = slot.entry.take().expect("retiring an empty registry slot");
         self.reads -= u8::from(entry.read);
@@ -164,7 +217,23 @@ impl Table {
                 "work request generation exhausted; closing admission"
             );
         }
-        (entry.cell, !self.waiters.is_empty())
+        entry
+    }
+
+    fn finish(&mut self, index: usize, wc: WorkCompletion) -> (Publish, bool) {
+        let entry = self.retire(index);
+        let publish = match entry.target {
+            Target::Ticket(cell) => Publish::Ticket(cell),
+            Target::Lane(key) => {
+                let lane = self.lane.as_mut().unwrap();
+                if entry.detached {
+                    Publish::Detached(lane.remove(key))
+                } else {
+                    Publish::Lane(lane.complete(key, wc))
+                }
+            }
+        };
+        (publish, !self.waiters.is_empty())
     }
 }
 
@@ -247,7 +316,10 @@ impl Drop for Table {
         let mut unresolved = 0;
         for slot in &mut self.slots {
             if let Some(entry) = slot.entry.take() {
-                std::mem::forget(entry.cell);
+                match entry.target {
+                    Target::Ticket(cell) => std::mem::forget(cell),
+                    Target::Lane(key) => std::mem::forget(self.lane.as_mut().unwrap().remove(key)),
+                }
                 unresolved += 1;
             }
         }
@@ -350,13 +422,8 @@ impl Registry {
     /// Never wait for a queue lock or register a waiter on the immediate path.
     pub(super) fn try_register<Op: Operation>(&self, op: Op) -> Admission<'_, Op> {
         let table = self.table(Op::DIRECTION);
-        let mut state = match table.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::WouldBlock) => return Err((Error::WouldBlock, op)),
-            Err(TryLockError::Poisoned(err)) => panic!("registry poisoned: {err}"),
-        };
-        match state.check_capacity(Op::USES_READ_CREDIT) {
-            Ok(()) => Ok(state.install(table, op)),
+        match Table::try_admit(table, Op::USES_READ_CREDIT) {
+            Ok(mut state) => Ok(state.install(table, op)),
             Err(error) => Err((error, op)),
         }
     }
@@ -453,7 +520,7 @@ impl Registry {
         if wc.qp_num() != self.qp_num {
             return Err(Error::ConnectionFault("completion for a different QP"));
         }
-        let (cell, has_waiters) = {
+        let (publish, has_waiters) = {
             let mut table = self.table(direction).lock().unwrap();
             let (index, entry) = table.lookup(wc.wr_id())?;
             match entry.phase {
@@ -464,10 +531,10 @@ impl Registry {
                 Phase::Early(_) | Phase::Disputed => {
                     return Err(Error::ConnectionFault("duplicate early completion"));
                 }
-                Phase::Posted | Phase::Uncertain => table.retire(index),
+                Phase::Posted | Phase::Uncertain => table.finish(index, wc),
             }
         };
-        let result = cell.complete(wc);
+        let result = publish.complete(wc);
         if has_waiters {
             notify(self.table(direction));
         }
@@ -477,18 +544,37 @@ impl Registry {
 
 /// The ticket cannot escape to the caller until verbs confirms acceptance.
 #[must_use = "resolve the posting call before releasing its route"]
-pub(super) struct Posting<'a, Op: Operation> {
+pub(super) struct Posting<'a, T> {
     table: &'a Queue,
     wr_id: u64,
-    ticket: Submitted<Op>,
+    ticket: T,
 }
 
-impl<Op: Operation> Posting<'_, Op> {
+pub(super) trait Token: Sized {
+    type Op: Operation;
+    fn accept(self, posting: impl FnOnce() -> Receipt) -> Self;
+    fn recover(self, input: Option<Stored>) -> Self::Op;
+}
+
+impl<Op: Operation> Token for Submitted<Op> {
+    type Op = Op;
+
+    fn accept(self, posting: impl FnOnce() -> Receipt) -> Self {
+        self.accepted(posting())
+    }
+
+    fn recover(self, input: Option<Stored>) -> Op {
+        debug_assert!(input.is_none());
+        self.into_unposted()
+    }
+}
+
+impl<T: Token> Posting<'_, T> {
     pub(super) fn wr_id(&self) -> u64 {
         self.wr_id
     }
 
-    pub(super) fn posted(self) -> Result<Submitted<Op>> {
+    pub(super) fn posted(self) -> Result<T> {
         self.resolve(Phase::Posted)
     }
 
@@ -497,19 +583,22 @@ impl<Op: Operation> Posting<'_, Op> {
         self.resolve(Phase::Uncertain).map(drop)
     }
 
-    fn resolve(self, phase: Phase) -> Result<Submitted<Op>> {
+    fn resolve(self, phase: Phase) -> Result<T> {
         let mut table = self.table.lock().unwrap();
         let wake = table.posting_waker.take();
         let (index, entry) = table.lookup(self.wr_id)?;
+        if matches!(phase, Phase::Uncertain) && matches!(entry.target, Target::Lane(_)) {
+            entry.detached = true;
+        }
         match entry.phase {
             Phase::Posting => {
                 entry.phase = phase;
                 drop(table);
             }
             Phase::Early(wc) => {
-                let (cell, has_waiters) = table.retire(index);
+                let (publish, has_waiters) = table.finish(index, wc);
                 drop(table);
-                cell.complete(wc)?;
+                publish.complete(wc)?;
                 if has_waiters {
                     notify(self.table);
                 }
@@ -521,14 +610,14 @@ impl<Op: Operation> Posting<'_, Op> {
         if let Some(waker) = wake {
             waker.wake();
         }
-        Ok(self.ticket.accepted(Receipt {
+        Ok(self.ticket.accept(|| Receipt {
             table: Arc::downgrade(self.table),
             wr_id: self.wr_id,
         }))
     }
 
     /// Roll back only a confirmed rejection. A contradictory CQE is a driver fault.
-    pub(super) fn unposted(self) -> Result<Op> {
+    pub(super) fn unposted(self) -> Result<T::Op> {
         let mut table = self.table.lock().unwrap();
         let (index, entry) = table.lookup(self.wr_id)?;
         if !matches!(entry.phase, Phase::Posting) {
@@ -544,17 +633,22 @@ impl<Op: Operation> Posting<'_, Op> {
                 "completion for a rejected work request",
             ));
         }
-        let (cell, has_waiters) = table.retire(index);
+        let entry = table.retire(index);
+        let has_waiters = !table.waiters.is_empty();
+        let input = match entry.target {
+            Target::Ticket(_) => None,
+            Target::Lane(key) => Some(table.lane.as_mut().unwrap().remove(key)),
+        };
         let wake = table.posting_waker.take();
         drop(table);
-        drop(cell);
+        drop(entry);
         if let Some(waker) = wake {
             waker.wake();
         }
         if has_waiters {
             notify(self.table);
         }
-        Ok(self.ticket.into_unposted())
+        Ok(self.ticket.recover(input))
     }
 }
 
@@ -669,6 +763,134 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn lane_collects_in_post_order_across_early_completion_and_route_reuse() {
+        let registry = registry(2, 3);
+        let lane = registry.lane::<Probe>(2).unwrap();
+        let post = || {
+            registry
+                .try_register_lane(&lane, Probe(Arc::new(())))
+                .unwrap()
+        };
+        let first = post();
+        let wc = completion(first.wr_id(), 11);
+        let mut keys = VecDeque::from([first.posted().unwrap()]);
+        let second = post();
+        let early = completion(second.wr_id(), 22);
+        registry.dispatch(Direction::Send, early).unwrap();
+        keys.push_back(second.posted().unwrap());
+        let control = registry.try_register(Probe(Arc::new(()))).unwrap();
+        assert_ne!(control.wr_id(), early.wr_id());
+        assert!(registry.dispatch(Direction::Send, early).is_err());
+        let stale = Arc::new(Signal::default());
+        let current = Arc::new(Signal::default());
+        for signal in [&stale, &current] {
+            let waker = Waker::from(signal.clone());
+            assert!(
+                lane.poll_front(&mut keys, &mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        registry.dispatch(Direction::Send, wc).unwrap();
+        assert!(!stale.0.load(Ordering::Acquire));
+        assert!(current.0.load(Ordering::Acquire));
+        let control_wc = completion(control.wr_id(), 33);
+        let ticket = control.posted().unwrap();
+        registry.dispatch(Direction::Send, control_wc).unwrap();
+        assert!(matches!(
+            registry.try_register_lane(&lane, Probe(Arc::new(()))),
+            Err((Error::UncollectedResults, _))
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        for expected in [11, 22] {
+            let std::task::Poll::Ready((result, _)) = lane.poll_front(&mut keys, &mut cx) else {
+                panic!("lost completion");
+            };
+            assert_eq!(result.unwrap(), expected);
+        }
+        assert_eq!(ticket.now_or_never().unwrap().0.unwrap(), 33);
+        post().unposted().unwrap();
+    }
+
+    #[test]
+    fn lane_rejection_reuses_storage_but_uncertain_post_keeps_input() {
+        let registry = registry(1, 1);
+        let lane = registry.lane::<Probe>(1).unwrap();
+        let input = Arc::new(());
+        let weak = Arc::downgrade(&input);
+        let first = registry.try_register_lane(&lane, Probe(input)).unwrap();
+        let stale = completion(first.wr_id(), 0);
+        let retry = registry
+            .try_register_lane(&lane, first.unposted().unwrap())
+            .unwrap();
+        assert!(registry.dispatch(Direction::Send, stale).is_err());
+        let wc = completion(retry.wr_id(), 0);
+        retry.uncertain().unwrap();
+        registry.stop();
+        assert!(registry.only_uncertain());
+        assert!(weak.upgrade().is_some());
+        registry.dispatch(Direction::Send, wc).unwrap();
+        assert!(weak.upgrade().is_none());
+        assert!(registry.drained());
+    }
+
+    #[test]
+    fn lane_drop_detaches_only_its_own_inflight_operations() {
+        let registry = registry(3, 3);
+        let lane = registry.lane::<Probe>(2).unwrap();
+        let control = registry.try_register(Probe(Arc::new(()))).unwrap();
+        let control_wc = completion(control.wr_id(), 9);
+        let ticket = control.posted().unwrap();
+        let input = Arc::new(());
+        let post = || {
+            registry
+                .try_register_lane(&lane, Probe(input.clone()))
+                .unwrap()
+        };
+        let first = post();
+        let ready = completion(first.wr_id(), 0);
+        let _first = first.posted().unwrap();
+        registry.dispatch(Direction::Send, ready).unwrap();
+        let second = post();
+        let pending = completion(second.wr_id(), 0);
+        let _second = second.posted().unwrap();
+        drop(lane);
+        assert_eq!(Arc::strong_count(&input), 2);
+        registry.dispatch(Direction::Send, pending).unwrap();
+        assert_eq!(Arc::strong_count(&input), 1);
+        registry.dispatch(Direction::Send, control_wc).unwrap();
+        assert_eq!(ticket.now_or_never().unwrap().0.unwrap(), 9);
+        assert_eq!(registry.send.lock().unwrap().retained, 0);
+    }
+
+    #[test]
+    fn lane_preserves_terminal_errors_after_route_retirement() {
+        let registry = registry(1, 1);
+        let lane = registry.lane::<Probe>(1).unwrap();
+        let post = registry
+            .try_register_lane(&lane, Probe(Arc::new(())))
+            .unwrap();
+        let mut wc = completion(post.wr_id(), 0);
+        wc.inner.status = rdma_io_sys::IBV_WC_WR_FLUSH_ERR;
+        wc.inner.vendor_err = 42;
+        let mut keys = VecDeque::from([post.posted().unwrap()]);
+        registry.stop();
+        registry.dispatch(Direction::Send, wc).unwrap();
+        assert!(registry.drained());
+        drop(registry);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            lane.poll_front(&mut keys, &mut cx),
+            std::task::Poll::Ready((
+                Err(Error::WorkCompletion {
+                    status: rdma_io_sys::IBV_WC_WR_FLUSH_ERR,
+                    vendor_err: 42,
+                }),
+                _
+            ))
+        ));
     }
 
     #[test_log::test]

@@ -11,6 +11,19 @@ pub(super) mod private {
 
     pub struct Terminal(pub(in crate::v3) Result<WorkCompletion>);
 
+    impl Terminal {
+        pub(in crate::v3) fn from_wc(wc: WorkCompletion) -> Self {
+            Self(if wc.is_success() {
+                Ok(wc)
+            } else {
+                Err(Error::WorkCompletion {
+                    status: wc.status_raw(),
+                    vendor_err: wc.vendor_err(),
+                })
+            })
+        }
+    }
+
     pub struct Prepared {
         pub(in crate::v3) sge: Option<Sge>,
         pub(in crate::v3) remote: Option<(u64, u32)>,

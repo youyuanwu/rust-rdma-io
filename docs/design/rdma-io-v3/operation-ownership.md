@@ -2,7 +2,7 @@
 
 [v3 overview](README.md) | [Submission contract](operations.md#typed-submission)
 
-**Decision: Option A, a shared operation cell.** Each admitted operation
+**Public submission: Option A, a shared operation cell.** Each admitted operation
 has one `Arc`-backed cell containing its inputs, completion state and waker.
 The typed ticket has the exclusive right to collect the result. The driver
 registry holds a separate strong reference so dropping the ticket cannot
@@ -58,10 +58,34 @@ verbs call. Whichever side arrives second resolves the entry:
 | Unconfirmed acceptance | Matching CQE | Retire the detached route. Without a CQE, quarantine the input at driver shutdown. |
 | Matching CQE | Post rejection | Report a contradictory result as a fault; do not return the operation for retry. |
 
-Publish results and wake tasks **outside** the table lock. An unexpected
-registry drop retains unresolved cell references rather than recycling
+Complete generic cells and wake tasks **outside** the table lock. An unexpected
+registry drop retains unresolved inputs rather than recycling
 their buffers. This last resort does not replace the driver's responsibility
 to preserve the QP and other dependencies during [teardown](teardown.md).
+
+## Ordered completion lanes
+
+The two ring streams use [preallocated result slots](../../../rdma-io/src/v3/registry/lane.rs)
+for payload and padding WRITEs and notification RECVs. Each direction has
+one consumer and one bounded FIFO of accepted keys. The lane retains the
+queue table, not the QP, so results remain collectible after retirement.
+There is no per-WR operation cell, receipt or future on this path. Setup
+tokens, head READs, credit SENDs and shutdown operations still use tickets.
+
+The existing registry reserves a routing slot and a lane slot together
+before calling verbs. Only the full generation-checked routing ID goes to
+hardware. Once both posting and completion resolve, the routing slot is
+free but the lane retains the operation, CQE and result budget until
+collection. Under the direction lock the consumer checks the oldest key
+and installs or replaces the lane's single waker if pending. A later CQE
+cannot bypass that key. Wakeups, typed result decoding and buffer release
+run outside the table lock.
+
+A confirmed rejection returns the original input. An uncertain post has
+no consumer key and stays detached. Dropping the lane discards completed
+results and detaches active routes without returning live DMA buffers.
+An unresolved route at table destruction retains its input just like a
+generic operation.
 
 ## What Compio does
 
@@ -86,10 +110,9 @@ Borrow the separation of **result ownership** from **in-flight lifetime**,
 not Compio's thread-local reference counting. In v3, `try_submit` succeeds
 only after verbs accepts the WR. The separate driver task reaps completions.
 
-This design trades one allocation and atomic reference counting per operation
-for independent ticket and registry lifetimes. Revisit preallocated inline
-slots (Option B) only if measurements justify the extra synchronization
-around slot reuse.
+The public API trades one allocation and atomic reference counting per
+operation for independent ticket and registry lifetimes. A lane instead
+requires a single ordered consumer and bounded storage at setup.
 
 ## Driver loss
 

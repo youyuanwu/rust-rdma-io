@@ -13,6 +13,7 @@ use futures::task::AtomicWaker;
 use super::lifecycle::Lifecycle;
 use super::ring::{ReceiveRing, RingWrite, TOKEN_SIZE};
 use super::{StreamRole, flushed, post_error};
+use crate::v3::registry::{Lane, LaneKey};
 use crate::v3::{
     CloseReason, ExportedWords, PoolConfig, PostError, PreparedQueuePair, QueuePair, RdmaBuf,
     RdmaBufMut, RecvEvent, RegisteredBuf, RegisteredBufPool, RegisteredSlice, RemoteRegion,
@@ -20,13 +21,18 @@ use crate::v3::{
 };
 use crate::{Error, Result};
 
-type Receive = Submitted<op::Recv<RegisteredBuf>>;
-type Write = Submitted<op::Write<RegisteredBuf>>;
+type Receive = op::Recv<RegisteredBuf>;
+type Write = op::Write<RegisteredBuf>;
+
+pub(super) struct Receives {
+    lane: Lane<Receive>,
+    keys: VecDeque<LaneKey<Receive>>,
+}
 
 pub(super) fn prepost(
     prepared: &PreparedQueuePair,
     depth: usize,
-) -> Result<(Receive, VecDeque<Receive>)> {
+) -> Result<(Submitted<Receive>, Receives)> {
     let pd = prepared.pd();
     let slots = RegisteredBufPool::new(
         pd,
@@ -39,20 +45,21 @@ pub(super) fn prepost(
     let token = prepared
         .try_submit(op::Recv::new(token))
         .map_err(post_error)?;
-    let mut receives = VecDeque::with_capacity(depth);
+    let lane = prepared.recv_lane(depth)?;
+    let mut keys = VecDeque::with_capacity(depth);
     for _ in 0..depth {
-        receives.push_back(
+        keys.push_back(
             prepared
-                .try_submit(op::Recv::new(slots.try_acquire()?))
+                .prepost_lane(&lane, op::Recv::new(slots.try_acquire()?))
                 .map_err(post_error)?,
         );
     }
-    Ok((token, receives))
+    Ok((token, Receives { lane, keys }))
 }
 
 pub(super) async fn exchange(
     qp: &QueuePair,
-    token: Receive,
+    token: Submitted<Receive>,
     bytes: [u8; TOKEN_SIZE],
 ) -> Result<RegisteredBuf> {
     let send = RegisteredBuf::register(qp.pd(), bytes.to_vec())?;
@@ -95,12 +102,13 @@ pub(super) struct State<T> {
     fin_sent: bool,
     peer_fin: bool,
     eof: bool,
-    writes: VecDeque<Write>,
+    writes: VecDeque<LaneKey<Write>>,
     status: Status,
 }
 
 pub(super) struct Shared<T> {
     pub qp: QueuePair,
+    write_lane: Lane<Write>,
     grant: SharedExport,
     control: ExportedWords,
     credits: bool,
@@ -125,8 +133,9 @@ impl<T> Shared<T> {
         tx: T,
         rx: ReceiveRing,
         depth: usize,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            write_lane: qp.write_lane(depth)?,
             qp,
             grant,
             control,
@@ -145,7 +154,7 @@ impl<T> Shared<T> {
             reader: AtomicWaker::new(),
             writer: AtomicWaker::new(),
             life: Lifecycle::default(),
-        })
+        }))
     }
 
     pub fn abort(&self) {
@@ -202,8 +211,8 @@ impl<T> Shared<T> {
     ) -> Result<()> {
         super::gather(&mut slot, bufs, wr.payload_len())?;
         let op = op::Write::with_imm(slot, remote, wr.offset(), wr.immediate());
-        let ticket = match self.qp.try_submit(op) {
-            Ok(ticket) => ticket,
+        let key = match self.qp.try_submit_lane(&self.write_lane, op) {
+            Ok(key) => key,
             // Roll back only this unposted record. Preserve accepted padding
             // and allow the receive side to finish draining.
             Err(PostError::Rejected(Error::ConnectionFault(_), _)) if self.qp.is_closing() => {
@@ -211,7 +220,7 @@ impl<T> Shared<T> {
             }
             Err(error) => return Err(post_error(error)),
         };
-        self.state.lock().unwrap().writes.push_back(ticket);
+        self.state.lock().unwrap().writes.push_back(key);
         Ok(())
     }
 
@@ -378,12 +387,11 @@ impl<T> Shared<T> {
             more = discarded == DISCARD_BUDGET;
         }
         let before = state.writes.len();
-        while let Some(ticket) = state.writes.front_mut() {
-            let Poll::Ready((result, _)) = Pin::new(ticket).poll(cx) else {
+        while !state.writes.is_empty() {
+            let Poll::Ready((result, _)) = self.write_lane.poll_front(&mut state.writes, cx) else {
                 break;
             };
             result?;
-            state.writes.pop_front();
         }
         // Admission and the sender ledger must both be quiescent before FIN.
         if state.sealed && state.tx.is_none() {
@@ -416,7 +424,7 @@ enum Shutdown {
 }
 
 pub(super) struct Notifications {
-    receives: VecDeque<Receive>,
+    receives: Receives,
     repost: Option<(RecvEvent, RegisteredBuf)>,
     deferred: Option<RecvEvent>,
     role: StreamRole,
@@ -433,13 +441,15 @@ pub(super) struct Notifications {
 impl Notifications {
     #[cfg(all(test, feature = "tokio"))]
     pub(super) async fn defer_next_repost(&mut self) {
-        let (event, slot) = self.receives.pop_front().unwrap().await;
+        let (event, slot) =
+            std::future::poll_fn(|cx| self.receives.lane.poll_front(&mut self.receives.keys, cx))
+                .await;
         self.repost = Some((event.unwrap(), slot));
     }
 
     pub fn new(
         qp: &QueuePair,
-        receives: VecDeque<Receive>,
+        receives: Receives,
         role: StreamRole,
         remote_control: RemoteRegion,
         token: RegisteredBuf,
@@ -504,7 +514,7 @@ impl Notifications {
     }
 
     fn receives_drained(&self) -> bool {
-        self.receives.is_empty() && self.repost.is_none() && self.deferred.is_none()
+        self.receives.keys.is_empty() && self.repost.is_none() && self.deferred.is_none()
     }
 
     // An SQ failure ends writes immediately, but the driver may still dispatch
@@ -550,16 +560,16 @@ impl Notifications {
             }
             self.deferred = None;
         }
-        let budget = self.receives.len() + usize::from(self.repost.is_some());
+        let budget = self.receives.keys.len() + usize::from(self.repost.is_some());
         for _ in 0..budget {
             let (event, slot) = if let Some(pending) = self.repost.take() {
                 pending
             } else {
-                let ticket = self.receives.front_mut().unwrap();
-                let Poll::Ready((result, slot)) = Pin::new(ticket).poll(cx) else {
+                let Poll::Ready((result, slot)) =
+                    self.receives.lane.poll_front(&mut self.receives.keys, cx)
+                else {
                     return Ok(());
                 };
-                self.receives.pop_front();
                 if flushed(&result) {
                     continue;
                 }
@@ -599,9 +609,9 @@ impl Notifications {
             let reposted = if qp.is_closing() {
                 false
             } else {
-                match qp.try_submit(op::Recv::new(slot)) {
-                    Ok(ticket) => {
-                        self.receives.push_back(ticket);
+                match qp.try_submit_lane(&self.receives.lane, op::Recv::new(slot)) {
+                    Ok(key) => {
+                        self.receives.keys.push_back(key);
                         true
                     }
                     Err(PostError::Rejected(Error::WouldBlock, op)) => {
@@ -620,7 +630,7 @@ impl Notifications {
                 return Ok(());
             }
         }
-        if !self.receives.is_empty() {
+        if !self.receives.keys.is_empty() {
             cx.waker().wake_by_ref();
         }
         Ok(())

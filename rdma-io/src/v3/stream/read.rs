@@ -40,7 +40,7 @@ pub struct ReadRingConfig {
 impl Default for ReadRingConfig {
     fn default() -> Self {
         Self {
-            ring_capacity: 65536,
+            ring_capacity: super::DEFAULT_RING_CAPACITY,
             max_message_size: super::DEFAULT_RING_MAX_MESSAGE_SIZE,
             min_free_threshold: 128,
             send_pipeline: 43,
@@ -52,7 +52,7 @@ impl Default for ReadRingConfig {
 impl ReadRingConfig {
     fn validate(self) -> Result<ReceiveRing> {
         if !(1..=65535).contains(&self.max_message_size)
-            || self.min_free_threshold >= 65535
+            || self.min_free_threshold >= super::ring::MAX_RING_CAPACITY - 1
             || !(3..i32::MAX as usize).contains(&self.send_pipeline)
             || !(3..=i32::MAX as usize - 2).contains(&self.recv_pipeline)
         {
@@ -210,7 +210,7 @@ impl ReadRingStream {
         };
         let send_ring = RegisteredBufRanges::new(qp.pd(), remote.capacity())?;
         let notifications = Notifications::new(&qp, receives, role, remote_control, token);
-        let shared = Shared::new(qp, grant, control, false, tx, rx, config.send_pipeline);
+        let shared = Shared::new(qp, grant, control, false, tx, rx, config.send_pipeline)?;
         let stream = Self {
             shared: shared.clone(),
             remote,

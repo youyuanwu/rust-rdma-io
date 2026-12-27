@@ -29,20 +29,20 @@ instead of trying to recover WR boundaries from a stream.
 | | SEND/RECV | Credit ring | Read ring |
 |---|---|---|---|
 | Payload placement | SEND into the next posted receive buffer | WRITE_WITH_IMM into the peer's ring | WRITE_WITH_IMM into the peer's ring |
-| Setup after CM | No remote descriptor exchange | 32-byte token, tag 3 | 32-byte token, tag 4 |
-| Library defaults | One send and eight receive data slots, 64 KiB each | 64 KiB ring, four credits each way, 4 KiB WRITE limit | 64 KiB ring, 43-entry pipelines, 4 KiB WRITE limit, one-byte gap and 128-byte reserve |
+| Setup after CM | No remote descriptor exchange | 32-byte token, tag 5 | 32-byte token, tag 6 |
+| Library defaults | One send and eight receive data slots, 64 KiB each | 128 KiB ring, 32 credits each way, 4 KiB WRITE limit | 128 KiB ring, 43-entry pipelines, 4 KiB WRITE limit, one-byte gap and 128-byte reserve |
 | Returning capacity | Repost the receive after consuming its payload | Cumulative released-record count via payload-free SEND_WITH_IMM | Publish consumed byte offset locally; sender refreshes it with a four-byte READ |
 | Write pressure | Wait for local send capacity; peer needs posted receives | Wait for both byte space and record credits | Pipeline within cached space while at most one head READ is outstanding |
 | End of stream | Zero-byte SEND for FIN; acceptor returns DRAINED | FIN and DRAINED control SENDs, then finish probe | FIN control SENDs, then finish probe |
 
-[net-bench](https://github.com/youyuanwu/net-bench#adaptive-native-ring-sizing)
-uses a seven-credit window and a read-ring pipeline of 43 by default.
-Adaptive sizing derives the read-ring pipeline from the workload instead.
+The native rings in [net-bench](https://github.com/youyuanwu/net-bench)
+use these defaults. Both match rsocket's 128 KiB of send and receive
+payload storage per direction, not its queue depths or wire protocol.
 
 ### What a ring does and does not save
 
 - The sender selects an offset in a separately registered payload region.
-  The immediate word carries the offset and length. A zero length skips
+  The immediate word carries the offset; the completion supplies the length. A zero length skips
   the tail before wrapping. Both protocols require immediate data on the
   selected connection; neither silently falls back on iWARP.
 - Direct placement is **not zero-copy stream I/O**. The writer gathers bytes

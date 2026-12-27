@@ -9,7 +9,7 @@ use rdma_io_sys::{ibv_recv_wr, ibv_send_wr, rdma_wrap_ibv_post_recv, rdma_wrap_i
 
 use super::cm::VerbsQp;
 use super::op::private::{Direction, Prepared};
-use super::registry::{Limits, Posting, Registry};
+use super::registry::{Lane, LaneKey, LaneOp, Limits, Posting, Registry, Token};
 use super::{Operation, Submitted};
 use crate::pd::ProtectionDomain;
 use crate::wc::WorkCompletion;
@@ -106,6 +106,19 @@ impl<Q: Target> Submitter<Q> {
         self.issue(posting, prepared)
     }
 
+    pub(super) fn try_post_lane<Op: LaneOp>(
+        &self,
+        lane: &Lane<Op>,
+        op: Op,
+    ) -> std::result::Result<LaneKey<Op>, PostError<Op>> {
+        let (op, prepared) = self.prepare(op)?;
+        let posting = self
+            .registry
+            .try_register_lane(lane, op)
+            .map_err(|(error, op)| PostError::Rejected(error, op))?;
+        self.issue(posting, prepared)
+    }
+
     /// Wait only for admission. There is no suspension point between
     /// publishing the route, calling verbs and resolving the posting token.
     pub(super) async fn post<Op: Operation>(target: &Weak<Self>, op: Op) -> PostResult<Op> {
@@ -139,18 +152,20 @@ impl<Q: Target> Submitter<Q> {
         qp.issue(posting, prepared)
     }
 
-    fn issue<Op: Operation>(
+    fn issue<T: Token>(
         &self,
-        posting: Posting<'_, Op>,
+        posting: Posting<'_, T>,
         mut prepared: Prepared,
-    ) -> PostResult<Op> {
+    ) -> std::result::Result<T, PostError<T::Op>> {
         let id = posting.wr_id();
         let sg_list = prepared
             .sge
             .as_mut()
             .map_or(ptr::null_mut(), |sge| &mut sge.inner);
         let num_sge = i32::from(!sg_list.is_null());
-        let (ret, rejected) = match Op::KIND.send_opcode(prepared.imm) {
+        let (ret, rejected) = match <T::Op as super::op::private::Sealed<_>>::KIND
+            .send_opcode(prepared.imm)
+        {
             Some(opcode) => {
                 let mut request = SendWr::new(id, opcode).flags(SendFlags::SIGNALED);
                 if let Some((addr, rkey)) = prepared.remote {

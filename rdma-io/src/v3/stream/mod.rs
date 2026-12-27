@@ -1,4 +1,4 @@
-//! Byte streams built on the public v3 operation API.
+//! Byte streams built on v3 operations and connection-owned progress.
 
 mod credit;
 mod lifecycle;
@@ -15,6 +15,9 @@ use crate::v3::{PostError, RdmaBufMut, RegisteredBuf};
 use crate::{Error, Result};
 use std::io::IoSlice;
 use std::sync::{Arc, Weak};
+
+/// Default receive ring and outbound payload storage per connection.
+pub const DEFAULT_RING_CAPACITY: usize = 128 * 1024;
 
 /// Default maximum payload per WRITE for both ring streams.
 pub const DEFAULT_RING_MAX_MESSAGE_SIZE: usize = 4096;

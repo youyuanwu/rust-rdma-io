@@ -160,6 +160,10 @@ directly. Neither API transfers responsibility for
 
 ## How the two halves cooperate
 
+In this section, a ticket means either a generic `Submitted` or an ordered
+[lane key](operation-ownership.md#ordered-completion-lanes) for a ring
+WRITE or notification RECV. Only the generic ticket has its own future.
+
 Use the existing [ring I/O](../../../rdma-io/src/v3/stream/ring_io.rs)
 pattern: shared per-connection state with separate reader, writer and
 progress wakers. The state holds the QP, bounded receive storage and cursor,

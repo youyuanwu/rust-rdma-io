@@ -11,11 +11,12 @@ use super::driver::{Endpoint, RUNNING};
 use super::op::private::{Direction, Terminal};
 use super::post::Submitter;
 use super::receive::Managed;
+use super::registry::{Lane, LaneKey, LaneOp};
 use super::remote::Exports;
 use super::{
     ExportId, ExportedWords, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut,
-    ReceivedBuf, RecvEvent, RegisteredWords, RemoteAccess, RemoteRegion, SharedExport,
-    SharedRegisteredMemory, Submitted, op,
+    ReceivedBuf, RecvEvent, RegisteredBuf, RegisteredWords, RemoteAccess, RemoteRegion,
+    SharedExport, SharedRegisteredMemory, Submitted, op,
 };
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -80,6 +81,19 @@ impl Lifecycle {
 pub struct PreparedQueuePair(pub(super) Endpoint);
 
 impl PreparedQueuePair {
+    pub(super) fn recv_lane(&self, depth: usize) -> Result<Lane<op::Recv<RegisteredBuf>>> {
+        self.0.lane(depth)
+    }
+
+    pub(super) fn prepost_lane(
+        &self,
+        lane: &Lane<op::Recv<RegisteredBuf>>,
+        op: op::Recv<RegisteredBuf>,
+    ) -> std::result::Result<LaneKey<op::Recv<RegisteredBuf>>, PostError<op::Recv<RegisteredBuf>>>
+    {
+        self.0.try_with(op, |qp, op| qp.try_post_lane(lane, op))
+    }
+
     /// Effective limits for preposting and planning control headroom.
     pub fn capabilities(&self) -> Result<QpCapabilities> {
         self.0.capabilities()
@@ -182,6 +196,23 @@ impl Endpoint {
         &self,
         op: Op,
     ) -> std::result::Result<Submitted<Op>, PostError<Op>> {
+        self.try_with(op, Submitter::try_post)
+    }
+
+    fn lane<Op: LaneOp>(&self, depth: usize) -> Result<Lane<Op>> {
+        self.check_policy::<Op>()?;
+        self.submitter
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired"))?
+            .registry
+            .lane(depth)
+    }
+
+    fn try_with<Op: Operation, T>(
+        &self,
+        op: Op,
+        post: impl FnOnce(&Submitter<super::cm::VerbsQp>, Op) -> std::result::Result<T, PostError<Op>>,
+    ) -> std::result::Result<T, PostError<Op>> {
         if let Err(error) = self.check_policy::<Op>() {
             return Err(PostError::Rejected(error, op));
         }
@@ -191,7 +222,7 @@ impl Endpoint {
                 op,
             ));
         };
-        let result = qp.try_post(op);
+        let result = post(&qp, op);
         if matches!(result, Err(PostError::Fault(_))) {
             self.abort_with(CloseReason::QpFailure);
         }
@@ -200,6 +231,18 @@ impl Endpoint {
 }
 
 impl QueuePair {
+    pub(super) fn write_lane(&self, depth: usize) -> Result<Lane<op::Write<RegisteredBuf>>> {
+        self.0.lane(depth)
+    }
+
+    pub(super) fn try_submit_lane<Op: LaneOp>(
+        &self,
+        lane: &Lane<Op>,
+        op: Op,
+    ) -> std::result::Result<LaneKey<Op>, PostError<Op>> {
+        self.0.try_with(op, |qp, op| qp.try_post_lane(lane, op))
+    }
+
     /// Remote address supplied by RDMA CM during connection setup.
     pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.0.peer_addr

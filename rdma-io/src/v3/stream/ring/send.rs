@@ -60,7 +60,7 @@ impl Ledger {
             len,
         };
         let span = write.span(self.capacity);
-        // Data fits the immediate length; padding always starts after byte zero.
+        // Padding is shorter than the data record that would cross the end.
         self.spans
             .push_back(u16::try_from(span).expect("bounded ring span"));
         self.used += span;
@@ -174,7 +174,7 @@ impl ReadWindow {
             return Ok(0);
         }
         let limit = self.ledger.capacity - 1 - self.threshold;
-        let len = requested.min(limit);
+        let len = requested.min(u16::MAX as usize).min(limit);
         let suffix = self.ledger.capacity - self.ledger.tail();
         let padding = if len > suffix { suffix } else { 0 };
         // A larger wrapped prefix could never fit, even after a full drain.
