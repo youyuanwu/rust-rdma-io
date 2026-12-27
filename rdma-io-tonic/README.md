@@ -142,6 +142,13 @@ driver shutdown, checking both join and protocol results; dropping a live
 protocol future aborts its connection. See the [benchmark supervisor](https://github.com/youyuanwu/net-bench/blob/41f14ace1bf5050cdfdabea71110f33ee465bc4c/crates/rdma-bench/src/streams.rs)
 for error propagation and bounded setup and shutdown.
 
+### Rust rsocket
+
+Use `RrsocketStream` and `RrsocketConfig` with the same factories and
+connection supervision. The [native rsocket protocol](../docs/design/rdma-io-v3/rrsocket.md)
+uses SHUTDOWN for a write half-close and requests DISCONNECT on adapter
+drop, rather than the ring FIN exchange.
+
 ### TLS (mTLS with OpenSSL)
 
 Enable the `tls` feature for TLS support via [`tonic-tls`](https://crates.io/crates/tonic-tls) and OpenSSL:
