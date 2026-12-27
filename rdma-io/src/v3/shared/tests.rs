@@ -61,7 +61,7 @@ fn close_waits_for_copy_and_rejects_later_reads() {
         assert!(weak.upgrade().is_some());
         assert!(memory.read_into(0, &mut dst).is_err());
         assert_eq!(dst, [1; 32]);
-        let bytes = &hold.as_ref().unwrap()._buf;
+        let bytes = hold.as_ref().unwrap().buffer();
         // SAFETY: the guard still owns this unpublished MR despite close.
         unsafe { copy_from_io(bytes.as_ptr(), bytes.len(), 0, &mut dst) }.unwrap();
         drop(hold);
@@ -90,8 +90,8 @@ fn failed_close_retains_the_heap_and_pd_without_retry() {
         drop(memory);
     });
     assert_eq!(attempts, 1);
-    assert_eq!(mr._buf.as_ptr() as u64, descriptor.addr());
-    assert_eq!(mr._buf.len(), descriptor.capacity());
+    assert_eq!(mr.buffer().as_ptr() as u64, descriptor.addr());
+    assert_eq!(mr.buffer().len(), descriptor.capacity());
     assert!(weak.upgrade().is_some());
     drop(mr);
     assert!(weak.upgrade().is_none());

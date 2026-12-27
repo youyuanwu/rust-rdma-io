@@ -12,8 +12,9 @@ use std::sync::Arc;
 use rdma_io_sys::*;
 
 use crate::Result;
+use crate::cq::{CompletionQueue, CqId};
 use crate::device::Context;
-use crate::error::from_ptr;
+use crate::error::{from_errno_code, from_ptr, from_ret_errno};
 
 /// Safe wrapper around `ibv_comp_channel`.
 ///
@@ -27,6 +28,36 @@ pub struct CompletionChannel {
 // Safety: ibv_comp_channel is usable from any thread. The fd is a kernel resource.
 unsafe impl Send for CompletionChannel {}
 unsafe impl Sync for CompletionChannel {}
+
+/// One outstanding CQ notification. Acknowledge before destroying the CQ.
+#[must_use = "dropping the event acknowledges it immediately"]
+pub struct CqEvent<'a> {
+    _channel: &'a CompletionChannel,
+    cq: *mut ibv_cq,
+}
+
+impl CqEvent<'_> {
+    pub fn id(&self) -> CqId {
+        CqId(self.cq as usize)
+    }
+
+    pub fn matches(&self, cq: &CompletionQueue) -> bool {
+        self.id() == cq.id()
+    }
+
+    /// Acknowledge now rather than at the end of the scope.
+    pub fn ack(self) {
+        drop(self);
+    }
+}
+
+impl Drop for CqEvent<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Each successful get creates one guard. CQ destruction
+        // waits for acknowledgement of every retrieved notification.
+        unsafe { ibv_ack_cq_events(self.cq, 1) };
+    }
+}
 
 impl CompletionChannel {
     /// Create a new completion channel with non-blocking fd.
@@ -51,19 +82,14 @@ impl CompletionChannel {
 
     /// Consume one CQ event notification (non-blocking).
     ///
-    /// Returns the raw CQ pointer that fired. The caller must call
-    /// `ibv_ack_cq_events` later to acknowledge consumed events.
-    ///
-    /// Returns `WouldBlock` if no event is available (fd is non-blocking).
-    pub fn get_cq_event(&self) -> Result<*mut ibv_cq> {
+    /// The guard acknowledges the notification on drop or explicit `ack`.
+    /// Returns a `WouldBlock` I/O error if no event is available.
+    pub fn get_cq_event(&self) -> Result<CqEvent<'_>> {
         let mut cq: *mut ibv_cq = std::ptr::null_mut();
         let mut ctx: *mut core::ffi::c_void = std::ptr::null_mut();
         let ret = unsafe { ibv_get_cq_event(self.inner, &mut cq, &mut ctx) };
-        if ret != 0 {
-            Err(crate::Error::Verbs(io::Error::last_os_error()))
-        } else {
-            Ok(cq)
-        }
+        from_ret_errno(ret)?;
+        Ok(CqEvent { _channel: self, cq })
     }
 }
 
@@ -83,12 +109,8 @@ impl AsFd for CompletionChannel {
 impl Drop for CompletionChannel {
     fn drop(&mut self) {
         let ret = unsafe { ibv_destroy_comp_channel(self.inner) };
-        if ret != 0 {
-            let errno = if ret < 0 { -ret } else { ret };
-            tracing::error!(
-                "ibv_destroy_comp_channel failed: {}",
-                io::Error::from_raw_os_error(errno)
-            );
+        if let Err(error) = from_errno_code(ret) {
+            tracing::error!(%error, "ibv_destroy_comp_channel failed");
         }
     }
 }

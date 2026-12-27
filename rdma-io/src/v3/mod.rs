@@ -60,6 +60,7 @@ mod shared;
 pub mod stream;
 mod submitted;
 
+pub use crate::cm::CmHandshake;
 pub use buf::{
     PoolConfig, RdmaBuf, RdmaBufMut, ReceivedBuf, RegisteredBuf, RegisteredBufPool,
     RegisteredBufRanges, RegisteredSlice,

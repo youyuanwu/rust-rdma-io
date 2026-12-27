@@ -1,5 +1,8 @@
 use super::*;
-use rdma_io::v3::stream::{CreditRingConfig, CreditRingStream, ReadRingConfig, ReadRingStream};
+use rdma_io::v3::stream::{
+    CreditRingConfig, CreditRingStream, ReadRingConfig, ReadRingStream, RrsocketConfig,
+    RrsocketStream,
+};
 use rdma_io::v3::{ExportedWords, RegisteredWords, RemoteRegion};
 
 fn publish_control(qp: &QueuePair) -> ExportedWords {
@@ -73,6 +76,107 @@ async fn safe_v3_ring_half_close_allows_a_reply_larger_than_the_window() {
                 recv_pipeline: 3,
             }
         );
+        exchange!(
+            RrsocketStream,
+            RrsocketConfig {
+                send_capacity: 4096,
+                receive_capacity: 34,
+                send_depth: 8,
+                recv_window: 1,
+            }
+        );
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_rrsocket_release_drains_until_peer_eof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let config = RrsocketConfig {
+            send_capacity: 4096,
+            receive_capacity: 34,
+            send_depth: 8,
+            recv_window: 1,
+        };
+        for explicit_shutdown in [true, false] {
+            let ((mut client, cp), (mut server, sp)) = tokio::try_join!(
+                RrsocketStream::connect(&handle, addr, config),
+                RrsocketStream::accept(&listener, config),
+            )
+            .unwrap();
+            let cp = tokio::spawn(cp.drain_on_release(true));
+            let sp = tokio::spawn(sp);
+            client.write_all(b"request").await.unwrap();
+            if explicit_shutdown {
+                client.shutdown().await.unwrap();
+            }
+            server.write_all(b"reply").await.unwrap();
+            let mut prefix = [0; 2];
+            client.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, b"re");
+            drop(client);
+
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"request");
+            // The abandoned partial record holds the only DATA credit.
+            server.write_all(&[42; 256]).await.unwrap();
+            server.shutdown().await.unwrap();
+            cp.await.unwrap().unwrap();
+            sp.await.unwrap().unwrap();
+        }
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_rrsocket_wrapped_vectored_write_and_crossed_shutdown() {
+    use std::io::IoSlice;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let config = RrsocketConfig {
+            send_capacity: 4096,
+            receive_capacity: 16384,
+            send_depth: 12,
+            recv_window: 16,
+        };
+        let ((mut client, cp), (mut server, sp)) = tokio::try_join!(
+            RrsocketStream::connect(&handle, addr, config),
+            RrsocketStream::accept(&listener, config),
+        )
+        .unwrap();
+        let cp = tokio::spawn(cp);
+        let sp = tokio::spawn(sp);
+        let prefix = [91; 3000];
+        client.write_all(&prefix).await.unwrap();
+        client.flush().await.unwrap();
+        // Only 1096 local bytes remain before wrap. The 2048-byte DATA
+        // record must still consume one remote notification and credit.
+        let a = [17; 1200];
+        let b = [33; 848];
+        let n = client
+            .write_vectored(&[IoSlice::new(&a), IoSlice::new(&b)])
+            .await
+            .unwrap();
+        assert_eq!(n, 2048);
+        tokio::try_join!(client.shutdown(), server.shutdown()).unwrap();
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, [&prefix[..], &a[..], &b[..]].concat());
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        cp.await.unwrap().unwrap();
+        sp.await.unwrap().unwrap();
         handle.shutdown();
         progress.await.unwrap().unwrap();
     })

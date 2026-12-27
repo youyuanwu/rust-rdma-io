@@ -158,7 +158,12 @@ The [internal submitter](../../../rdma-io/src/v3/post.rs) validates the
 buffer's protection domain and 32-bit SGE length before admission. SEND
 and WRITE use the selected payload; RECV and READ use the full writable view.
 All operations except RECV use the send queue and request a completion. Each call
-posts one WR with a stack-local SGE, or no SGE for an empty range. No
+posts one WR. The [WR builders](../../../rdma-io/src/wr.rs) keep the SGEs
+on the stack through the posting callback, use a null list and zero
+entries for an empty range, and check `bad_wr` before the WR expires.
+Only [rrsocket](rrsocket.md) requests two send SGEs for a local wrap.
+Both ranges must belong to the QP's PD and their combined length must
+fit the remote grant. One completion retires both leases. No
 `.await` separates registry installation, the verbs call and confirmation.
 The waiting path waits for admission and produces a ticket; the public
 `submit` API also awaits that ticket.
@@ -170,6 +175,12 @@ report a QP fault and keep an unconfirmed route for a matching CQE.
 When only unconfirmed posts remain after flushing, driver shutdown
 [reports failure and quarantines them](teardown.md#controlled-shutdown).
 Never retry such a request or treat provider `ENOMEM` as queue saturation.
+
+The [error helpers](../../../rdma-io/src/error.rs) distinguish calls that
+return an errno directly (including posting and notification requests)
+from calls that report failure through thread-local `errno`. CQ polling
+returns a count or a negative status, not a guaranteed errno. Preserve that
+status in the diagnostic rather than interpreting `-1` as `EPERM`.
 
 ## From submission to completion
 

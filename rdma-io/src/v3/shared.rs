@@ -79,12 +79,12 @@ impl SharedRegisteredMemory {
     pub(super) fn descriptor(&self, pd: &Arc<ProtectionDomain>) -> Result<RemoteRegion> {
         let hold = self.acquire()?;
         let mr = hold.as_ref().unwrap();
-        if !Arc::ptr_eq(pd, &mr._pd) {
+        if !Arc::ptr_eq(pd, mr.pd()) {
             return Err(Error::InvalidArg(
                 "shared registration belongs to another PD".into(),
             ));
         }
-        RemoteRegion::new(mr.addr(), mr.rkey(), mr._buf.len(), RemoteAccess::Write)
+        RemoteRegion::new(mr.addr(), mr.rkey(), mr.buffer().len(), RemoteAccess::Write)
     }
 
     fn acquire(&self) -> Result<RwLockReadGuard<'_, Option<OwnedMemoryRegion>>> {
@@ -105,7 +105,7 @@ impl SharedRegisteredMemory {
     /// Errors leave the destination untouched.
     pub fn read_into(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
         let hold = self.acquire()?;
-        let bytes = &hold.as_ref().unwrap()._buf;
+        let bytes = hold.as_ref().unwrap().buffer();
         // SAFETY: the guard prevents deregistration during the copy.
         // Vec::as_ptr borrows no payload bytes, and no local writer has access.
         unsafe { copy_from_io(bytes.as_ptr(), bytes.len(), offset, dst) }

@@ -7,8 +7,12 @@ use rdma_io_sys::*;
 use crate::Result;
 use crate::comp_channel::CompletionChannel;
 use crate::device::Context;
-use crate::error::{from_ptr, from_ret};
+use crate::error::{from_errno_code, from_poll_count, from_ptr};
 use crate::wc::WorkCompletion;
+
+/// Identity of a live CQ. The provider may reuse it after destruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CqId(pub(crate) usize);
 
 /// An RDMA Completion Queue (`ibv_cq`).
 pub struct CompletionQueue {
@@ -25,16 +29,24 @@ unsafe impl Sync for CompletionQueue {}
 impl Drop for CompletionQueue {
     fn drop(&mut self) {
         let ret = unsafe { ibv_destroy_cq(self.inner) };
-        if ret != 0 {
-            tracing::error!(
-                "ibv_destroy_cq failed: {}",
-                std::io::Error::from_raw_os_error(-ret)
-            );
+        if let Err(error) = from_errno_code(ret) {
+            tracing::error!(%error, "ibv_destroy_cq failed");
         }
     }
 }
 
 impl CompletionQueue {
+    pub fn id(&self) -> CqId {
+        CqId(self.inner as usize)
+    }
+
+    /// Provider-reported entry count. Some providers report zero instead
+    /// of the requested depth.
+    pub fn capacity(&self) -> i32 {
+        // SAFETY: The queue is live and this wrapper never resizes it.
+        unsafe { (*self.inner).cqe }
+    }
+
     /// Create a new CQ with `cqe` entries.
     pub fn new(ctx: Arc<Context>, cqe: i32) -> Result<Arc<Self>> {
         Ok(Arc::new(Self::create(ctx, cqe, None)?))
@@ -47,16 +59,15 @@ impl CompletionQueue {
         let n = unsafe {
             rdma_wrap_ibv_poll_cq(self.inner, wc_buf.len() as i32, wc_buf.as_mut_ptr().cast())
         };
-        if n < 0 {
-            Err(crate::Error::Verbs(std::io::Error::from_raw_os_error(-n)))
-        } else {
-            Ok(n as usize)
-        }
+        from_poll_count(n)
     }
 
     /// Request notification for the next completion.
     pub fn req_notify(&self, solicited_only: bool) -> Result<()> {
-        from_ret(unsafe { rdma_wrap_ibv_req_notify_cq(self.inner, i32::from(solicited_only)) })
+        from_errno_code(unsafe {
+            rdma_wrap_ibv_req_notify_cq(self.inner, i32::from(solicited_only))
+        })
+        .map_err(Into::into)
     }
 
     /// Raw pointer (for advanced/FFI use).

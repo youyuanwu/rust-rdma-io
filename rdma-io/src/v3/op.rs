@@ -26,6 +26,7 @@ pub(super) mod private {
 
     pub struct Prepared {
         pub(in crate::v3) sge: Option<Sge>,
+        pub(in crate::v3) second: Option<Sge>,
         pub(in crate::v3) remote: Option<(u64, u32)>,
         pub(in crate::v3) imm: Option<u32>,
         pub(in crate::v3) atomic: Option<(u64, u64)>,
@@ -39,6 +40,7 @@ pub(super) mod private {
             // A zero-length verbs SGE can denote 2^32 bytes. Use no SGE instead.
             Ok(Self {
                 sge: (len != 0).then(|| Sge::new(addr, len, lkey)),
+                second: None,
                 remote: None,
                 imm: None,
                 atomic: None,
@@ -76,7 +78,13 @@ pub(super) mod private {
             offset: usize,
             access: RemoteAccess,
         ) -> Result<Self> {
-            let len = self.sge.as_ref().map_or(0, |sge| sge.inner.length as usize);
+            let len = self
+                .sge
+                .as_ref()
+                .map_or(0, Sge::length)
+                .checked_add(self.second.as_ref().map_or(0, Sge::length))
+                .filter(|&n| u32::try_from(n).is_ok())
+                .ok_or_else(|| Error::InvalidArg("transfer exceeds u32".into()))?;
             // SIW consumes the first destination SGE even for a zero-SGE READ.
             if access == RemoteAccess::Read && len == 0 {
                 return Err(Error::InvalidArg("RDMA READ requires a destination".into()));
@@ -160,6 +168,25 @@ pub trait Payload: private::Source + std::marker::Send {}
 
 impl<B: RdmaBuf> Payload for B {}
 impl Payload for () {}
+
+/// One or two nonempty leases held together until a single WRITE completes.
+/// Only used on QPs prepared with two send SGEs.
+pub(super) struct WriteBuffers(pub super::RegisteredBuf, pub Option<super::RegisteredBuf>);
+
+impl private::Source for WriteBuffers {
+    fn prepare_source(&self, pd: &ProtectionDomain) -> Result<private::Prepared> {
+        let mut prepared = self.0.prepare_source(pd)?;
+        if let Some(second) = &self.1 {
+            if self.0.is_empty() || second.is_empty() {
+                return Err(Error::InvalidArg("empty segment in two-SGE WRITE".into()));
+            }
+            prepared.second = second.prepare_source(pd)?.sge;
+        }
+        Ok(prepared)
+    }
+}
+
+impl Payload for WriteBuffers {}
 
 /// Send a message, optionally with raw immediate data.
 pub struct Send<B> {
@@ -475,8 +502,7 @@ pub enum RecvEvent {
 impl RecvEvent {
     fn decode(wc: WorkCompletion) -> Result<Self> {
         let len = wc.byte_len() as usize;
-        let imm = (wc.wc_flags() & rdma_io_sys::IBV_WC_WITH_IMM != 0).then(|| wc.imm_data());
-        match (wc.opcode(), imm) {
+        match (wc.opcode(), wc.immediate()) {
             (WcOpcode::Recv, imm) => Ok(Self::Message { len, imm }),
             (WcOpcode::RecvRdmaWithImm, Some(imm)) => Ok(Self::RemoteWrite { len, imm }),
             _ => Err(Error::ConnectionFault("invalid RECV completion")),
@@ -540,6 +566,20 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn wrapped_write_checks_the_combined_length() {
+        let region = RemoteRegion::new(0x1000, 1, 10, RemoteAccess::Write).unwrap();
+        let mut write = private::Prepared::new(0x2000, 3, 5).unwrap();
+        write.second = Some(Sge::new(0x3000, 5, 5));
+        assert!(write.with_remote(region, 3, RemoteAccess::Write).is_err());
+        let mut oversized = private::Prepared::new(0x2000, u32::MAX as usize, 5).unwrap();
+        oversized.second = Some(Sge::new(0x3000, 1, 5));
+        assert!(matches!(
+            oversized.with_remote(region, 0, RemoteAccess::Write),
+            Err(Error::InvalidArg(message)) if message == "transfer exceeds u32"
+        ));
+    }
+
+    #[test]
     fn receive_uses_opcode_and_flags_even_with_zero_immediate() {
         let mut wc = WorkCompletion::default();
         wc.inner.opcode = rdma_io_sys::IBV_WC_RECV;
@@ -564,5 +604,8 @@ pub(super) mod tests {
         );
         wc.inner.wc_flags = 0;
         assert!(RecvEvent::decode(wc).is_err());
+        wc.inner.wc_flags = rdma_io_sys::IBV_WC_WITH_IMM;
+        wc.inner.status = rdma_io_sys::IBV_WC_WR_FLUSH_ERR;
+        assert_eq!(wc.immediate(), None);
     }
 }

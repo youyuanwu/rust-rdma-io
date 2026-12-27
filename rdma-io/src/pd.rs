@@ -8,7 +8,7 @@ use rdma_io_sys::*;
 use crate::Result;
 use crate::cq::CompletionQueue;
 use crate::device::Context;
-use crate::error::from_ptr;
+use crate::error::{from_errno_code, from_ptr};
 use crate::mr::{AccessFlags, MemoryRegion, OwnedMemoryRegion};
 use crate::qp::{QpInitAttr, QueuePair};
 
@@ -28,11 +28,8 @@ unsafe impl Sync for ProtectionDomain {}
 impl Drop for ProtectionDomain {
     fn drop(&mut self) {
         let ret = unsafe { ibv_dealloc_pd(self.inner) };
-        if ret != 0 {
-            tracing::error!(
-                "ibv_dealloc_pd failed: {}",
-                std::io::Error::from_raw_os_error(-ret)
-            );
+        if let Err(error) = from_errno_code(ret) {
+            tracing::error!(%error, "ibv_dealloc_pd failed");
         }
     }
 }
@@ -103,22 +100,10 @@ impl ProtectionDomain {
     /// Moves the allocation into the [`OwnedMemoryRegion`] without resizing it.
     pub fn reg_mr_owned(
         self: &Arc<Self>,
-        mut buf: Vec<u8>,
+        buf: Vec<u8>,
         access: AccessFlags,
     ) -> Result<OwnedMemoryRegion> {
-        let mr = from_ptr(unsafe {
-            ibv_reg_mr(
-                self.inner,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                access.bits() as i32,
-            )
-        })?;
-        Ok(OwnedMemoryRegion {
-            inner: mr,
-            _pd: Arc::clone(self),
-            _buf: buf,
-        })
+        OwnedMemoryRegion::register(self, buf, access)
     }
 
     /// Create a Queue Pair on this PD.
@@ -129,23 +114,11 @@ impl ProtectionDomain {
         init_attr: &QpInitAttr,
     ) -> Result<QueuePair> {
         self.check_qp_creation()?;
-        let mut raw_attr = ibv_qp_init_attr {
-            send_cq: send_cq.inner,
-            recv_cq: recv_cq.inner,
-            cap: ibv_qp_cap {
-                max_send_wr: init_attr.max_send_wr,
-                max_recv_wr: init_attr.max_recv_wr,
-                max_send_sge: init_attr.max_send_sge,
-                max_recv_sge: init_attr.max_recv_sge,
-                max_inline_data: init_attr.max_inline_data,
-            },
-            qp_type: init_attr.qp_type.as_raw(),
-            sq_sig_all: i32::from(init_attr.sq_sig_all),
-            ..Default::default()
-        };
+        let mut raw_attr = init_attr.to_raw(Some(send_cq), Some(recv_cq));
         let qp = from_ptr(unsafe { ibv_create_qp(self.inner, &mut raw_attr) })?;
         Ok(QueuePair {
-            inner: qp,
+            // SAFETY: QueuePair owns the newly created QP until drop.
+            inner: unsafe { crate::qp::QpHandle::new(qp) },
             _pd: Arc::clone(self),
             _send_cq: Arc::clone(send_cq),
             _recv_cq: Arc::clone(recv_cq),

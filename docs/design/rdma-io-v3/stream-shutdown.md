@@ -423,7 +423,8 @@ Success requires **all** of:
    `PeerDisconnected` on the acceptor. No local abort, timeout or failure
    was latched before committing success. An abort racing completion wins
    until that point, even if the QP's first close reason is already set.
-3. `qp.retired()` succeeded. The barrier progresses independently
+3. `qp.retired()` succeeded and `qp.cm_failed()` is false after retirement.
+   The barrier progresses independently
    of application reads after sealing, so unread data may outlive disconnect.
 
 **Remote abort is not always observable.** The connector can abort while
@@ -436,13 +437,10 @@ Do not infer peer success from FIN, DRAINED, READY or disconnect. A claim
 of bilateral success requires independent successful results from both
 endpoints; no extra protocol ACK is implied.
 
-**Independent core limitation:** the [driver](../../../rdma-io/src/v3/driver.rs)
-can publish `PeerDisconnected`, fail its reciprocal CM call, log the failure
-and still retire successfully. Even a successful driver join cannot identify
-that late failure. Neither an earlier marker nor a memory word can report a
-future CM error. Track final CM error propagation as a separate core fix.
-Do not add a QP shutdown primitive or claim the connection driver verifies unreported
-provider results. The control grant extends memory publication only.
+The [driver](../../../rdma-io/src/v3/driver.rs) can publish `PeerDisconnected`
+before its reciprocal CM call fails. This leaves the first reason unchanged
+and may still permit safe DMA retirement. The independent CM failure flag
+prevents the connection driver from reporting a clean close in that case.
 
 Observe faults concurrently with tickets that might never resolve. A
 known failure can fail a waiter immediately while supervised cleanup
@@ -741,8 +739,8 @@ Follow-up probes on the same baseline found:
    during data transfer and no grant release on timeout.
 5. Delay CM relative to CQEs and vice versa. Cancel waits before and after
    posting. Check exactly one FIN per side, no replay and no double release.
-   Test reciprocal CM error propagation separately in the core; a
-   stream-level test cannot observe a log-only failure.
+   Inject a reciprocal CM error after peer disconnect. Verify that the
+   first reason remains unchanged and the stream cannot report success.
 6. Check release under contention for allocation-free, nonblocking
    signaling. Drop an unfinished driver and verify abort and failed
    supervision instead. Inject TLS failures before and after server shutdown

@@ -15,6 +15,109 @@ async fn safe_v3_resolved_context_survives_probe_and_device_list_drop() {
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_cm_private_data_and_early_remote_write() {
+    use rdma_io::v3::stream::rrsocket::{decode_handshake, encode_handshake};
+    use rdma_io::v3::{CmHandshake, RecvEvent, SharedRegisteredMemory, op};
+
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let mut outgoing = std::pin::pin!(retry_addr_in_use("v3 CM data", || async {
+            let client = handle.prepare_connect(addr, QueueDepths::default()).await?;
+            assert!(client.request().is_none());
+            let table =
+                client.publish_shared(SharedRegisteredMemory::register(client.pd(), 32)?)?;
+            let data =
+                client.publish_shared(SharedRegisteredMemory::register(client.pd(), 8192)?)?;
+            let slot = RegisteredBuf::register(client.pd(), vec![0])?;
+            let recv = client.try_submit(op::Recv::new(slot)).unwrap();
+            let request = encode_handshake(table.descriptor(), data.descriptor(), 1)?;
+            let (qp, response) = client.establish_with_handshake(request).await?;
+            Ok((qp, response, table, data, recv))
+        }));
+        let pending = tokio::select! {
+            result = listener.prepare_accept(QueueDepths::default()) => result.unwrap(),
+            _ = &mut outgoing => panic!("connector finished before accept"),
+        };
+        let request = pending.request().unwrap();
+        let peer = decode_handshake(&request.private_data).unwrap();
+        assert_eq!(peer.credits, 1);
+        assert_eq!(peer.first_half.capacity(), 4096);
+        let response = CmHandshake {
+            params: request.params.clone(),
+            flow_control: request.flow_control,
+            private_data: b"ready".to_vec(),
+        };
+        let (server, original) = pending.establish_with_handshake(response).await.unwrap();
+        assert_eq!(decode_handshake(&original.private_data).unwrap(), peer);
+
+        // The connector's driver progresses, but the application has not
+        // polled its establishment future since the request arrived.
+        let src = RegisteredBuf::register(server.pd(), b"ping".to_vec()).unwrap();
+        server
+            .write_with_imm(src, peer.first_half, 0, 4u32.to_be())
+            .await
+            .0
+            .unwrap();
+        let (client, response, table, data, recv) = outgoing.await.unwrap();
+        assert!(response.private_data.starts_with(b"ready"));
+        assert_eq!(
+            recv.await.0.unwrap(),
+            RecvEvent::RemoteWrite {
+                len: 4,
+                imm: 4u32.to_be()
+            }
+        );
+        let mut bytes = [0; 4];
+        data.read_into(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"ping");
+        client.close().await.unwrap();
+        server.closed().await;
+        table.reclaim().await.unwrap();
+        data.reclaim().await.unwrap();
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
+async fn safe_v3_cancelled_accept_retires_prepared_grant_and_rejects_child() {
+    use futures_util::FutureExt;
+    use rdma_io::v3::{CmHandshake, SharedRegisteredMemory};
+
+    run_v3_modes(require_v3_device!(ib), async |handle, progress| {
+        let listener = listen_v3(&handle).await;
+        let addr = connect_addr_for(Some(listener.local_addr()));
+        let cancel = async {
+            let pending = listener
+                .prepare_accept(QueueDepths::default())
+                .await
+                .unwrap();
+            let memory = SharedRegisteredMemory::register(pending.pd(), 32).unwrap();
+            let grant = pending.publish_shared(memory).unwrap();
+            // Cancel after queueing the response but before the driver runs.
+            assert!(
+                pending
+                    .establish_with_handshake(CmHandshake::default())
+                    .now_or_never()
+                    .is_none()
+            );
+            grant.reclaim().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(connect_v3(&handle, addr), cancel);
+        assert!(result.is_err());
+        let (client, server) =
+            tokio::try_join!(connect_v3(&handle, addr), listener.accept()).unwrap();
+        client.close().await.unwrap();
+        server.closed().await;
+        handle.shutdown();
+        progress.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[test_log::test(tokio::test(flavor = "current_thread"))]
 async fn safe_v3_cm_send_recv_echo() {
     use futures_util::FutureExt;
     use rdma_io::v3::{CloseReason, PostError, RecvEvent, op};

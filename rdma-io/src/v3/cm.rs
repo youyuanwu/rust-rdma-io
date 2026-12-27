@@ -1,7 +1,7 @@
 //! Private CM channels. Only the progress task reads events or changes CM state.
 
 use std::net::SocketAddr;
-use std::os::fd::BorrowedFd;
+use std::os::fd::AsFd;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
@@ -10,12 +10,14 @@ use futures::channel::oneshot;
 use super::post::Submitter;
 use super::{CloseReason, FdNotifier, Reactor, provider};
 use crate::cm::{
-    CmEventType as Event, CmId, CmQueuePair, ConnParam, EventChannel, PortSpace, RdmaCmDeviceList,
+    CmEventType as Event, CmHandshake, CmId, CmQueuePair, EventChannel, PortSpace, RcEvent,
+    RdmaCmDeviceList,
 };
 use crate::cq::CompletionQueue;
 use crate::device;
 use crate::pd::ProtectionDomain;
-use crate::qp::QpInitAttr;
+use crate::qp::{QpHandle, QpId, QpInitAttr};
+use crate::wr::QpState;
 use crate::{Error, Result};
 
 // Field order matters: destroy the QP before its ID, and the ID before its
@@ -36,20 +38,20 @@ pub(super) enum VerbsQp {
 }
 
 impl VerbsQp {
-    pub(super) fn as_raw(&self) -> *mut rdma_io_sys::ibv_qp {
+    pub(super) fn handle(&self) -> &QpHandle {
         match self {
             #[cfg(test)]
-            Self::Raw(qp) => qp.as_raw(),
-            Self::Managed { qp, .. } => qp.as_raw(),
+            Self::Raw(qp) => &qp.inner,
+            Self::Managed { qp, .. } => &qp.qp,
         }
     }
 
+    pub(super) fn id(&self) -> QpId {
+        self.handle().id()
+    }
+
     pub(super) fn qp_num(&self) -> u32 {
-        match self {
-            #[cfg(test)]
-            Self::Raw(qp) => qp.qp_num(),
-            Self::Managed { qp, .. } => qp.qp_num(),
-        }
+        self.handle().qp_num()
     }
 
     pub(super) fn pd(&self) -> &ProtectionDomain {
@@ -76,26 +78,13 @@ impl VerbsQp {
     }
 
     pub(super) fn to_error(&self) -> Result<()> {
-        match self {
-            #[cfg(test)]
-            Self::Raw(qp) => qp.to_error(),
-            Self::Managed { qp, .. } => qp.to_error(),
-        }
+        self.handle().to_error()
     }
 
-    pub(super) fn stop_responder(&self, state: rdma_io_sys::ibv_qp_state) -> Result<()> {
-        use rdma_io_sys::*;
+    pub(super) fn stop_responder(&self, state: QpState) -> Result<()> {
         // Always issue the transition, even if userspace already caches ERR.
-        let mut attr = ibv_qp_attr {
-            qp_state: state,
-            ..Default::default()
-        };
-        // SAFETY: the route still owns the QP and all local WRs retired.
-        let ret = unsafe { ibv_modify_qp(self.as_raw(), &mut attr, IBV_QP_STATE as i32) };
-        if ret != 0 {
-            return Err(std::io::Error::from_raw_os_error(ret.saturating_abs()).into());
-        }
-        provider::verify_transition(self, state)
+        self.handle().set_state(state)?;
+        provider::verify_transition(self, state.as_raw())
     }
 }
 
@@ -104,21 +93,22 @@ pub(super) struct Source<N> {
     owner: Arc<Id>,
 }
 
-struct Notification {
-    kind: Event,
-    status: i32,
-    child: Option<CmId>,
-}
+type Incoming<N> = (Connection<N>, CmHandshake);
 
-impl Notification {
-    fn check(&self, expected: Event) -> Result<()> {
-        if self.kind != expected || self.status != 0 {
-            return Err(Error::Verbs(std::io::Error::other(format!(
-                "RDMA CM {:?} with status {} (expected {expected:?})",
-                self.kind, self.status
-            ))));
+impl RcEvent {
+    fn unexpected(&self, expected: Event) -> Error {
+        let (kind, status) = self.details();
+        Error::Verbs(std::io::Error::other(format!(
+            "RDMA CM {kind:?} with status {status} (expected {expected:?})"
+        )))
+    }
+
+    fn check_resolution(self, expected: Event) -> Result<()> {
+        match (&self, expected) {
+            (Self::AddrResolved, Event::AddrResolved)
+            | (Self::RouteResolved, Event::RouteResolved) => Ok(()),
+            _ => Err(self.unexpected(expected)),
         }
-        Ok(())
     }
 }
 
@@ -126,8 +116,7 @@ impl<N: FdNotifier> Source<N> {
     fn open(reactor: &impl Reactor<Notifier = N>, child: Option<CmId>) -> Result<Self> {
         let channel = EventChannel::new()?;
         channel.set_nonblocking()?;
-        // SAFETY: channel owns the descriptor through registration.
-        let notifier = reactor.register(unsafe { BorrowedFd::borrow_raw(channel.fd()) })?;
+        let notifier = reactor.register(channel.as_fd())?;
         let id = match child {
             Some(child) => {
                 // No other reader and no unacknowledged request during migration.
@@ -142,35 +131,10 @@ impl<N: FdNotifier> Source<N> {
         })
     }
 
-    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<Notification>> {
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<RcEvent>> {
         let owner = &self.owner;
         self.notifier.poll_read(cx, || {
-            let event = owner.channel.try_get_event()?;
-            let kind = event.event_type();
-            let status = event.status();
-            let id = event.cm_id_raw();
-            let request = kind == Event::ConnectRequest;
-            let matches = if request {
-                event.listen_id_raw() == owner.id.as_raw()
-                    && !id.is_null()
-                    && id != owner.id.as_raw()
-            } else {
-                id == owner.id.as_raw()
-            };
-            event.ack_checked()?;
-            if !matches {
-                return Err(Error::ConnectionFault(
-                    "unexpected ID on private CM channel",
-                ));
-            }
-            // SAFETY: CONNECT_REQUEST transfers a distinct live child ID to
-            // this sole reader. The listener stays alive until migration.
-            let child = request.then(|| unsafe { CmId::from_raw(id, true) });
-            Ok(Notification {
-                kind,
-                status,
-                child,
-            })
+            owner.channel.try_get_event()?.into_rc_event(&owner.id)
         })
     }
 
@@ -192,17 +156,15 @@ impl<N: FdNotifier> Source<N> {
         &mut self,
         cx: &mut Context<'_>,
         reactor: &impl Reactor<Notifier = N>,
-    ) -> Poll<Result<Option<Connection<N>>>> {
-        let event = std::task::ready!(self.poll_event(cx))?;
-        if event.kind == Event::DeviceRemoval {
-            return Poll::Ready(Ok(None));
+    ) -> Poll<Result<Option<Incoming<N>>>> {
+        match std::task::ready!(self.poll_event(cx))? {
+            RcEvent::ConnectRequest { child, handshake } => {
+                let source = Self::open(reactor, Some(child))?;
+                Poll::Ready(Ok(Some((Connection::new(source, true), handshake))))
+            }
+            RcEvent::DeviceRemoval { .. } => Poll::Ready(Ok(None)),
+            other => Poll::Ready(Err(other.unexpected(Event::ConnectRequest))),
         }
-        event.check(Event::ConnectRequest)?;
-        let child = event
-            .child
-            .ok_or(Error::ConnectionFault("missing child CM ID"))?;
-        let source = Self::open(reactor, Some(child))?;
-        Poll::Ready(Ok(Some(Connection::new(source, true))))
     }
 }
 
@@ -221,7 +183,7 @@ pub async fn resolve_context(
     let mut probe = Resolving::new(reactor, addr)?;
     std::future::poll_fn(|cx| probe.source.poll_event(cx))
         .await?
-        .check(Event::AddrResolved)?;
+        .check_resolution(Event::AddrResolved)?;
     let id = &probe.source.owner.id;
     let name = id
         .device_name()
@@ -243,12 +205,14 @@ impl<N: FdNotifier> Resolving<N> {
 
     pub(super) fn poll(&mut self, cx: &mut Context<'_>, ctx: &device::Context) -> Poll<Result<()>> {
         if self.expected == Event::AddrResolved {
-            std::task::ready!(self.source.poll_event(cx))?.check(Event::AddrResolved)?;
+            std::task::ready!(self.source.poll_event(cx))?.check_resolution(Event::AddrResolved)?;
             self.source.owner.id.require_context(ctx)?;
             self.source.owner.id.resolve_route(2000)?;
             self.expected = Event::RouteResolved;
         }
-        Poll::Ready(std::task::ready!(self.source.poll_event(cx))?.check(Event::RouteResolved))
+        Poll::Ready(
+            std::task::ready!(self.source.poll_event(cx))?.check_resolution(Event::RouteResolved),
+        )
     }
 
     pub(super) fn into_connection(self) -> Connection<N> {
@@ -258,7 +222,7 @@ impl<N: FdNotifier> Resolving<N> {
 
 pub(super) enum Phase {
     Prepared { passive: bool },
-    Establishing(oneshot::Sender<Result<()>>),
+    Establishing(oneshot::Sender<Result<CmHandshake>>),
     Established,
     Disconnecting,
     PeerDisconnected,
@@ -268,13 +232,13 @@ pub(super) enum Phase {
 impl Phase {
     fn on_event(
         &mut self,
-        event: Result<Notification>,
+        event: Result<RcEvent>,
         established: impl FnOnce(),
     ) -> Option<CloseReason> {
         let phase = std::mem::replace(self, Phase::Terminal);
         let reason = match &event {
-            Ok(e) if e.kind == Event::DeviceRemoval => CloseReason::DeviceFailure,
-            Ok(e) if e.kind == Event::Disconnected && e.status == 0 => {
+            Ok(RcEvent::DeviceRemoval { .. }) => CloseReason::DeviceFailure,
+            Ok(RcEvent::Disconnected) => {
                 if matches!(phase, Phase::Disconnecting) {
                     CloseReason::LocalClose
                 } else {
@@ -285,17 +249,23 @@ impl Phase {
             _ => CloseReason::CmFailure,
         };
         if let Phase::Establishing(reply) = phase {
-            let result = event.and_then(|e| e.check(Event::Established));
-            if result.is_ok() {
-                *self = Phase::Established;
-                established();
-                let _ = reply.send(result);
-                return None;
-            }
-            let _ = reply.send(result);
+            let error = match event {
+                Ok(RcEvent::Established { handshake }) => {
+                    *self = Phase::Established;
+                    established();
+                    let _ = reply.send(Ok(handshake));
+                    return None;
+                }
+                Ok(other) => other.unexpected(Event::Established),
+                Err(error) => error,
+            };
+            let _ = reply.send(Err(error));
         } else if reason == CloseReason::CmFailure {
             match event {
-                Ok(e) => tracing::error!(?e.kind, e.status, "unexpected CM event"),
+                Ok(e) => {
+                    let (kind, status) = e.details();
+                    tracing::error!(?kind, status, "unexpected CM event");
+                }
                 Err(error) => tracing::error!(%error, "CM read failed"),
             }
         }
@@ -352,7 +322,11 @@ impl<N: FdNotifier> Connection<N> {
         })
     }
 
-    pub(super) fn establish(&mut self, reply: oneshot::Sender<Result<()>>) -> Result<()> {
+    pub(super) fn establish(
+        &mut self,
+        handshake: &CmHandshake,
+        reply: oneshot::Sender<Result<CmHandshake>>,
+    ) -> Result<()> {
         let Self::Managed {
             source,
             phase: phase @ Phase::Prepared { .. },
@@ -365,9 +339,9 @@ impl<N: FdNotifier> Connection<N> {
         };
         let id = &source.owner.id;
         let result = if matches!(phase, Phase::Prepared { passive: true }) {
-            id.accept(&ConnParam::default())
+            id.accept_with(handshake)
         } else {
-            id.connect(&ConnParam::default())
+            id.connect_with(handshake)
         };
         match result {
             Ok(()) => *phase = Phase::Establishing(reply),
@@ -464,32 +438,27 @@ impl<N: FdNotifier> Connection<N> {
 mod tests {
     use super::*;
 
-    fn event(kind: Event, status: i32) -> Result<Notification> {
-        Ok(Notification {
-            kind,
-            status,
-            child: None,
-        })
-    }
-
     #[test]
     fn handshake_and_disconnect_are_distinct_transitions() {
         let (reply, mut established) = oneshot::channel();
         let mut phase = Phase::Establishing(reply);
         let mut initialized = false;
-        assert_eq!(
-            phase.on_event(event(Event::Established, 0), || initialized = true),
-            None
-        );
+        let handshake = CmHandshake {
+            private_data: b"response".to_vec(),
+            ..Default::default()
+        };
+        let event = RcEvent::Established { handshake };
+        assert_eq!(phase.on_event(Ok(event), || initialized = true), None);
         assert!(initialized);
-        assert!(matches!(established.try_recv(), Ok(Some(Ok(())))));
+        let response = established.try_recv().unwrap().unwrap().unwrap();
+        assert_eq!(response.private_data, b"response");
         assert_eq!(
-            phase.on_event(event(Event::Disconnected, 0), || unreachable!()),
+            phase.on_event(Ok(RcEvent::Disconnected), || unreachable!()),
             Some(CloseReason::PeerDisconnected)
         );
         let mut local = Phase::Disconnecting;
         assert_eq!(
-            local.on_event(event(Event::Disconnected, 0), || unreachable!()),
+            local.on_event(Ok(RcEvent::Disconnected), || unreachable!()),
             Some(CloseReason::LocalClose)
         );
         assert!(matches!(local, Phase::Terminal));
@@ -497,17 +466,29 @@ mod tests {
 
     #[test]
     fn failed_handshakes_do_not_publish_a_connected_qp() {
-        for (kind, status, reason) in [
-            (Event::Established, -libc::EPROTO, CloseReason::CmFailure),
-            (Event::Rejected, 0, CloseReason::CmFailure),
-            (Event::DeviceRemoval, 0, CloseReason::DeviceFailure),
+        for (event, reason) in [
+            (
+                RcEvent::Failed {
+                    kind: Event::Established,
+                    status: -libc::EPROTO,
+                },
+                CloseReason::CmFailure,
+            ),
+            (
+                RcEvent::Failed {
+                    kind: Event::Rejected,
+                    status: 0,
+                },
+                CloseReason::CmFailure,
+            ),
+            (
+                RcEvent::DeviceRemoval { status: 0 },
+                CloseReason::DeviceFailure,
+            ),
         ] {
             let (reply, mut established) = oneshot::channel();
             let mut phase = Phase::Establishing(reply);
-            assert_eq!(
-                phase.on_event(event(kind, status), || unreachable!()),
-                Some(reason)
-            );
+            assert_eq!(phase.on_event(Ok(event), || unreachable!()), Some(reason));
             assert!(matches!(established.try_recv(), Ok(Some(Err(_)))));
             assert!(matches!(phase, Phase::Terminal));
         }

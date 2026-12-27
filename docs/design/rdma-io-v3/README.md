@@ -37,6 +37,13 @@ The credit-ring connector and both [read-ring](transport-migration.md#read-ring-
 endpoints require outbound READ capacity. Only the read ring samples the
 head during data transfer and assumes untorn four-byte RDMA READs.
 
+The experimental [rrsocket (Rust rsocket) stream](rrsocket.md) targets
+librdmacm interoperability over InfiniBand/RoCE. `RrsocketStream` supports
+futures I/O and optional Tokio I/O. Drive its `RrsocketDriver` independently
+of application I/O and the core driver. The [C-backed rsocket adapter](../rsocket/README.md)
+remains the reference peer. [Azure MANA loopback](rrsocket.md#live-validation-status)
+passed mixed-peer exchanges and full-duplex credit rollover.
+
 ## Library boundary
 
 **`rdma_io::v3` is a general-purpose async RDMA library.** Applications can
@@ -130,6 +137,14 @@ received?;
 let (sent, _) = qp.send(buf).await;
 sent?;
 ```
+
+For protocols that exchange CM private data, inspect `prepared.request()`
+before accepting and use `prepared.establish_with_handshake(local).await?`
+to send a `CmHandshake` and receive `(qp, peer)`. A connector gets the
+response; an acceptor gets the original request. Validate the protocol
+prefix, allowing for transport padding. `prepared.publish_shared(memory)?`
+attaches a remote-write grant to the QP before its descriptor leaves in
+the handshake. Keep the receipt for copy-out and subsequent reclamation.
 
 The snippets show the successful path. Supervise the driver and QP
 independently in applications. In this example `remote` is a readable

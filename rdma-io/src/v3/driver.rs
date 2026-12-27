@@ -22,7 +22,9 @@ use super::post::Submitter;
 use super::qp::Lifecycle;
 use super::receive::{Inbox, Managed};
 use super::registry::Limits;
-use super::{CloseReason, FdNotifier, PoolConfig, PreparedQueuePair, QueuePair, Reactor};
+use super::{
+    CloseReason, CmHandshake, FdNotifier, PoolConfig, PreparedQueuePair, QueuePair, Reactor,
+};
 use crate::device;
 use crate::pd::ProtectionDomain;
 use crate::qp::QpInitAttr;
@@ -260,7 +262,7 @@ impl ConnectionOptions {
 struct Setup {
     attr: QpInitAttr,
     owner: mpsc::UnboundedSender<Control>,
-    reply: oneshot::Sender<Result<Endpoint>>,
+    reply: oneshot::Sender<Result<PreparedQueuePair>>,
 }
 
 enum Control {
@@ -278,7 +280,8 @@ enum Control {
     Establish {
         qp: Weak<Submitter<VerbsQp>>,
         receives: Option<Box<Managed>>,
-        reply: oneshot::Sender<Result<()>>,
+        handshake: CmHandshake,
+        reply: oneshot::Sender<Result<CmHandshake>>,
     },
     Wake,
 }
@@ -302,16 +305,25 @@ impl Listener {
     /// [`PreparedQueuePair::establish`]. [`Error::ListenerClosed`] means
     /// the listener or its driver has stopped accepting connections.
     pub async fn prepare_accept(&self, depths: QueueDepths) -> Result<PreparedQueuePair> {
+        self.prepare_accept_with_sge(depths, 1).await
+    }
+
+    pub(super) async fn prepare_accept_with_sge(
+        &self,
+        depths: QueueDepths,
+        max_send_sge: u32,
+    ) -> Result<PreparedQueuePair> {
+        let mut attr = depths.attributes()?;
+        attr.max_send_sge = max_send_sge;
         let (setup, rx) = self
             .driver
-            .setup(depths.attributes()?)
+            .setup(attr)
             .map_err(|_| Error::ListenerClosed("driver shutting down"))?;
         self.accepts
             .unbounded_send(setup)
             .map_err(|_| Error::ListenerClosed("accept queue closed"))?;
         rx.await
             .map_err(|_| Error::ListenerClosed("accept queue closed"))?
-            .map(PreparedQueuePair)
     }
 
     pub async fn accept(&self) -> Result<QueuePair> {
@@ -360,7 +372,10 @@ impl DriverHandle {
         }
     }
 
-    fn setup(&self, attr: QpInitAttr) -> Result<(Setup, oneshot::Receiver<Result<Endpoint>>)> {
+    fn setup(
+        &self,
+        attr: QpInitAttr,
+    ) -> Result<(Setup, oneshot::Receiver<Result<PreparedQueuePair>>)> {
         if self.shutdown.load(Ordering::Acquire) != RUNNING {
             return Err(SHUTDOWN);
         }
@@ -404,13 +419,22 @@ impl DriverHandle {
         addr: SocketAddr,
         depths: QueueDepths,
     ) -> Result<PreparedQueuePair> {
-        let (setup, rx) = self.setup(depths.attributes()?)?;
+        self.prepare_connect_with_sge(addr, depths, 1).await
+    }
+
+    pub(super) async fn prepare_connect_with_sge(
+        &self,
+        addr: SocketAddr,
+        depths: QueueDepths,
+        max_send_sge: u32,
+    ) -> Result<PreparedQueuePair> {
+        let mut attr = depths.attributes()?;
+        attr.max_send_sge = max_send_sge;
+        let (setup, rx) = self.setup(attr)?;
         self.tx
             .unbounded_send(Control::Resolve(addr, setup))
             .map_err(|_| EXITED)?;
-        rx.await
-            .map_err(|_| self.setup_error())?
-            .map(PreparedQueuePair)
+        rx.await.map_err(|_| self.setup_error())?
     }
 
     pub async fn connect(&self, addr: SocketAddr) -> Result<QueuePair> {
@@ -439,7 +463,7 @@ impl DriverHandle {
         self.tx
             .unbounded_send(Control::Create { pd, setup })
             .map_err(|_| EXITED)?;
-        rx.await.map_err(|_| EXITED)?
+        rx.await.map_err(|_| EXITED)?.map(|prepared| prepared.0)
     }
 }
 
@@ -454,20 +478,21 @@ pub(super) struct Endpoint {
 }
 
 impl Endpoint {
-    pub(super) async fn establish(&self, receives: Option<Box<Managed>>) -> Result<()> {
+    pub(super) async fn establish(
+        &self,
+        receives: Option<Box<Managed>>,
+        handshake: CmHandshake,
+    ) -> Result<CmHandshake> {
         let (reply, rx) = oneshot::channel();
         self.owner
             .unbounded_send(Control::Establish {
                 qp: self.submitter.clone(),
                 receives,
+                handshake,
                 reply,
             })
             .map_err(|_| EXITED)?;
-        rx.await.map_err(|_| EXITED)??;
-        self.submitter
-            .upgrade()
-            .ok_or(Error::ConnectionFault("QP retired during establishment"))?;
-        Ok(())
+        rx.await.map_err(|_| EXITED)?
     }
 
     fn request(&self, level: u8) {
@@ -721,10 +746,10 @@ impl<R: Reactor> Progress<R> {
             #[cfg(test)]
             Control::Create { pd, setup } => {
                 if !setup.reply.is_canceled() {
-                    let _ =
-                        setup
-                            .reply
-                            .send(self.create(pd, setup.attr, setup.owner, Connection::Raw));
+                    let _ = setup.reply.send(
+                        self.create(pd, setup.attr, setup.owner, Connection::Raw)
+                            .map(|endpoint| PreparedQueuePair(endpoint, None)),
+                    );
                 }
             }
             Control::Listen {
@@ -761,6 +786,7 @@ impl<R: Reactor> Progress<R> {
             Control::Establish {
                 qp,
                 mut receives,
+                handshake,
                 reply,
             } => {
                 let route = qp.upgrade().and_then(|qp| {
@@ -784,7 +810,7 @@ impl<R: Reactor> Progress<R> {
                         return;
                     }
                     route.receives = receives;
-                    if route.cm.establish(reply).is_err() {
+                    if route.cm.establish(&handshake, reply).is_err() {
                         route.terminate(CloseReason::CmFailure);
                     }
                 } else {
@@ -808,7 +834,7 @@ impl<R: Reactor> Progress<R> {
                 Poll::Pending => index += 1,
                 Poll::Ready(result) => {
                     let (resolve, setup) = self.resolving.swap_remove(index);
-                    ready.push((setup, result.map(|()| resolve.into_connection())));
+                    ready.push((setup, result.map(|()| resolve.into_connection()), None));
                 }
             }
         }
@@ -838,8 +864,8 @@ impl<R: Reactor> Progress<R> {
                             .send(Err(Error::ListenerClosed("device removed")));
                         return false;
                     }
-                    Ok(Some(cm)) => ready.push((setup, Ok(cm))),
-                    Err(error) => ready.push((setup, Err(error))),
+                    Ok(Some((cm, request))) => ready.push((setup, Ok(cm), Some(request))),
+                    Err(error) => ready.push((setup, Err(error), None)),
                 }
             }
             // One request per listener per turn. Register for the next waiter.
@@ -849,10 +875,11 @@ impl<R: Reactor> Progress<R> {
         if ready.len() == SETUP_BUDGET {
             cx.waker().wake_by_ref();
         }
-        for (setup, connection) in ready {
+        for (setup, connection, request) in ready {
             if !setup.reply.is_canceled() {
                 let result = connection
-                    .and_then(|cm| self.create(self.ctx.alloc_pd()?, setup.attr, setup.owner, cm));
+                    .and_then(|cm| self.create(self.ctx.alloc_pd()?, setup.attr, setup.owner, cm))
+                    .map(|endpoint| PreparedQueuePair(endpoint, request));
                 // Cancellation after creation drops the endpoint and forces retirement.
                 let _ = setup.reply.send(result);
             }

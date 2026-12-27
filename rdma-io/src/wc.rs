@@ -62,7 +62,12 @@ impl WorkCompletion {
         self.inner.wc_flags
     }
 
-    /// Immediate data (valid if `wc_flags` has `IBV_WC_WITH_IMM`).
+    /// Raw immediate bits on a successful completion with `IBV_WC_WITH_IMM`.
+    pub fn immediate(&self) -> Option<u32> {
+        (self.is_success() && self.wc_flags() & IBV_WC_WITH_IMM != 0).then(|| self.imm_data())
+    }
+
+    /// Unchecked immediate bits. Prefer [`Self::immediate`] to test validity.
     pub fn imm_data(&self) -> u32 {
         unsafe { self.inner.__bindgen_anon_1.imm_data }
     }

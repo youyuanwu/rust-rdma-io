@@ -11,6 +11,7 @@ mod pool;
 mod slots;
 
 use pool::PooledBuf;
+pub(super) use pool::RegisteredBufRing;
 pub use pool::{PoolConfig, RegisteredBufPool, RegisteredBufRanges};
 
 mod private {
@@ -24,12 +25,12 @@ mod private {
 }
 
 pub(super) fn context(buf: &impl RdmaBuf) -> &crate::device::Context {
-    buf.registration().0._pd.context()
+    buf.registration().0.pd().context()
 }
 
 pub(super) fn local_key(buf: &impl RdmaBuf, pd: &ProtectionDomain) -> Result<u32> {
     let mr = buf.registration().0;
-    if mr._pd.as_raw() != pd.as_raw() {
+    if mr.pd().as_raw() != pd.as_raw() {
         return Err(Error::InvalidArg(
             "buffer and QP belong to different protection domains".into(),
         ));

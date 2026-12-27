@@ -1,6 +1,6 @@
 //! Application handles never own a CQ reader or keep a retired QP alive.
 
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::channel::oneshot;
@@ -14,9 +14,9 @@ use super::receive::Managed;
 use super::registry::{Lane, LaneKey, LaneOp};
 use super::remote::Exports;
 use super::{
-    ExportId, ExportedWords, Operation, PoolConfig, PostError, PreparedExport, RdmaBuf, RdmaBufMut,
-    ReceivedBuf, RecvEvent, RegisteredBuf, RegisteredWords, RemoteAccess, RemoteRegion,
-    SharedExport, SharedRegisteredMemory, Submitted, op,
+    CmHandshake, ExportId, ExportedWords, Operation, PoolConfig, PostError, PreparedExport,
+    RdmaBuf, RdmaBufMut, ReceivedBuf, RecvEvent, RegisteredBuf, RegisteredWords, RemoteAccess,
+    RemoteRegion, SharedExport, SharedRegisteredMemory, Submitted, op,
 };
 use crate::pd::ProtectionDomain;
 use crate::{Error, Result};
@@ -38,6 +38,7 @@ pub(super) struct Lifecycle {
     pub(super) request: AtomicU8,
     pub(super) exports: Exports,
     reason: OnceLock<CloseReason>,
+    cm_failed: AtomicBool,
     sender: Mutex<Option<oneshot::Sender<CloseReason>>>,
     closed: Shared<oneshot::Receiver<CloseReason>>,
 }
@@ -49,12 +50,17 @@ impl Lifecycle {
             request: AtomicU8::new(RUNNING),
             exports: Exports::default(),
             reason: OnceLock::new(),
+            cm_failed: AtomicBool::new(false),
             sender: Mutex::new(Some(sender)),
             closed: receiver.shared(),
         }
     }
 
     pub(super) fn finish(&self, reason: CloseReason) {
+        // The reciprocal disconnect can fail after PeerDisconnected was published.
+        if reason == CloseReason::CmFailure {
+            self.cm_failed.store(true, Ordering::Release);
+        }
         if self.reason.set(reason).is_ok() {
             let sender = self.sender.lock().unwrap().take().expect("first close");
             let _ = sender.send(reason);
@@ -64,8 +70,11 @@ impl Lifecycle {
     pub(super) fn is_closing(&self) -> bool {
         // Abort publishes the reason before waking the driver. An observer
         // may run synchronously inside that notification.
-        self.request.load(std::sync::atomic::Ordering::Acquire) != RUNNING
-            || self.reason.get().is_some()
+        self.request.load(Ordering::Acquire) != RUNNING || self.reason.get().is_some()
+    }
+
+    pub(super) fn cm_failed(&self) -> bool {
+        self.cm_failed.load(Ordering::Acquire)
     }
 
     pub(super) async fn closed(&self) -> CloseReason {
@@ -78,7 +87,7 @@ impl Lifecycle {
 
 /// An RC QP in INIT. Only receives can be posted before the CM handshake.
 #[must_use = "call establish after posting any initial receives"]
-pub struct PreparedQueuePair(pub(super) Endpoint);
+pub struct PreparedQueuePair(pub(super) Endpoint, pub(super) Option<CmHandshake>);
 
 impl PreparedQueuePair {
     pub(super) fn recv_lane(&self, depth: usize) -> Result<Lane<op::Recv<RegisteredBuf>>> {
@@ -103,6 +112,18 @@ impl PreparedQueuePair {
         &self.0.pd
     }
 
+    /// The incoming CM request on an acceptor, or `None` on a connector.
+    /// Dropping an unestablished acceptor requests rejection of this child.
+    pub fn request(&self) -> Option<&CmHandshake> {
+        self.1.as_ref()
+    }
+
+    /// Publish a remote-write grant before advertising its descriptor in CM
+    /// private data. The QP retains it even if establishment is cancelled.
+    pub fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
+        self.0.publish_shared(memory)
+    }
+
     /// Post a receive now. Await its ticket after establishing the connection.
     pub fn try_submit<B: RdmaBufMut + 'static>(
         &self,
@@ -114,6 +135,43 @@ impl PreparedQueuePair {
     /// Initiate the connection, or accept it for a listener's incoming QP.
     pub async fn establish(self) -> Result<QueuePair> {
         self.establish_with_pool(None).await
+    }
+
+    /// Send a CM request or response and return the peer's handshake.
+    /// On an acceptor the returned handshake is the original request, not
+    /// the passive ESTABLISHED event, which can omit connection parameters.
+    pub async fn establish_with_handshake(
+        self,
+        handshake: CmHandshake,
+    ) -> Result<(QueuePair, CmHandshake)> {
+        let (qp, peer) = self.exchange_handshake(handshake).await?;
+        qp.0.require_live()?;
+        Ok((qp, peer))
+    }
+
+    async fn exchange_handshake(self, handshake: CmHandshake) -> Result<(QueuePair, CmHandshake)> {
+        let response = self.0.establish(None, handshake).await?;
+        Ok((QueuePair(Arc::new(self.0)), self.1.unwrap_or(response)))
+    }
+
+    // A stream with both lanes prepared can drain queued receives even if
+    // the peer disconnected between ESTABLISHED and polling the reply.
+    pub(super) async fn establish_with_write_lane<B: op::Payload + 'static>(
+        self,
+        handshake: CmHandshake,
+        depth: usize,
+    ) -> Result<(QueuePair, CmHandshake, Lane<op::Write<B>>)>
+    where
+        op::Write<B>: LaneOp,
+    {
+        let writes = self.0.lane(depth)?;
+        let (qp, peer) = self.exchange_handshake(handshake).await?;
+        if let Err(error) = qp.0.require_live()
+            && qp.close_reason() != Some(CloseReason::PeerDisconnected)
+        {
+            return Err(error);
+        }
+        Ok((qp, peer, writes))
     }
 
     // Only the one-step setup paths may supply a pool, before the QP escapes.
@@ -128,7 +186,8 @@ impl PreparedQueuePair {
         } else {
             None
         };
-        self.0.establish(receives).await?;
+        self.0.establish(receives, CmHandshake::default()).await?;
+        self.0.require_live()?;
         Ok(QueuePair(Arc::new(self.0)))
     }
 }
@@ -152,6 +211,18 @@ pub struct QpCapabilities {
 }
 
 impl Endpoint {
+    fn require_live(&self) -> Result<()> {
+        self.submitter
+            .upgrade()
+            .ok_or(Error::ConnectionFault("QP retired during establishment"))?;
+        Ok(())
+    }
+
+    fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
+        self.check_export_open()?;
+        self.life.publish_shared(&self.pd, memory)
+    }
+
     fn capabilities(&self) -> Result<QpCapabilities> {
         let qp = self
             .submitter
@@ -231,7 +302,13 @@ impl Endpoint {
 }
 
 impl QueuePair {
-    pub(super) fn write_lane(&self, depth: usize) -> Result<Lane<op::Write<RegisteredBuf>>> {
+    pub(super) fn write_lane<B: op::Payload + 'static>(
+        &self,
+        depth: usize,
+    ) -> Result<Lane<op::Write<B>>>
+    where
+        op::Write<B>: LaneOp,
+    {
         self.0.lane(depth)
     }
 
@@ -307,8 +384,7 @@ impl QueuePair {
 
     /// Publish a copy-only remote-write buffer registered on this QP's PD.
     pub fn publish_shared(&self, memory: SharedRegisteredMemory) -> Result<SharedExport> {
-        self.0.check_export_open()?;
-        self.0.life.publish_shared(&self.0.pd, memory)
+        self.0.publish_shared(memory)
     }
 
     /// Publish remote-read-only words registered on this QP's PD.
@@ -519,6 +595,13 @@ impl QueuePair {
 
     pub fn close_reason(&self) -> Option<CloseReason> {
         self.0.life.reason.get().copied()
+    }
+
+    /// Whether CM failed, including a failed reciprocal disconnect after
+    /// [`Self::closed`] reported [`CloseReason::PeerDisconnected`]. Check
+    /// after [`Self::retired`] succeeds for the final local CM outcome.
+    pub fn cm_failed(&self) -> bool {
+        self.0.life.cm_failed()
     }
 }
 

@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use rdma_io::v3::stream::{CreditRingStream, ReadRingStream, SendRecvStream};
+use rdma_io::v3::stream::{CreditRingStream, ReadRingStream, RrsocketStream, SendRecvStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tonic::transport::server::Connected;
 
@@ -43,6 +43,7 @@ macro_rules! posted_stream {
 posted_stream!(SendRecvStream);
 posted_stream!(ReadRingStream);
 posted_stream!(CreditRingStream);
+posted_stream!(RrsocketStream);
 
 impl<S> TokioRdmaStream<S> {
     /// Get the peer's socket address.
@@ -71,9 +72,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TokioRdmaStream<S> {
     }
 
     fn is_write_vectored(&self) -> bool {
-        // Advertise vectored writes so hyper/h2 hand us gathered frame slices
-        // (header + payload) in one call; the inner stream coalesces them into
-        // a single RDMA send.
+        // Let the inner stream gather frame slices and choose its own WR boundaries.
         self.inner.is_write_vectored()
     }
 

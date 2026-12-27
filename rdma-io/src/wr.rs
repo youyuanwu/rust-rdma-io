@@ -102,7 +102,7 @@ bitflags::bitflags! {
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
 pub struct Sge {
-    pub(crate) inner: ibv_sge,
+    inner: ibv_sge,
 }
 
 impl std::fmt::Debug for Sge {
@@ -122,6 +122,26 @@ impl Sge {
             inner: ibv_sge { addr, length, lkey },
         }
     }
+
+    pub(crate) fn length(&self) -> usize {
+        self.inner.length as usize
+    }
+
+    fn list(entries: &mut [Self]) -> (*mut ibv_sge, i32) {
+        let ptr = if entries.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            entries.as_mut_ptr().cast()
+        };
+        (ptr, entries.len() as i32)
+    }
+}
+
+// Only a bad_wr pointing at this exact stack request proves rejection.
+fn post_one<W>(mut wr: W, post: impl FnOnce(&mut W, &mut *mut W) -> i32) -> (i32, bool) {
+    let mut bad = std::ptr::null_mut();
+    let ret = post(&mut wr, &mut bad);
+    (ret, std::ptr::eq(bad, &wr))
 }
 
 /// Builder for a receive work request.
@@ -147,15 +167,24 @@ impl RecvWr {
 
     /// Build the raw `ibv_recv_wr`. The caller must ensure `sges` outlives usage.
     pub(crate) fn build_raw(&mut self) -> ibv_recv_wr {
+        Self::raw(self.wr_id, &mut self.sges)
+    }
+
+    pub(crate) fn post_single(
+        wr_id: u64,
+        mut sge: Option<Sge>,
+        post: impl FnOnce(&mut ibv_recv_wr, &mut *mut ibv_recv_wr) -> i32,
+    ) -> (i32, bool) {
+        post_one(Self::raw(wr_id, sge.as_mut_slice()), post)
+    }
+
+    fn raw(wr_id: u64, entries: &mut [Sge]) -> ibv_recv_wr {
+        let (sg_list, num_sge) = Sge::list(entries);
         ibv_recv_wr {
-            wr_id: self.wr_id,
+            wr_id,
             next: std::ptr::null_mut(),
-            sg_list: if self.sges.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                self.sges.as_mut_ptr().cast()
-            },
-            num_sge: self.sges.len() as i32,
+            sg_list,
+            num_sge,
         }
     }
 }
@@ -299,17 +328,27 @@ impl SendWr {
 
     /// Build the raw `ibv_send_wr`. The caller must ensure `sges` outlives usage.
     pub(crate) fn build_raw(&mut self) -> ibv_send_wr {
-        let sg_list = if self.sges.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            self.sges.as_mut_ptr().cast()
-        };
+        let (sg_list, num_sge) = Sge::list(&mut self.sges);
+        self.raw(sg_list, num_sge)
+    }
+
+    pub(crate) fn post_stack(
+        self,
+        entries: &mut [Sge],
+        post: impl FnOnce(&mut ibv_send_wr, &mut *mut ibv_send_wr) -> i32,
+    ) -> (i32, bool) {
+        assert!(self.sges.is_empty(), "mixed owned and stack SGEs");
+        let (sg_list, num_sge) = Sge::list(entries);
+        post_one(self.raw(sg_list, num_sge), post)
+    }
+
+    fn raw(&self, sg_list: *mut ibv_sge, num_sge: i32) -> ibv_send_wr {
         let mut wr = ibv_send_wr {
             wr_id: self.wr_id,
             opcode: self.opcode.as_raw(),
             send_flags: self.send_flags.bits(),
             sg_list,
-            num_sge: self.sges.len() as i32,
+            num_sge,
             next: std::ptr::null_mut(),
             ..Default::default()
         };
@@ -352,6 +391,45 @@ impl SendWr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_posts_preserve_empty_payloads_and_confirm_only_matching_rejections() {
+        let send = SendWr::new(17, WrOpcode::RdmaWriteWithImm(0x1234)).rdma(0x5678, 42);
+        let result = send.post_stack(&mut [], |wr, bad| {
+            assert!(wr.sg_list.is_null());
+            assert_eq!(wr.num_sge, 0);
+            assert_eq!(unsafe { wr.__bindgen_anon_1.imm_data }, 0x1234);
+            assert_eq!(unsafe { wr.wr.rdma.remote_addr }, 0x5678);
+            *bad = wr;
+            libc::ENOMEM
+        });
+        assert_eq!(result, (libc::ENOMEM, true));
+
+        let result = RecvWr::post_single(18, Some(Sge::new(123, 7, 9)), |wr, bad| {
+            assert_eq!(wr.num_sge, 1);
+            let sge = unsafe { *wr.sg_list };
+            assert_eq!((sge.addr, sge.length, sge.lkey), (123, 7, 9));
+            *bad = std::ptr::dangling_mut();
+            libc::EIO
+        });
+        assert_eq!(result, (libc::EIO, false));
+    }
+
+    #[test]
+    fn wrapped_write_posts_both_segments_in_order_with_one_immediate() {
+        let mut entries = [Sge::new(0x1ffe, 2, 7), Sge::new(0x1000, 5, 7)];
+        let raw = entries.as_mut_ptr().cast::<ibv_sge>();
+        let send = SendWr::new(42, WrOpcode::RdmaWriteWithImm(7u32.to_be())).rdma(0x8000, 9);
+        let result = send.post_stack(&mut entries, |wr, _| {
+            assert_eq!(wr.sg_list, raw);
+            assert_eq!(wr.num_sge, 2);
+            assert!(wr.next.is_null());
+            assert_eq!(unsafe { wr.__bindgen_anon_1.imm_data }, 7u32.to_be());
+            assert_eq!(unsafe { wr.wr.rdma.remote_addr }, 0x8000);
+            0
+        });
+        assert_eq!(result, (0, false));
+    }
 
     #[test]
     fn send_union_fields_preserve_immediate_rdma_and_atomic_parameters() {
