@@ -327,10 +327,11 @@ request QP close       ------ disconnect --->  keep grant through retirement
 
 1. Each ring progress future owns its ordered receives, repost decisions
    and marker tickets. Classify the last inbound control **before** the
-   [usual repost](../../../rdma-io/src/v3/stream/ring_io.rs). It is FIN for
+   [usual repost](../../../rdma-io/src/v3/stream/ring_io/receive.rs). It is FIN for
    read ring and DRAINED for credit ring. Stop reposts at that marker.
    Continue collecting prior events, deferred credits and ticket results.
-2. The acceptor stores `READY = u32::MAX` exactly once, only after both
+2. The [acceptor](../../../rdma-io/src/v3/stream/ring_io/shutdown.rs)
+   stores `READY = u32::MAX` exactly once, only after both
    directions' markers are accounted for, no post is provisional, receive
    reposts have stopped and **every** local SQ ticket, including the last
    marker, succeeded. No more SQ posts are legal. Until then the word is

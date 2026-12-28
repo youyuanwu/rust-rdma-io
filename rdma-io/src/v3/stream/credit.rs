@@ -12,7 +12,7 @@ use futures_io::{AsyncRead, AsyncWrite};
 use super::ring::{
     CreditWindow, ReceiveRing, RingProtocol, decode_credit_token, encode_credit_token,
 };
-use super::ring_io::{Notifications, Shared, exchange, prepost};
+use super::ring_io::{RingIo, Shared, exchange, prepost};
 use super::{StreamAbort, StreamRole, post_error};
 use crate::v3::{
     DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths, RdmaBuf,
@@ -97,7 +97,7 @@ pub struct CreditRingStream {
 #[must_use = "drive the credit-ring connection alongside application I/O"]
 pub struct CreditRingDriver {
     shared: Arc<Shared<CreditWindow>>,
-    notifications: Notifications,
+    io: RingIo,
     credit: Option<Submitted<op::Send<()>>>,
     advertised: u32,
     done: bool,
@@ -181,7 +181,7 @@ impl CreditRingStream {
         let token = exchange(&qp, token, bytes).await?;
         let (remote, remote_control) = decode_credit_token(token.as_slice())?;
         let tx = CreditWindow::new(remote.capacity(), config.send_window)?;
-        let notifications = Notifications::new(&qp, receives, role, remote_control, token);
+        let io = RingIo::new(&qp, receives, role, remote_control, token);
         let shared = Shared::new(
             qp,
             grant,
@@ -199,7 +199,7 @@ impl CreditRingStream {
         };
         let driver = CreditRingDriver {
             shared,
-            notifications,
+            io,
             credit: None,
             advertised: 0,
             done: false,
@@ -294,27 +294,24 @@ impl CreditRingDriver {
 
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let shared = &self.shared;
-        ready!(
-            self.notifications
-                .poll_receives(shared, cx, |event, reposted| {
-                    match event {
-                        RecvEvent::RemoteWrite { .. } => shared.on_write(event, reposted)?,
-                        RecvEvent::Message { .. } => {
-                            let mut state = shared.state.lock().unwrap();
-                            let Some(tx) = &mut state.tx else {
-                                state.waiting_for_tx = true;
-                                return Ok(false);
-                            };
-                            tx.on_credit(event)?;
-                            drop(state);
-                            shared.writer.wake();
-                        }
-                    }
-                    Ok(true)
-                })
-        )?;
+        ready!(self.io.poll_receives(shared, cx, |event, reposted| {
+            match event {
+                RecvEvent::RemoteWrite { .. } => shared.on_write(event, reposted)?,
+                RecvEvent::Message { .. } => {
+                    let mut state = shared.state.lock().unwrap();
+                    let Some(tx) = &mut state.tx else {
+                        state.waiting_for_tx = true;
+                        return Ok(false);
+                    };
+                    tx.on_credit(event)?;
+                    drop(state);
+                    shared.writer.wake();
+                }
+            }
+            Ok(true)
+        }))?;
         match self.poll_sends(cx) {
-            Poll::Ready(Err(error)) => self.notifications.fail_send(&self.shared, cx, error),
+            Poll::Ready(Err(error)) => self.io.fail_send(&self.shared, cx, error),
             result => result,
         }
     }
@@ -328,7 +325,7 @@ impl CreditRingDriver {
             self.credit = None;
             result?;
         }
-        if self.notifications.peer_fin {
+        if self.io.peer_fin() {
             return Ok(());
         }
         let count = self.shared.state.lock().unwrap().rx.credits();
@@ -353,7 +350,7 @@ impl CreditRingDriver {
     fn poll_sends(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let writes_drained = self.shared.collect_writes(cx)?;
         self.return_credits(cx)?;
-        self.notifications
+        self.io
             .poll_shutdown(&self.shared, cx, writes_drained, self.credit.is_none())
     }
 }

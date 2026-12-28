@@ -19,6 +19,15 @@ token layout identifies the offset-only doorbell format. The
 [shutdown controls](stream-shutdown.md#ring-finish-barrier) add no work
 requests during ordinary data transfer.
 
+The shared module owns the connection state and coordinates retirement.
+Its [setup](../../../rdma-io/src/v3/stream/ring_io/setup.rs) preposts receives
+and exchanges tokens. The [send path](../../../rdma-io/src/v3/stream/ring_io/send.rs)
+serializes posting and collects local completions. The
+[receive path](../../../rdma-io/src/v3/stream/ring_io/receive.rs) drains the
+FIFO in order, including deferred reposts, and publishes feedback. The
+[shutdown barrier](../../../rdma-io/src/v3/stream/ring_io/shutdown.rs) tracks
+peer markers separately from local tickets and checks the final disconnect.
+
 Both streams use [ordered completion lanes](operation-ownership.md#ordered-completion-lanes)
 for WRITEs and notification RECVs. The send lane holds `send_pipeline`
 or `send_window` entries; the receive lane holds `D` notifications, not

@@ -12,7 +12,7 @@ use futures_io::{AsyncRead, AsyncWrite};
 use super::ring::{
     ReadFeedback, ReadWindow, ReceiveRing, RingProtocol, decode_read_token, encode_read_token,
 };
-use super::ring_io::{Notifications, Shared, exchange, prepost};
+use super::ring_io::{RingIo, Shared, exchange, prepost};
 use super::{StreamAbort, StreamRole, post_error};
 use crate::v3::{
     DriverHandle, Listener, PostError, PreparedQueuePair, QueueDepths, QueuePair, RdmaBuf,
@@ -131,7 +131,7 @@ pub struct ReadRingStream {
 #[must_use = "drive the read-ring connection alongside application I/O"]
 pub struct ReadRingDriver {
     shared: Arc<Shared<Sender>>,
-    notifications: Notifications,
+    io: RingIo,
     done: bool,
 }
 
@@ -219,7 +219,7 @@ impl ReadRingStream {
             read: None,
         };
         let send_ring = RegisteredBufRanges::new(qp.pd(), remote.capacity())?;
-        let notifications = Notifications::new(&qp, receives, role, remote_control, token);
+        let io = RingIo::new(&qp, receives, role, remote_control, token);
         let shared = Shared::new(
             qp,
             grant,
@@ -239,7 +239,7 @@ impl ReadRingStream {
             stream,
             ReadRingDriver {
                 shared,
-                notifications,
+                io,
                 done: false,
             },
         ))
@@ -330,15 +330,12 @@ impl ReadRingDriver {
 
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let shared = &self.shared;
-        ready!(
-            self.notifications
-                .poll_receives(shared, cx, |event, reposted| {
-                    shared.on_write(event, reposted)?;
-                    Ok(true)
-                })
-        )?;
+        ready!(self.io.poll_receives(shared, cx, |event, reposted| {
+            shared.on_write(event, reposted)?;
+            Ok(true)
+        }))?;
         match self.poll_sends(cx) {
-            Poll::Ready(Err(error)) => self.notifications.fail_send(&self.shared, cx, error),
+            Poll::Ready(Err(error)) => self.io.fail_send(&self.shared, cx, error),
             result => result,
         }
     }
@@ -347,7 +344,7 @@ impl ReadRingDriver {
         let shared = &self.shared;
         let writes_drained = shared.collect_writes(cx)?;
         let head_drained = self.poll_head(cx)?;
-        self.notifications
+        self.io
             .poll_shutdown(shared, cx, writes_drained && head_drained, true)
     }
 }
