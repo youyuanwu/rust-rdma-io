@@ -2,6 +2,7 @@
 
 [Protocol index and token layout](README.md#shared-ring-encoding) |
 [Stream](../../rdma-io/src/v3/stream/credit.rs) |
+[Driver](../../rdma-io/src/v3/stream/credit/driver.rs) |
 [Sender](../../rdma-io/src/v3/stream/ring/credit.rs) |
 [Peer tests](../../rdma-io-tests/tests/safe_api_tests/rings.rs)
 

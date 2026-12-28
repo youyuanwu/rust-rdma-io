@@ -1,9 +1,12 @@
 use super::*;
 use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
 use crate::v3::op::private::Direction;
+use crate::v3::stream::{CreditRingConfig, CreditRingStream, StreamRole};
 use crate::v3::{CloseReason, CompletionMode, RdmaDriver, RegisteredBuf, TokioReactor};
 use crate::wc::WorkCompletion;
 use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::task::Waker;
 use std::time::Duration;
 

@@ -627,7 +627,7 @@ returned EOF only with FIN. The RDMA driver still reported quarantine.
 
 ### Implemented streams
 
-The [read-ring barrier tests](../../../rdma-io/src/v3/stream/read/tests.rs)
+The [read-ring barrier tests](../../../rdma-io/src/v3/stream/read/driver/tests.rs)
 separate publication, CQ dispatch and ticket collection. The acceptor's
 word stays zero until it collects its FIN. With READY published, the
 connector stays open both while the READ is outstanding and after its CQE

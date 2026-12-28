@@ -317,7 +317,8 @@ relative to the previous defaults.
 The [credit implementation](../../../rdma-io/src/v3/stream/credit.rs)
 uses one registered send lease per possible outstanding WRITE, including
 padding, and reserves one extra SQ slot for cumulative credits. The writer
-takes the ledger out of shared state during a post. Progress defers a racing
+takes the ledger out of shared state during a post. The
+[credit driver](../../../rdma-io/src/v3/stream/credit/driver.rs) defers a racing
 credit until the writer restores it and wakes progress. Ticket storage and
 notification queues are bounded at setup. Only one credit SEND is outstanding;
 on its completion progress compares the last posted count with the latest
@@ -336,7 +337,8 @@ to finish first can stall even with free bytes in both rings.
   records failures and wakes writers and flush waiters.
 - Progress owns notification reposts, credit SENDs and control completions.
   The [read-ring writer](../../../rdma-io/src/v3/stream/read.rs) posts a
-  required head READ immediately. Progress retries transient contention
+  required head READ immediately. The
+  [read driver](../../../rdma-io/src/v3/stream/read/driver.rs) retries transient contention
   and applies samples only after the writer restores the ledger. A fatal
   proactive READ posting error cannot undo a successful data WRITE. Return
   the accepted byte count, abort the connection and report failure through

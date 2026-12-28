@@ -13,16 +13,15 @@ use super::ring::{
     CreditWindow, ReceiveRing, RingProtocol, decode_credit_token, encode_credit_token,
 };
 use super::ring_io::{RingIo, Shared, exchange, prepost};
-use super::{StreamAbort, StreamRole, post_error};
+use super::{StreamAbort, StreamRole};
 use crate::v3::{
-    DriverHandle, Listener, PoolConfig, PostError, PreparedQueuePair, QueueDepths, RdmaBuf,
-    RecvEvent, RegisteredBufPool, RegisteredWords, RemoteRegion, SharedRegisteredMemory, Submitted,
-    op,
+    DriverHandle, Listener, PoolConfig, PreparedQueuePair, QueueDepths, RdmaBuf, RegisteredBufPool,
+    RegisteredWords, RemoteRegion, SharedRegisteredMemory,
 };
 use crate::{Error, Result};
 
-#[cfg(all(test, feature = "tokio"))]
-mod tests;
+mod driver;
+pub use driver::CreditRingDriver;
 
 /// The two windows count records (including padding), not bytes. Each
 /// send window must match the other endpoint's receive window out of band.
@@ -89,18 +88,6 @@ pub struct CreditRingStream {
     remote: RemoteRegion,
     pool: RegisteredBufPool,
     max_message_size: usize,
-}
-
-/// Drives credit-ring I/O and shutdown through local retirement. Poll from
-/// establishment, even while the application is idle. Dropping this future
-/// before completion aborts the connection.
-#[must_use = "drive the credit-ring connection alongside application I/O"]
-pub struct CreditRingDriver {
-    shared: Arc<Shared<CreditWindow>>,
-    io: RingIo,
-    credit: Option<Submitted<op::Send<()>>>,
-    advertised: u32,
-    done: bool,
 }
 
 impl CreditRingStream {
@@ -197,14 +184,7 @@ impl CreditRingStream {
             pool,
             max_message_size: config.max_message_size,
         };
-        let driver = CreditRingDriver {
-            shared,
-            io,
-            credit: None,
-            advertised: 0,
-            done: false,
-        };
-        Ok((stream, driver))
+        Ok((stream, CreditRingDriver::new(shared, io)))
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
@@ -282,94 +262,6 @@ impl AsyncWrite for CreditRingStream {
 impl Drop for CreditRingStream {
     fn drop(&mut self) {
         self.shared.life.release();
-    }
-}
-
-impl CreditRingDriver {
-    /// Observe when the application drops the stream, not when it closes
-    /// writes. The detached wait retains neither the driver nor the QP.
-    pub fn released(&self) -> impl Future<Output = std::time::Instant> + Send + 'static + use<> {
-        self.shared.life.released()
-    }
-
-    fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let shared = &self.shared;
-        ready!(self.io.poll_receives(shared, cx, |event, reposted| {
-            match event {
-                RecvEvent::RemoteWrite { .. } => shared.on_write(event, reposted)?,
-                RecvEvent::Message { .. } => {
-                    let mut state = shared.state.lock().unwrap();
-                    let Some(tx) = &mut state.tx else {
-                        state.waiting_for_tx = true;
-                        return Ok(false);
-                    };
-                    tx.on_credit(event)?;
-                    drop(state);
-                    shared.writer.wake();
-                }
-            }
-            Ok(true)
-        }))?;
-        match self.poll_sends(cx) {
-            Poll::Ready(Err(error)) => self.io.fail_send(&self.shared, cx, error),
-            result => result,
-        }
-    }
-
-    fn return_credits(&mut self, cx: &mut Context<'_>) -> Result<()> {
-        let qp = &self.shared.qp;
-        if let Some(ticket) = &mut self.credit {
-            let Poll::Ready((result, ())) = Pin::new(ticket).poll(cx) else {
-                return Ok(());
-            };
-            self.credit = None;
-            result?;
-        }
-        if self.io.peer_fin() {
-            return Ok(());
-        }
-        let count = self.shared.state.lock().unwrap().rx.credits();
-        if count != self.advertised && !qp.is_closing() {
-            match qp.try_submit(op::Send::with_imm((), count)) {
-                Ok(ticket) => {
-                    self.credit = Some(ticket);
-                    self.advertised = count;
-                }
-                Err(PostError::Rejected(Error::WouldBlock, _)) => {}
-                Err(PostError::Rejected(Error::ConnectionFault(_), _)) if qp.is_closing() => {
-                    return Ok(());
-                }
-                Err(error) => return Err(post_error(error)),
-            }
-            // Arm the new ticket or retry transient registry contention.
-            cx.waker().wake_by_ref();
-        }
-        Ok(())
-    }
-
-    fn poll_sends(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let writes_drained = self.shared.collect_writes(cx)?;
-        self.return_credits(cx)?;
-        self.io
-            .poll_shutdown(&self.shared, cx, writes_drained, self.credit.is_none())
-    }
-}
-
-impl Future for CreditRingDriver {
-    type Output = Result<()>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let result = ready!(self.turn(cx));
-        self.done = true;
-        Poll::Ready(self.shared.complete(result))
-    }
-}
-
-impl Drop for CreditRingDriver {
-    fn drop(&mut self) {
-        if !self.done {
-            self.shared.abort();
-        }
     }
 }
 
