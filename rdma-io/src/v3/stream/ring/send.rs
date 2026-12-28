@@ -135,10 +135,13 @@ impl CreditWindow {
     }
 }
 
-/// Read-ring sender. Only the consumed head is read, never the payload.
+/// Read-ring sender. The byte head and notification reposts advance independently.
 pub struct ReadWindow {
     ledger: Ledger,
     pipeline: usize,
+    peer_window: u32,
+    sent: u32,
+    seen_reposted: u32,
     threshold: usize,
     refresh: bool,
     reading: bool,
@@ -146,19 +149,32 @@ pub struct ReadWindow {
 
 impl ReadWindow {
     /// Reserve a one-byte gap plus `threshold` bytes. The pipeline must
-    /// accommodate a padding WR, a data WR and a proactive READ.
-    pub fn new(capacity: usize, pipeline: usize, threshold: usize) -> Result<Self> {
+    /// accommodate a padding WR, a data WR and a proactive READ. The peer
+    /// advertises its notification window independently of this pipeline.
+    pub fn new(
+        capacity: usize,
+        pipeline: usize,
+        threshold: usize,
+        peer_window: u16,
+    ) -> Result<Self> {
         check_capacity(capacity, 1)?;
-        if pipeline < 3 || threshold >= capacity - 1 {
+        if pipeline < 3 || peer_window < 3 || threshold >= capacity - 1 {
             return Err(Error::InvalidArg("invalid read-ring limits".into()));
         }
         Ok(Self {
-            ledger: Ledger::new(capacity, capacity - 1 - threshold),
+            ledger: Ledger::new(capacity, pipeline.min(capacity - 1 - threshold)),
             pipeline,
+            peer_window: peer_window.into(),
+            sent: 0,
+            seen_reposted: 0,
             threshold,
             refresh: false,
             reading: false,
         })
+    }
+
+    fn available(&self) -> u32 {
+        self.peer_window - self.sent.wrapping_sub(self.seen_reposted)
     }
 
     /// `writes_in_flight` counts locally outstanding data and padding WRs.
@@ -168,7 +184,7 @@ impl ReadWindow {
         &mut self,
         requested: usize,
         writes_in_flight: usize,
-        post: impl FnMut(RingWrite) -> Result<()>,
+        mut post: impl FnMut(RingWrite) -> Result<()>,
     ) -> Result<usize> {
         if requested == 0 {
             return Ok(0);
@@ -179,14 +195,23 @@ impl ReadWindow {
         let padding = if len > suffix { suffix } else { 0 };
         // A larger wrapped prefix could never fit, even after a full drain.
         let len = len.min(limit - padding);
+        // Local completions do not prove that the peer reposted its receives.
+        let notifications = 1 + u32::from(padding != 0);
         if writes_in_flight.saturating_add(usize::from(self.reading)) > self.pipeline - 3
+            || notifications > self.available()
             || padding + len > limit - self.ledger.used
         {
             self.refresh = !self.reading;
             return Err(Error::WouldBlock);
         }
-        self.ledger.post(len, padding, post)?;
-        if !self.reading && limit - self.ledger.used < 2 * len {
+        self.ledger.post(len, padding, |wr| {
+            post(wr)?;
+            self.sent = self.sent.wrapping_add(1);
+            Ok(())
+        })?;
+        if !self.reading
+            && (self.available() <= self.peer_window / 4 || limit - self.ledger.used < 2 * len)
+        {
             self.refresh = true;
         }
         Ok(len)
@@ -197,7 +222,7 @@ impl ReadWindow {
         self.refresh && !self.reading
     }
 
-    /// Record a successfully posted four-byte READ. A rejected post must
+    /// Record a successfully posted eight-byte READ. A rejected post must
     /// leave the request pending for retry.
     pub fn head_read_posted(&mut self) -> Result<()> {
         if !self.needs_head_read() {
@@ -208,13 +233,16 @@ impl ReadWindow {
         Ok(())
     }
 
-    /// Apply a completed native-endian head sample. Wake the writer even
-    /// for an unchanged head so it can retry at READ-completion cadence.
-    pub fn on_head(&mut self, bytes: [u8; 4]) -> Result<()> {
+    /// Validate both words before applying either. Wake the writer even
+    /// for an unchanged sample so it can retry at READ-completion cadence.
+    pub fn on_feedback(&mut self, head: u32, reposted: u32) -> Result<()> {
         if !self.reading {
             return Err(Error::InvalidArg("no head READ outstanding".into()));
         }
-        let head = u32::from_ne_bytes(bytes) as usize;
+        if reposted.wrapping_sub(self.seen_reposted) > self.sent.wrapping_sub(self.seen_reposted) {
+            return Err(Error::ConnectionFault("invalid read-ring repost count"));
+        }
+        let head = head as usize;
         let ring = &mut self.ledger;
         if head >= ring.capacity {
             return Err(Error::ConnectionFault("head outside read ring"));
@@ -235,6 +263,7 @@ impl ReadWindow {
             ));
         }
         ring.release(count);
+        self.seen_reposted = reposted;
         self.reading = false;
         Ok(())
     }
@@ -243,6 +272,23 @@ impl ReadWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repost_rollover_and_invalid_samples_preserve_both_budgets() {
+        let mut tx = ReadWindow::new(32, 8, 0, 3).unwrap();
+        tx.sent = u32::MAX - 1;
+        tx.seen_reposted = tx.sent;
+        for _ in 0..3 {
+            tx.try_write(2, 0, |_| Ok(())).unwrap();
+        }
+        tx.head_read_posted().unwrap();
+        assert!(tx.on_feedback(6, 2).is_err());
+        assert!(tx.on_feedback(6, u32::MAX - 2).is_err());
+        assert!(tx.on_feedback(1, 1).is_err());
+        assert_eq!((tx.available(), tx.ledger.used), (0, 6));
+        tx.on_feedback(0, 1).unwrap();
+        assert_eq!((tx.available(), tx.ledger.used), (3, 6));
+    }
 
     #[test]
     fn cumulative_credits_wrap_without_returning_a_live_record() {

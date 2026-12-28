@@ -280,6 +280,9 @@ impl<T> Shared<T> {
         let id = state.rx.on_write(event)?;
         if reposted {
             state.rx.reposted(id)?;
+            if !self.credits {
+                self.control.store(1, state.rx.reposts())?;
+            }
         }
         if state.rx.credits() != before {
             self.publish_head(&state.rx);
@@ -665,7 +668,8 @@ impl Notifications {
 
     fn probe(&mut self, qp: &QueuePair, cx: &mut Context<'_>) -> Result<()> {
         let sample = self.token.take().expect("idle control slot").slice(..4);
-        match qp.try_submit(op::Read::new(sample, self.remote_control, 4)) {
+        let ready_offset = self.remote_control.capacity() - 4;
+        match qp.try_submit(op::Read::new(sample, self.remote_control, ready_offset)) {
             Ok(ticket) => self.shutdown = Shutdown::Probe(ticket),
             Err(PostError::Rejected(Error::WouldBlock, op)) => {
                 self.token = Some(op.into_inner().into_inner());
@@ -784,7 +788,9 @@ impl Notifications {
                 if state.status != Status::Active || qp.is_closing() {
                     return Poll::Ready(Err(Error::ConnectionFault("ring closed before READY")));
                 }
-                shared.control.store(1, u32::MAX)?;
+                shared
+                    .control
+                    .store(if shared.credits { 1 } else { 2 }, u32::MAX)?;
                 self.shutdown = Shutdown::Closing;
             }
         }

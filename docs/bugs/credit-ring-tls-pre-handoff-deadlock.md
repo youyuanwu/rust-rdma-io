@@ -67,9 +67,10 @@ either endpoint. Bounded, lossless read-ahead during blocked writes
 
 - **Credit-ring:** two credits avoided these particular stalls. Neither
   two credits nor a 128-byte buffer is a proven general bound.
-- **Read-ring:** this trace has not been reproduced. It has no record
-  credits, but a nearly full ring still requires peer consumption to
-  advance the head. This is not the [historical doorbell stall](../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
+- **Read-ring:** this trace has not been reproduced. The sender now
+  [bounds outstanding notifications](../design/rdma-io-v3/ring-streams.md#read-ring-fast-path)
+  independently of unread bytes. Reposting returns notifications, but byte
+  pressure still requires consumption. This is not the [historical doorbell stall](../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
 - **SEND/RECV:** this trace has not been reproduced. Exhausting posted
   receives can cause RNR retries on RXE or a connection error on SIW.
 

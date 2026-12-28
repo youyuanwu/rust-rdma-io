@@ -85,7 +85,8 @@ implementation or hardware test results. Each blocker applies to the layer named
   storage. Qualify hardware providers for coherence and DMA retirement.
   RXE writes from the kernel and does not exercise physical RNIC DMA.
 - [ ] Establish which providers and platforms guarantee coherent, untorn
-  four-byte head reads during CPU updates. The [read ring](ring-streams.md#head-publication-and-grant-release)
+  aligned words within eight-byte feedback reads during CPU updates.
+  The [read ring](ring-streams.md#head-publication-and-grant-release)
   assumes this property; a successful verbs query cannot establish it.
 
 ## Ordering and progress
