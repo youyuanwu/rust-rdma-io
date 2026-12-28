@@ -165,6 +165,7 @@ RUST_TEST_THREADS=1 cargo test -p rdma-io-tests -- --nocapture
 
 | Document | Description |
 |---|---|
+| [V3 stream wire protocols](docs/protocol/README.md) | [SEND/RECV](docs/protocol/send-recv.md), [credit ring (tag 5)](docs/protocol/credit-ring.md) and [read ring (tag 8)](docs/protocol/read-ring.md): wire examples, flow control and shutdown |
 | [Transport comparison](docs/design/rdma-transport-comparison.md) | Choose SEND/RECV, credit-ring, read-ring or experimental rsocket |
 | [rdma-io-v3](docs/design/rdma-io-v3/README.md) | Completion-based operations, drivers and byte streams |
 | [Ring streams](docs/design/rdma-io-v3/ring-streams.md) | Flow control, coalescing, copy-out and memory safety |
