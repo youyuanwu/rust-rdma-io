@@ -129,7 +129,7 @@ async fn ready_waits_for_acceptor_fin_collection_not_just_delivery() {
         }
         // Pause connector probes too: the diagnostic READ shares their credit.
         let sample = RegisteredBuf::register(client.shared.qp.pd(), vec![0; 4]).unwrap();
-        let (result, sample) = client.shared.qp.read(sample, control, 4).await;
+        let (result, sample) = client.shared.qp.read(sample, control, 8).await;
         result.unwrap();
         assert_eq!(sample.as_slice(), [0; 4]);
         assert!((&mut cp).now_or_never().is_none());
@@ -233,16 +233,15 @@ async fn panic_release_before_first_driver_poll_aborts_instead_of_sending_fin() 
 }
 
 #[test_log::test(tokio::test(flavor = "current_thread"))]
-async fn legacy_pipeline_fits_both_queue_directions() {
+async fn default_pipeline_fits_both_queue_directions() {
     run_modes(async |handle, listener| {
         let config = ReadRingConfig::default();
         let ((mut stream, progress), (mut peer, peer_progress)) = tokio::try_join!(
             ReadRingStream::connect(handle, listener.local_addr(), config),
             ReadRingStream::accept(listener, config),
         )
-        .expect("legacy 43-entry pipeline");
-        // Withhold collection. The three-WR admission guard allows 41
-        // single-byte WRITEs, then reserves the heartbeat instead.
+        .expect("default read-ring queues");
+        // The local three-WR guard blocks before notification low water.
         for i in 0..41u8 {
             assert!(matches!(stream.write(&[i]).now_or_never(), Some(Ok(1))));
         }

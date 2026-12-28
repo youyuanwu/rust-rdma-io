@@ -32,10 +32,10 @@ wire codecs and flow-control state. The Linux
 [credit-ring stream](transport-migration.md#credit-ring-stream) uses
 library-owned heap storage and caller-driven protocol progress.
 It requires immediate data and assumes [coherent external writes](ring-streams.md#receive-copy-boundary).
-Both rings publish a separate [eight-byte control region](transport-migration.md#wire-contract).
+Both rings publish a separate [control region](transport-migration.md#wire-contract).
 The credit-ring connector and both [read-ring](transport-migration.md#read-ring-stream)
 endpoints require outbound READ capacity. Only the read ring samples the
-head during data transfer and assumes untorn four-byte RDMA READs.
+head and repost count during data transfer and assumes untorn aligned words within an eight-byte READ.
 
 The experimental [rrsocket (Rust rsocket) stream](rrsocket.md) targets
 librdmacm interoperability over InfiniBand/RoCE. `RrsocketStream` supports

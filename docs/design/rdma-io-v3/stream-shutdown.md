@@ -30,7 +30,7 @@ reposts are still possible. Neither proves teardown succeeded.
 | Decision | Reason |
 |---|---|
 | SEND/RECV owns explicit receive tickets and uses messages only. | The stream can stop reposting itself. Keep iWARP and connections without RDMA READ usable. |
-| Both rings publish the same eight-byte control region at each endpoint. | A final SEND cannot attest to its own completion. The connector can READ the acceptor's finish word without causing another acceptor SEND. |
+| Both rings publish a separate control region ending in READY. | A final SEND cannot attest to its own completion. The connector can READ the acceptor's finish word without causing another acceptor SEND. |
 | Only the connector initiates graceful QP close. | The acceptor never disconnects while the connector's final operation is pending. Roles do not depend on who shuts down first. |
 
 The word complements FIN rather than replacing it. An RDMA READ does not
@@ -116,32 +116,29 @@ Markers neither consume ring bytes nor advance heads or credits.
 
 Each endpoint publishes two separate MRs on its connection's PD: the
 remote-write-only data ring and a remote-read-only control region. The
-control region is **not** carved out of ring capacity. Its two aligned,
+control region is **not** carved out of ring capacity. Its aligned,
 independently stored `u32` words start at zero:
 
 | Byte range | Read ring | Credit ring |
 |---|---|---|
 | `0..4` | Native-endian consumed head | Reserved; remains zero |
-| `4..8` | Finish state | Finish state |
+| `4..8` | Cumulative notification reposts | Finish state |
+| `8..12` | Finish state | Not present |
 
 Both roles use the same layout. Only the acceptor sets its finish word;
-the connector's stays zero. The read ring expands its existing head MR
-from four to eight bytes, not two registrations. Credit ring adds one MR
-per endpoint. This trades an unused connector word pair for identical
-setup, validation and finish offsets. Credit returns remain cumulative
+the connector's stays zero. Both rings use one control MR per endpoint.
+Credit returns remain cumulative
 `SEND_WITH_IMM`; credit ring never polls a head.
 
-**Publication.** The old read ring registered only one word. Reading
-offset four with that key would be out of bounds. Both rings now use
-[`RegisteredWords::register(prepared.pd(), &[0, 0])`](../../../rdma-io/src/v3/remote.rs)
+**Publication.** Both rings use
+[`RegisteredWords::register`](../../../rdma-io/src/v3/remote.rs)
 and, after establishment, `qp.publish_words(memory)?`. The receipt gives a
 read-only descriptor, checked per-word release stores and the existing
-export ID and reclamation contract. `control.store(1, u32::MAX)?` sets
-READY at byte offset four without changing the first word. Keep
+export ID and reclamation contract. Store `u32::MAX` in word 1 (credit)
+or 2 (read) without changing any other word. Keep
 the registration and backing allocation alive through retirement, including
 on cancellation or failed setup. Word indices and the meaning of READY
-belong to the streams, not the core. Never update both words by rewriting
-an eight-byte snapshot: a late head update must not clear READY.
+belong to the streams, not the core. A late head update must not clear READY.
 
 **Setup token.** Both rings use the same
 [32-byte layout](transport-migration.md#wire-contract). Credit
@@ -151,7 +148,7 @@ formats from the old grants; they are not a negotiation.
 
 | Bytes | Field |
 |---|---|
-| `0..4` | `05 00 00 00` for credit ring, `06 00 00 00` for read ring |
+| `0..4` | `05 00 00 00` for credit ring, `08 00` and `u16` receive window for read ring |
 | `4..12` | Data ring address |
 | `12..16` | Data ring capacity in bytes |
 | `16..20` | Data ring rkey |
@@ -161,7 +158,7 @@ formats from the old grants; they are not a negotiation.
 Prepost the 32-byte token receive first, then notification receives.
 Require a plain token SEND of exactly that length with the expected tag
 and zero reserved bytes. Preserve protocol-specific data capacity checks.
-Decode the control grant as `RemoteRegion::new(addr, rkey, 8, RemoteAccess::Read)`.
+Decode the read-only control grant as 8 bytes for credit ring or 12 for read ring.
 Check four-byte alignment, address overflow, distinct keys and disjoint
 data/control ranges. These checks cannot authenticate peer permissions or
 the actual MR extent. Reject invalid descriptors before issuing any READ.
@@ -203,8 +200,8 @@ flag. On one RC QP per stream:
   futures cannot create receive capacity.
 - **Read ring:** once sealed, stop initiating head refreshes, including
   retries for a cancelled writer. Synchronize with the borrowed sender
-  ledger and collect any accepted four-byte READ before FIN. Continue
-  publishing the local consumed head for the still-writing peer. Do not
+  ledger and collect any accepted eight-byte READ before FIN. Continue
+  publishing the local consumed head and repost count for the still-writing peer. Do not
   wait for its head to catch up. The [pipelining, proactive refresh and
   heartbeat](ring-streams.md#read-ring-fast-path) are unchanged while open.
 - **Credit ring:** A's FIN forbids more A-to-B data but A must still
@@ -307,7 +304,7 @@ Another ACK would just move this uncertainty to a different SEND.
 
 ### Ring finish barrier
 
-The connector reads **four bytes at offset 4** of the acceptor's
+The connector reads **four bytes at offset 4 (credit) or 8 (read)** of the acceptor's
 [control region](#ring-control-region). Both protocols reuse the completed
 setup token receive buffer for one-byte marker SENDs and then a four-byte
 registered slice for finish READs. These operations cannot overlap, so
@@ -356,7 +353,7 @@ observing READY on a conforming peer establishes that the peer **already
 collected** its last send completion. The connector collects the READ's own
 CQE before disconnect. The acceptor does not need to post an ACK or service
 a receive for it. Never poll this word during normal traffic. The read-ring
-fast path still reads only `0..4`, with one outstanding head READ at most.
+fast path reads only `0..8`, with one outstanding feedback READ at most.
 The local head can advance independently as buffered bytes are consumed,
 even after READY. Neither READ requires an atomic eight-byte snapshot.
 
@@ -406,7 +403,7 @@ Rearming the last buffer before local FIN lets the peer send DRAINED
 even if the application never reads again. If local FIN was already sent,
 the peer can race the refill; it still must not overrun an iWARP RQ.
 SEND/RECV has no negotiated
-data window and read-ring pipeline depth does not bound queued doorbells.
+data window. Read ring limits queued doorbells using the advertised window.
 Keep normal receive sizing, pacing and timely reposts; the extra slots do
 not guarantee progress against an arbitrary producer or a stalled reader.
 
@@ -725,7 +722,7 @@ Follow-up probes on the same baseline found:
    tags, invalid capacities, misaligned or overlapping grants, malformed
    markers and missing READ capability. Verify one-byte FIN in both roles.
    Advance the head across wrap before and after READY; check independent
-   four-byte reads at offsets 0 and 4 and an untouched credit-ring reserved
+   eight-byte feedback and four-byte READY reads and an untouched credit-ring reserved
    word. Test zero and mixed finish samples and a peer that never sets READY.
    Delay the acceptor's last SEND CQE after the connector receives the
    marker: the word must remain zero. Delay the successful READY READ CQE:

@@ -26,6 +26,7 @@ pub struct ReceiveRing {
     head: usize,
     used: usize,
     released: u64,
+    reposts: u32,
     records: VecDeque<Record>,
     next_read: usize,
     cursor: usize,
@@ -38,8 +39,8 @@ impl ReceiveRing {
         Ok(Self::new(capacity, capacity, window))
     }
 
-    /// The read ring leaves a one-byte gap. Doorbell depth limits the
-    /// posting pipeline, not the number of unread records.
+    /// The read ring leaves a one-byte gap. The sender enforces the agreed
+    /// notification budget; the receiver validates against byte capacity.
     pub fn read(capacity: usize) -> Result<Self> {
         check_capacity(capacity, 1)?;
         Ok(Self::new(capacity, capacity - 1, capacity - 1))
@@ -53,6 +54,7 @@ impl ReceiveRing {
             head: 0,
             used: 0,
             released: 0,
+            reposts: 0,
             records: VecDeque::with_capacity(window),
             next_read: 0,
             cursor: 0,
@@ -105,6 +107,7 @@ impl ReceiveRing {
                 .filter(|r| !r.reposted)
                 .ok_or_else(|| Error::InvalidArg("stale or duplicate ring repost".into()))?;
         record.reposted = true;
+        self.reposts = self.reposts.wrapping_add(1);
         self.release_prefix();
         Ok(())
     }
@@ -204,6 +207,11 @@ impl ReceiveRing {
     /// Cumulative released records modulo 2^32 for credit-ring SEND_WITH_IMM.
     pub fn credits(&self) -> u32 {
         self.released as u32
+    }
+
+    /// Successful notification replacements, independent of byte consumption.
+    pub fn reposts(&self) -> u32 {
+        self.reposts
     }
 
     /// Native-endian consumed byte offset for read-ring head publication.

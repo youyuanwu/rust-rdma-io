@@ -301,7 +301,7 @@ async fn safe_v3_ring_write_flush_preserves_queued_data_and_fin() {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
         macro_rules! exchange {
-            ($stream:ty, $encode:ident, $decode:ident) => {{
+            ($stream:ty, $encode:ident, $decode:ident, $words:literal $(, $window:literal)?) => {{
                 let raw = async {
                     let prepared = listener
                         .prepare_accept(QueueDepths::default())
@@ -314,15 +314,15 @@ async fn safe_v3_ring_write_flush_preserves_queued_data_and_fin() {
                     let peer = prepared.establish().await.unwrap();
                     let memory = SharedRegisteredMemory::register(peer.pd(), 1024).unwrap();
                     let ring = peer.publish_shared(memory).unwrap();
-                    let control = publish_control(&peer);
-                    let bytes = $encode(ring.descriptor(), control.descriptor()).unwrap();
+                    let control = peer.publish_words(RegisteredWords::register(peer.pd(), &[0; $words]).unwrap()).unwrap();
+                    let bytes = $encode(ring.descriptor(), control.descriptor() $(, $window)?).unwrap();
                     peer.send(RegisteredBuf::register(peer.pd(), bytes.to_vec()).unwrap())
                         .await
                         .0
                         .unwrap();
                     let (event, token) = token.await;
                     event.unwrap();
-                    let (remote, _) = $decode(token.as_slice()).unwrap();
+                    let remote = $decode(token.as_slice()).unwrap().0;
                     (peer, remote)
                 };
                 let (connected, (peer, remote)) =
@@ -346,8 +346,8 @@ async fn safe_v3_ring_write_flush_preserves_queued_data_and_fin() {
                 assert_eq!(bytes, b"last");
             }};
         }
-        exchange!(CreditRingStream, encode_credit_token, decode_credit_token);
-        exchange!(ReadRingStream, encode_read_token, decode_read_token);
+        exchange!(CreditRingStream, encode_credit_token, decode_credit_token, 2);
+        exchange!(ReadRingStream, encode_read_token, decode_read_token, 3, 3);
         handle.shutdown();
         progress.await.unwrap().unwrap();
     })
@@ -464,15 +464,22 @@ async fn safe_v3_read_ring_concurrent_writes_wrap_and_final_drain() {
         let sp = tokio::spawn(sp);
         let (mut cr, mut cw) = client.split();
         let (mut sr, mut sw) = server.split();
-        // More doorbells than either RQ, before either application reads.
         let outbound: Vec<_> = (0..=255u8).cycle().take(4097).collect();
         let inbound: Vec<_> = outbound.iter().rev().copied().collect();
-        tokio::try_join!(cw.write_all(&outbound[..77]), sw.write_all(&inbound[..77])).unwrap();
+        // Cross the advertised notification windows before either application reads.
+        let sent = (b.recv_pipeline + 1) * a.max_message_size;
+        let replied = (a.recv_pipeline + 1) * b.max_message_size;
+        tokio::try_join!(
+            cw.write_all(&outbound[..sent]),
+            sw.write_all(&inbound[..replied])
+        )
+        .unwrap();
+        tokio::try_join!(cw.flush(), sw.flush()).unwrap();
         let mut received = vec![0; outbound.len()];
         let mut echoed = vec![0; inbound.len()];
         tokio::try_join!(
-            cw.write_all(&outbound[77..]),
-            sw.write_all(&inbound[77..]),
+            cw.write_all(&outbound[sent..]),
+            sw.write_all(&inbound[replied..]),
             sr.read_exact(&mut received),
             cr.read_exact(&mut echoed),
         )
@@ -526,17 +533,20 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
             let grant = peer
                 .publish_shared(SharedRegisteredMemory::register(peer.pd(), 12).unwrap())
                 .unwrap();
-            let control = publish_control(&peer);
+            let control = peer
+                .publish_words(RegisteredWords::register(peer.pd(), &[0; 3]).unwrap())
+                .unwrap();
             assert!(control.reclaim().await.is_err());
             assert_eq!(peer.outstanding_exports(), 2);
-            let payload = encode_read_token(grant.descriptor(), control.descriptor()).unwrap();
+            let payload = encode_read_token(grant.descriptor(), control.descriptor(), 4).unwrap();
             peer.send(RegisteredBuf::register(peer.pd(), payload.to_vec()).unwrap())
                 .await
                 .0
                 .unwrap();
             let (event, token) = token.await;
             assert_eq!(event.unwrap(), RecvEvent::Message { len: 32, imm: None });
-            let (remote, remote_control) = decode_read_token(token.as_slice()).unwrap();
+            let (remote, remote_control, window) = decode_read_token(token.as_slice()).unwrap();
+            assert_eq!(usize::from(window), config.recv_pipeline);
             (peer, grant, control, remote, remote_control)
         };
         let (connected, (peer, grant, control, remote, remote_control)) =
@@ -572,10 +582,11 @@ async fn safe_v3_read_ring_raw_peer_and_head_publication() {
         peer.write_with_imm(data, remote, 0, 0).await.0.unwrap();
         stream.read_exact(&mut dst[..2]).await.unwrap();
         assert_eq!(read_control(&peer, remote_control, 0).await, 0);
+        assert_eq!(read_control(&peer, remote_control, 4).await, 1);
         stream.read_exact(&mut dst[2..5]).await.unwrap();
         assert_eq!(&dst[..5], b"reply");
         assert_eq!(read_control(&peer, remote_control, 0).await, 5);
-        assert_eq!(read_control(&peer, remote_control, 4).await, 0);
+        assert_eq!(read_control(&peer, remote_control, 8).await, 0);
 
         let pad = receive();
         let wrapped = receive();
@@ -822,7 +833,7 @@ async fn safe_v3_ring_caller_timeout_and_invalid_token() {
     run_v3_modes(require_v3_device!(ib), async |handle, progress| {
         let listener = listen_v3(&handle).await;
         let addr = connect_addr_for(Some(listener.local_addr()));
-        for (tag, reply) in [(5, false), (5, true), (6, false), (6, true)] {
+        for (tag, reply) in [(5, false), (5, true), (8, false), (8, true)] {
             let peer = async {
                 let prepared = listener
                     .prepare_accept(QueueDepths::default())
@@ -838,7 +849,7 @@ async fn safe_v3_ring_caller_timeout_and_invalid_token() {
                 );
                 assert_eq!(token.as_slice()[0], tag);
                 if reply {
-                    token.as_mut_slice()[0] = tag - 2;
+                    token.as_mut_slice()[..4].copy_from_slice(&[tag - 2, 0, 0, 0]);
                     peer.send(token).await.0.unwrap();
                 }
                 peer.closed().await;
@@ -896,7 +907,7 @@ async fn safe_v3_ring_progress_drop_and_setup_limits() {
         let read = ReadRingConfig::default();
         for invalid in [
             ReadRingConfig {
-                recv_pipeline: usize::MAX,
+                recv_pipeline: usize::from(u16::MAX) + 1,
                 ..read
             },
             ReadRingConfig {

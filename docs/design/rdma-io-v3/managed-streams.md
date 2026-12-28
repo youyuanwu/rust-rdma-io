@@ -206,7 +206,7 @@ the [send-path probes](#send-collection-cost) do not justify another
 collector or a larger default pool.
 
 Keep the [read-ring fast path](ring-streams.md#read-ring-fast-path):
-pipelined WRITE_WITH_IMM, one overlapping four-byte head READ, proactive
+pipelined WRITE_WITH_IMM, one overlapping eight-byte feedback READ, proactive
 refresh and doorbell-blocked heartbeat. Submission can still initiate a
 refresh inline; the connection driver collects it and drives retries.
 

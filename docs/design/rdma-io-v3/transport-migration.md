@@ -150,16 +150,19 @@ connect/accept, caller timeout and shutdown pattern as the credit ring.
 Use `ReadRingConfig` and drive the returned `ReadRingDriver` separately
 from the RDMA driver and application reads. The default ring holds 131,072
 bytes, with a [4,096-byte outbound WRITE limit](ring-streams.md#read-ring-write-size),
-a one-byte gap and a 128-byte reserve. Match `send_pipeline` to the peer's
-`recv_pipeline` (default 43, minimum three). Pipeline depths are independent
+a one-byte gap and a 128-byte reserve. The local `send_pipeline` (default
+43) is independent of the advertised `recv_pipeline` (default 128, range
+3 to 65535). Pipeline depths are independent
 of the WRITE limit. Each connection [requests queue depths](execution.md#connection-management)
 of `send_pipeline + 1` and `recv_pipeline + 2` for the additional head READ,
 token RECV and FIN. Setup fails rather than silently shrinking the agreed
 pipeline. The threshold must leave at least one usable byte in the **peer's** ring.
 
-Data travels by pipelined WRITE_WITH_IMM. A four-byte RDMA READ refreshes
-the cached head on pressure or low space. No credit SENDs or payload READs
-are involved. In addition to the credit ring's platform requirements,
+Data travels by pipelined WRITE_WITH_IMM. Each data or padding record
+counts against the peer's advertised window until a feedback READ confirms
+a successful repost. The sender refreshes on pressure and proactively
+at one quarter of the window remaining or low byte space. No credit SENDs or payload
+READs are involved. In addition to the credit ring's platform requirements,
 this requires an outbound READ credit, matching native byte order and
 [coherent, untorn head samples](ring-streams.md#head-publication-and-grant-release).
 As in the original protocol, selecting this stream assumes the last
@@ -170,7 +173,7 @@ samples of the finish word at shutdown.
 
 Both peers must upgrade together. All three streams implement
 [directional shutdown](stream-shutdown.md). There is no
-version negotiation or fallback to the old credit (1, 3) or read (2, 4) formats.
+version negotiation or fallback to the old credit (1, 3) or read (2, 4, 6) formats.
 
 **Send/Recv** uses plain RC SENDs without a transport header or setup
 token. All nonempty messages before FIN are data, including `0x02`.
@@ -184,7 +187,7 @@ Multi-byte token fields are little-endian. Byte ranges are half-open.
 
 | Bytes | Field |
 |---|---|
-| `0..4` | Credit ring `05 00 00 00`; read ring `06 00 00 00` |
+| `0..4` | Credit ring `05 00 00 00`; read ring `08 00` followed by the `u16` receive window |
 | `4..12` | Ring address |
 | `12..16` | Ring capacity in bytes |
 | `16..20` | Ring rkey |
@@ -193,11 +196,12 @@ Multi-byte token fields are little-endian. Byte ranges are half-open.
 
 The remote-write ring and remote-read control region must have distinct
 keys and disjoint ranges. The control region is four-byte aligned and
-contains two native-endian `u32` words initialized to zero. The first
-is the consumed head on read ring and reserved on credit ring. The second
-is the finish word. Only the acceptor changes it, to `u32::MAX` after
+contains zero-initialized native-endian `u32` words. Credit ring has a
+reserved word and a finish word. Read ring has the consumed byte head,
+cumulative repost count and finish word. Only the acceptor changes the
+finish word, to `u32::MAX` after
 the [ring finish barrier](stream-shutdown.md#ring-finish-barrier) prerequisites.
-The connector must successfully READ that value at offset four before
+The connector must READ that value at offset four (credit) or eight (read) before
 requesting disconnect. No finish READ runs during data transfer.
 
 Both rings use one-byte plain SENDs for FIN (`0x01`). Credit ring additionally
@@ -214,9 +218,9 @@ message. The next data starts at offset zero.
 - **Credit ring:** each data or padding write consumes one credit. Return
   credits with a payload-free `SEND_WITH_IMM` carrying the cumulative count
   of released slots modulo 2^32, not a delta.
-- **Read ring:** publish the receive head as a native-endian `u32` byte
-  offset at the advertised control address. The sender refreshes it with a
-  four-byte RDMA READ, not a credit message. Keep payloads on the pipelined
+- **Read ring:** publish the head on whole-record consumption and the
+  count modulo 2^32 on successful replacement of each data or padding receive.
+  Sample both with one eight-byte RDMA READ. Keep payloads on the pipelined
   WRITE_WITH_IMM path. The receiver does not pull payloads with RDMA READ.
 
 ## Build directly on v3

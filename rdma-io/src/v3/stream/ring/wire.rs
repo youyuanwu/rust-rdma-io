@@ -18,14 +18,18 @@ pub(super) fn check_credit_window(capacity: usize, window: usize) -> Result<()> 
 
 pub const TOKEN_SIZE: usize = 32;
 const CREDIT_TAG: u8 = 5;
-const READ_TAG: u8 = 6;
+const READ_TAG: u8 = 8;
+
+fn control_size(tag: u8) -> usize {
+    if tag == READ_TAG { 12 } else { 8 }
+}
 
 fn check_grants(tag: u8, ring: RemoteRegion, control: RemoteRegion) -> Result<()> {
     check_capacity(ring.capacity(), usize::from(tag == READ_TAG))?;
     if ring.access() != RemoteAccess::Write {
         return Err(Error::InvalidArg("expected a write-only ring grant".into()));
     }
-    if control.capacity() != 8
+    if control.capacity() != control_size(tag)
         || control.access() != RemoteAccess::Read
         || !control.addr().is_multiple_of(4)
         || control.rkey() == ring.rkey()
@@ -33,7 +37,7 @@ fn check_grants(tag: u8, ring: RemoteRegion, control: RemoteRegion) -> Result<()
             && ring.addr() < control.addr() + control.capacity() as u64)
     {
         return Err(Error::InvalidArg(
-            "expected a separate aligned eight-byte read-only control region".into(),
+            "invalid separate read-only ring control region".into(),
         ));
     }
     Ok(())
@@ -49,14 +53,28 @@ pub fn decode_credit_token(token: &[u8]) -> Result<(RemoteRegion, RemoteRegion)>
     decode_token(CREDIT_TAG, token)
 }
 
-/// Encode a read-ring setup SEND. The first control word is the consumed head.
-pub fn encode_read_token(ring: RemoteRegion, control: RemoteRegion) -> Result<[u8; TOKEN_SIZE]> {
-    encode_token(READ_TAG, ring, control)
+/// Advertise the local notification window, excluding the token and FIN.
+pub fn encode_read_token(
+    ring: RemoteRegion,
+    control: RemoteRegion,
+    window: u16,
+) -> Result<[u8; TOKEN_SIZE]> {
+    if window < 3 {
+        return Err(Error::InvalidArg("invalid read-ring window".into()));
+    }
+    let mut token = encode_token(READ_TAG, ring, control)?;
+    token[2..4].copy_from_slice(&window.to_le_bytes());
+    Ok(token)
 }
 
-/// Decode the read ring's payload and control descriptors, in that order.
-pub fn decode_read_token(token: &[u8]) -> Result<(RemoteRegion, RemoteRegion)> {
-    decode_token(READ_TAG, token)
+/// Decode the peer's payload and control descriptors and notification window.
+pub fn decode_read_token(token: &[u8]) -> Result<(RemoteRegion, RemoteRegion, u16)> {
+    let (ring, control) = decode_token(READ_TAG, token)?;
+    let window = u16::from_le_bytes(token[2..4].try_into().unwrap());
+    if window < 3 {
+        return Err(Error::ConnectionFault("invalid read-ring window"));
+    }
+    Ok((ring, control, window))
 }
 
 fn encode_token(tag: u8, ring: RemoteRegion, control: RemoteRegion) -> Result<[u8; TOKEN_SIZE]> {
@@ -72,7 +90,10 @@ fn encode_token(tag: u8, ring: RemoteRegion, control: RemoteRegion) -> Result<[u
 }
 
 fn decode_token(tag: u8, token: &[u8]) -> Result<(RemoteRegion, RemoteRegion)> {
-    if token.len() != TOKEN_SIZE || token[..4] != [tag, 0, 0, 0] {
+    if token.len() != TOKEN_SIZE
+        || token[..2] != [tag, 0]
+        || (tag == CREDIT_TAG && token[2..4] != [0, 0])
+    {
         return Err(Error::ConnectionFault("invalid ring token length or tag"));
     }
     let ring = RemoteRegion::new(
@@ -84,7 +105,7 @@ fn decode_token(tag: u8, token: &[u8]) -> Result<(RemoteRegion, RemoteRegion)> {
     let control = RemoteRegion::new(
         u64::from_le_bytes(token[20..28].try_into().unwrap()),
         u32::from_le_bytes(token[28..32].try_into().unwrap()),
-        8,
+        control_size(tag),
         RemoteAccess::Read,
     )?;
     check_grants(tag, ring, control)?;

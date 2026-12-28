@@ -6,8 +6,8 @@
 [read-ring](transport-migration.md#read-ring-stream) streams implemented on Linux.**
 The original streams were tested on RXE and MANA RoCE. Upgrade both
 peers for the [new setup tokens and doorbells](transport-migration.md#wire-contract).
-The read ring needs one additional guarantee: a coherent, untorn
-four-byte head read concurrent with a CPU update. Both streams use the
+The read ring needs one additional guarantee: coherent, untorn aligned
+words within an eight-byte READ concurrent with CPU updates. Both streams use the
 same [copy-out boundary](#receive-copy-boundary): remotely writable bytes
 are never borrowed as Rust payloads, even inside the library.
 
@@ -22,12 +22,12 @@ requests during ordinary data transfer.
 Both streams use [ordered completion lanes](operation-ownership.md#ordered-completion-lanes)
 for WRITEs and notification RECVs. The send lane holds `send_pipeline`
 or `send_window` entries; the receive lane holds `D` notifications, not
-the token. At defaults these are 43/44 for read-ring and 32/66 for
+the token. At defaults these are 43/129 for read-ring and 32/66 for
 credit-ring. These are result slots, not additional QP or CQ reservations.
 
 **The [read-ring fast path](#read-ring-fast-path) is fixed for performance.**
-The rewrite changes ownership and completion handling, not the transfer
-direction, flow-control algorithm or pipelining. Solve memory safety within
+Tag 8 adds independent notification accounting without changing transfer
+direction or pipelining. Solve memory safety within
 those constraints. If a backend cannot do so, reject it rather than switch
 to a different protocol.
 
@@ -76,8 +76,8 @@ The third is a memory-safety obligation even if both queues are empty.
    including iWARP. Reserve at least one send WR and operation slot for
    control traffic beyond the data pipeline. Collect setup tickets before
    spending those slots on data.
-3. Publish a dedicated remote-write ring and a separate eight-byte
-   remote-read control region initialized to zero. The QP registry retains
+3. Publish a dedicated remote-write ring and a separate remote-read control
+   region initialized to zero (credit: 8 bytes, read: 12). The QP registry retains
    both grants through retirement. Send exactly one 32-byte token in each
    direction. The caller [bounds setup](transport-migration.md#credit-ring-stream),
    including the wait for the peer token, with its runtime's timeout.
@@ -90,19 +90,16 @@ The third is a memory-safety obligation even if both queues are empty.
    The read ring requires matching native byte order. Retain early
    notification results but do not interpret them before setup succeeds.
 
-Tokens advertise **bytes**, not a receive depth. For the first version use
-matching out-of-band limits per direction. For credit ring, `W_ab` is the
-maximum number of unreturned credits in use from A to B. For read ring,
-`M_ab` is the configured in-flight budget for the A-to-B write pipeline,
-not a count of messages awaiting a head update. Both endpoints must
-agree on these limits; never infer them from local queue sizes. Reject
-locally impossible settings. Incompatible peer configuration cannot in
-general be detected by these tokens.
+Credit ring requires matching out-of-band limits: `W_ab` is the maximum
+number of unreturned credits from A to B. For read ring, B advertises
+`W_ab` in its tag-8 token (default 128). A's local send pipeline `M_ab`
+(default 43) is independent. Reserve 44 send and 130 receive entries per
+default read ring, including the extra READ, token and FIN.
 
 | Protocol | Notification receives needed at B, excluding token |
 |---|---|
 | Credit ring | `D_b >= W_ab + W_ba + 2` (FIN and DRAINED) |
-| Read ring | `D_b >= M_ab + 1` (FIN) |
+| Read ring | `D_b >= W_ab + 1` (FIN) |
 
 Apply the same rule with A and B exchanged. `1 + D` must fit the local
 receive queue and operation budget. The default 32 credits each way require
@@ -202,8 +199,8 @@ Retain the existing [write admission and heartbeat](https://github.com/youyuanwu
 [proactive refresh](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs#L1498) and
 [early doorbell repost](https://github.com/youyuanwu/rust-rdma-io/blob/9ef75ae971fb912b1fb0bf634df85c1bc03b1806/rdma-io/src/read_ring_transport.rs#L1680).
 The 32-byte token advertises the writable payload ring and separate
-read-only control region. The sender reads only the four-byte head at
-offset zero, never the second word or payloads during data transfer.
+read-only control region. One eight-byte READ samples the consumed head
+and successful repost count, never the finish word or payloads.
 
 1. Gather application bytes directly into the registered send ring. Use
    the cached peer head `H` and remote write tail `T` to compute
@@ -213,14 +210,19 @@ offset zero, never the second word or payloads during data transfer.
 2. Post a zero-length WRITE_WITH_IMM for padding when needed, then a
    WRITE_WITH_IMM for the data. Pipeline writes while cached space and
    queue budgets permit, **including while a head READ is outstanding**.
-   Local completions free send-ring space, not peer bytes.
+   Local completions free send-ring space, not peer bytes or notifications.
+   Before posting either WRITE, require room for both records on wrap
+   (one otherwise) within `W_ab`. The extra FIN receive is never budgeted
+   for data.
 3. Repost each doorbell on collection, independently of application reads.
-   Publish the native-endian four-byte head only across the contiguous
+   Increment the cumulative `u32` repost count only after a successful
+   data or padding replacement. Publish the head only across the contiguous
    consumed prefix, including released padding. Send no credit messages.
-4. Keep at most one four-byte head READ outstanding. Refresh on byte
-   pressure (including padding) and proactively after a write when
-   `remaining < 2 * data_len + min_free_threshold`. Do not introduce a
-   mandatory READ round trip per write.
+4. Keep at most one eight-byte feedback READ outstanding. Refresh on byte or
+   notification pressure (including padding). After a write, refresh
+   proactively if at most one quarter of the notification budget remains
+   (32 slots by default) or `remaining < 2 * data_len + min_free_threshold`.
+   The writer can use the remaining budget while the READ is in flight.
 5. Preserve the doorbell guard: if outstanding writes including padding,
    plus any outstanding READ, plus the worst-case three WRs exceed `M_ab`,
    defer data and post a head READ if none is outstanding. Keep physical
@@ -230,8 +232,11 @@ offset zero, never the second word or payloads during data transfer.
 
 Validate the sampled head `h < C` and check `(h + C - H) % C` against
 the ordered record spans. Zero means no byte advance. A nonzero distance
-must end on a record boundary. Retire that prefix for byte accounting
-only. A head sample is **not** a notification credit. Check against the
+must end on a record boundary. Separately, the wrapping advance of the
+repost count must not exceed accepted WRITEs minus observed reposts
+modulo 2^32. Validate both before applying either: head returns only
+bytes, reposts return only notification slots. Unread spans can outnumber
+the slots, but each uses at least one ring byte. Check against the
 current posted records, not just those present when the READ was issued:
 later writes can overlap the refresh. Defer classification if the sample
 covers a provisional post. Never use an uncompleted READ destination.
@@ -240,7 +245,7 @@ covers a provisional post. Never use an uncompleted READ destination.
 
 `ReadRingConfig::max_message_size` defaults to 4,096 bytes. This is a
 per-WR limit, not an MTU. It lets one WRITE carry four coalesced 1 KiB
-echoes without changing the 128 KiB ring, 43-entry default pipelines or
+echoes without changing the 128 KiB ring, 43-entry default send pipeline or
 head refresh rules. Set it to 1,500 to reproduce the previous limit.
 
 On local RXE (2026-12-21, `bb43408`, [private librdmacm 66.0](../rsocket/README.md#connection-scaling-and-blocking-overhead)),
@@ -306,8 +311,9 @@ released prefix, including releases while the SEND was pending.
 Return a [connection driver](managed-streams.md) alongside each stream. The caller
 can multiplex these futures on one task; no implicit spawn, per-QP thread
 or second hardware CQ reader. Keep the existing v3 driver running separately.
-Polling only `read` and `write` is insufficient when both applications
-stop polling reads under write pressure.
+Drivers alone cannot free unread records. When both applications can fill
+their windows, poll reads concurrently with writes: waiting for both writes
+to finish first can stall even with free bytes in both rings.
 
 - The writer posts payloads and padding. Transfer **already submitted**
   keys to bounded protocol state, not unposted operations to a worker.
@@ -451,13 +457,14 @@ atomicity on other systems.
 
 ### Head publication and grant release
 
-**Head publication.** `RegisteredWords::register(prepared.pd(), &[0, 0])`
-registers the two aligned control words. After establishment,
+**Head publication.** `RegisteredWords::register(prepared.pd(), &[0, 0, 0])`
+registers three aligned read-ring control words. After establishment,
 `qp.publish_words(control)` grants remote READ only. A release store at
-word index zero leaves the second word untouched and orders local consumption
+word index zero leaves reposts and READY untouched and orders local consumption
 before the update but does not establish a portable atomicity contract
 with an RNIC. Like the original read ring, selecting this protocol assumes
-coherent, untorn native-endian reads. There is no verbs capability bit for
+coherent, untorn native-endian words. They need not be a simultaneous snapshot.
+There is no verbs capability bit for
 this. Prefix validation detects some bad samples, not a torn value that
 happens to equal a valid boundary. Such a sample could allow premature
 reuse and corrupt data. RXE tests do not qualify a hardware provider.

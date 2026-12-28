@@ -1,4 +1,4 @@
-//! Read ring. Only the consumed head is fetched by RDMA READ during data transfer.
+//! Read ring. One RDMA READ samples the consumed head and notification reposts.
 #![forbid(unsafe_code)]
 
 use std::io::{self, IoSlice};
@@ -22,10 +22,11 @@ use crate::{Error, Result};
 #[cfg(all(test, feature = "tokio"))]
 mod tests;
 
-/// Match each outbound pipeline to the peer's inbound pipeline out of band.
-/// The threshold reserves peer bytes in addition to the one-byte gap.
-/// Each pipeline defaults to 43 entries independently of WRITE size. Setup requests
-/// one extra send slot for a head READ and two receives for the token and FIN.
+/// The local send pipeline (43) and advertised receive window (128) are
+/// independent. Feedback starts at one quarter of the peer's window remaining.
+/// The byte threshold reserves space in addition to the one-byte gap.
+/// Setup requests one extra send slot for feedback and two extra receives
+/// for the token and FIN. Tag 8 requires upgraded peers on both ends.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadRingConfig {
     pub ring_capacity: usize,
@@ -34,6 +35,7 @@ pub struct ReadRingConfig {
     pub max_message_size: usize,
     pub min_free_threshold: usize,
     pub send_pipeline: usize,
+    /// Notification slots advertised to the peer (3 to 65535).
     pub recv_pipeline: usize,
 }
 
@@ -44,7 +46,7 @@ impl Default for ReadRingConfig {
             max_message_size: super::DEFAULT_RING_MAX_MESSAGE_SIZE,
             min_free_threshold: 128,
             send_pipeline: 43,
-            recv_pipeline: 43,
+            recv_pipeline: 128,
         }
     }
 }
@@ -54,7 +56,7 @@ impl ReadRingConfig {
         if !(1..=65535).contains(&self.max_message_size)
             || self.min_free_threshold >= super::ring::MAX_RING_CAPACITY - 1
             || !(3..i32::MAX as usize).contains(&self.send_pipeline)
-            || !(3..=i32::MAX as usize - 2).contains(&self.recv_pipeline)
+            || !(3..=u16::MAX as usize).contains(&self.recv_pipeline)
         {
             return Err(Error::InvalidArg("invalid read-ring configuration".into()));
         }
@@ -111,8 +113,8 @@ impl Sender {
 /// Check the connection driver's result under a caller-supplied deadline.
 ///
 /// Requires the Linux DMA assumptions of [`SharedRegisteredMemory`], matching
-/// native byte order and coherent, untorn aligned four-byte remote READs
-/// during CPU updates. Verbs does not advertise the last property. As in
+/// native byte order and coherent, untorn aligned words within an eight-byte
+/// remote READ during CPU updates. Verbs does not advertise this. As in
 /// the original protocol, a torn but plausible sample can corrupt the stream.
 pub struct ReadRingStream {
     shared: Arc<Shared<Sender>>,
@@ -184,8 +186,8 @@ impl ReadRingStream {
             ));
         }
         let memory = SharedRegisteredMemory::register(prepared.pd(), config.ring_capacity)?;
-        let control = RegisteredWords::register(prepared.pd(), &[0, 0])?;
-        let sample = RegisteredBuf::register(prepared.pd(), vec![0; 4])?;
+        let control = RegisteredWords::register(prepared.pd(), &[0, 0, 0])?;
+        let sample = RegisteredBuf::register(prepared.pd(), vec![0; 8])?;
         let (token, receives) = prepost(&prepared, config.recv_pipeline + 1)?;
         let qp = prepared.establish().await?;
         if qp.capabilities()?.read_capacity == 0 {
@@ -195,14 +197,19 @@ impl ReadRingStream {
         }
         let grant = qp.publish_shared(memory)?;
         let control = qp.publish_words(control)?;
-        let bytes = encode_read_token(grant.descriptor(), control.descriptor())?;
+        let bytes = encode_read_token(
+            grant.descriptor(),
+            control.descriptor(),
+            config.recv_pipeline as u16,
+        )?;
         let token = exchange(&qp, token, bytes).await?;
-        let (remote, remote_control) = decode_read_token(token.as_slice())?;
+        let (remote, remote_control, peer_window) = decode_read_token(token.as_slice())?;
         let tx = Sender {
             window: ReadWindow::new(
                 remote.capacity(),
                 config.send_pipeline,
                 config.min_free_threshold,
+                peer_window,
             )?,
             remote_control,
             sample: Some(sample),
@@ -292,8 +299,11 @@ impl ReadRingDriver {
             };
             tx.read = None;
             result?;
-            tx.window
-                .on_head(sample.as_slice().try_into().expect("four-byte READ"))?;
+            let (head, reposted) = sample.as_slice().split_at(4);
+            tx.window.on_feedback(
+                u32::from_ne_bytes(head.try_into().unwrap()),
+                u32::from_ne_bytes(reposted.try_into().unwrap()),
+            )?;
             tx.sample = Some(sample);
             drop(state);
             // Unchanged samples also drive heartbeat retries.
