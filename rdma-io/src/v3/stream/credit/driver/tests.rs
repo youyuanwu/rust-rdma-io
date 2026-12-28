@@ -1,9 +1,12 @@
 use super::*;
 use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
 use crate::v3::op::private::Direction;
+use crate::v3::stream::{CreditRingConfig, CreditRingStream, StreamRole};
 use crate::v3::{CloseReason, CompletionMode, RdmaDriver, RegisteredBuf, TokioReactor};
 use crate::wc::WorkCompletion;
 use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::task::Waker;
 use std::time::Duration;
 
@@ -41,7 +44,7 @@ async fn deferred_credit_cannot_hide_premature_drained() {
             assert!(stream.close().now_or_never().is_none());
             // Resume the turn just after a confirmed WouldBlock on the credit
             // repost, with DRAINED waiting behind it in the ordered RQ.
-            progress.notifications.defer_next_repost().await;
+            progress.io.defer_next_repost().await;
             assert!(
                 progress
                     .poll_sends(&mut Context::from_waker(Waker::noop()))

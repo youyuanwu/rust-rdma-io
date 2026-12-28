@@ -19,6 +19,15 @@ token layout identifies the offset-only doorbell format. The
 [shutdown controls](stream-shutdown.md#ring-finish-barrier) add no work
 requests during ordinary data transfer.
 
+The shared module owns the connection state and coordinates retirement.
+Its [setup](../../../rdma-io/src/v3/stream/ring_io/setup.rs) preposts receives
+and exchanges tokens. The [send path](../../../rdma-io/src/v3/stream/ring_io/send.rs)
+serializes posting and collects local completions. The
+[receive path](../../../rdma-io/src/v3/stream/ring_io/receive.rs) drains the
+FIFO in order, including deferred reposts, and publishes feedback. The
+[shutdown barrier](../../../rdma-io/src/v3/stream/ring_io/shutdown.rs) tracks
+peer markers separately from local tickets and checks the final disconnect.
+
 Both streams use [ordered completion lanes](operation-ownership.md#ordered-completion-lanes)
 for WRITEs and notification RECVs. The send lane holds `send_pipeline`
 or `send_window` entries; the receive lane holds `D` notifications, not
@@ -40,8 +49,14 @@ memory, poll CQs or implement a second submission queue.
 - The [wire codecs](../../../rdma-io/src/v3/stream/ring/wire.rs) check and
   encode the two setup tokens. Reject the wrong receive event type before
   decoding a token. Descriptors describe ranges, not trusted capabilities.
-- [CreditWindow and ReadWindow](../../../rdma-io/src/v3/stream/ring/send.rs)
-  serialize each write through an exclusive borrow and a synchronous
+- The [control layout](../../../rdma-io/src/v3/stream/ring/control.rs)
+  ties each tag to its control size, READY location and allowed markers.
+  The read ring's feedback sample excludes READY.
+- [CreditWindow](../../../rdma-io/src/v3/stream/ring/credit.rs) and
+  [ReadWindow](../../../rdma-io/src/v3/stream/ring/read.rs) share a
+  [byte ledger](../../../rdma-io/src/v3/stream/ring/ledger.rs) for ordered
+  spans and wrap. Only the read ring tracks notification debt separately.
+  Both serialize each write through an exclusive borrow and a synchronous
   posting callback. Pass the requested prefix after applying the configured
   maximum message size. Retain each accepted ticket, including padding.
   Deliver peer advances to the window only after the callback returns.
@@ -302,7 +317,8 @@ relative to the previous defaults.
 The [credit implementation](../../../rdma-io/src/v3/stream/credit.rs)
 uses one registered send lease per possible outstanding WRITE, including
 padding, and reserves one extra SQ slot for cumulative credits. The writer
-takes the ledger out of shared state during a post. Progress defers a racing
+takes the ledger out of shared state during a post. The
+[credit driver](../../../rdma-io/src/v3/stream/credit/driver.rs) defers a racing
 credit until the writer restores it and wakes progress. Ticket storage and
 notification queues are bounded at setup. Only one credit SEND is outstanding;
 on its completion progress compares the last posted count with the latest
@@ -321,7 +337,8 @@ to finish first can stall even with free bytes in both rings.
   records failures and wakes writers and flush waiters.
 - Progress owns notification reposts, credit SENDs and control completions.
   The [read-ring writer](../../../rdma-io/src/v3/stream/read.rs) posts a
-  required head READ immediately. Progress retries transient contention
+  required head READ immediately. The
+  [read driver](../../../rdma-io/src/v3/stream/read/driver.rs) retries transient contention
   and applies samples only after the writer restores the ledger. A fatal
   proactive READ posting error cannot undo a successful data WRITE. Return
   the accepted byte count, abort the connection and report failure through

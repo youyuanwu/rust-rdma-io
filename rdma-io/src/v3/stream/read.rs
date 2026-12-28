@@ -9,18 +9,20 @@ use std::task::{Context, Poll, ready};
 
 use futures_io::{AsyncRead, AsyncWrite};
 
-use super::ring::{ReadWindow, ReceiveRing, decode_read_token, encode_read_token};
-use super::ring_io::{Notifications, Shared, exchange, prepost};
-use super::{StreamAbort, StreamRole, post_error};
+use super::ring::{
+    ReadFeedback, ReadWindow, ReceiveRing, RingProtocol, decode_read_token, encode_read_token,
+};
+use super::ring_io::{RingIo, Shared, exchange, prepost};
+use super::{StreamAbort, StreamRole};
 use crate::v3::{
-    DriverHandle, Listener, PostError, PreparedQueuePair, QueueDepths, QueuePair, RdmaBuf,
-    RegisteredBuf, RegisteredBufRanges, RegisteredWords, RemoteRegion, SharedRegisteredMemory,
-    Submitted, op,
+    DriverHandle, Listener, PreparedQueuePair, QueueDepths, RdmaBuf, RegisteredBuf,
+    RegisteredBufRanges, RegisteredWords, RemoteRegion, SharedRegisteredMemory,
 };
 use crate::{Error, Result};
 
-#[cfg(all(test, feature = "tokio"))]
-mod tests;
+mod driver;
+pub use driver::ReadRingDriver;
+use driver::Sender;
 
 /// The local send pipeline (43) and advertised receive window (128) are
 /// independent. Feedback starts at one quarter of the peer's window remaining.
@@ -71,42 +73,6 @@ impl ReadRingConfig {
     }
 }
 
-struct Sender {
-    window: ReadWindow,
-    remote_control: RemoteRegion,
-    sample: Option<RegisteredBuf>,
-    read: Option<Submitted<op::Read<RegisteredBuf>>>,
-}
-
-impl Sender {
-    // Post immediately on pressure or low water. Progress retries transient
-    // admission contention even if the application cancels the blocked write.
-    fn refresh(&mut self, qp: &QueuePair) -> Result<()> {
-        if !self.window.needs_head_read() || qp.is_closing() {
-            return Ok(());
-        }
-        let sample = self
-            .sample
-            .take()
-            .ok_or(Error::ConnectionFault("missing head READ buffer"))?;
-        match qp.try_submit(op::Read::new(sample, self.remote_control, 0)) {
-            Ok(ticket) => {
-                self.read = Some(ticket);
-                self.window.head_read_posted()
-            }
-            Err(PostError::Rejected(Error::WouldBlock, op)) => {
-                self.sample = Some(op.into_inner());
-                Ok(())
-            }
-            Err(PostError::Rejected(Error::ConnectionFault(_), op)) if qp.is_closing() => {
-                self.sample = Some(op.into_inner());
-                Ok(())
-            }
-            Err(error) => Err(post_error(error)),
-        }
-    }
-}
-
 /// Full-duplex pipelined WRITE_WITH_IMM stream. Drive [`ReadRingDriver`]
 /// alongside application I/O and the core driver. Close ends writes only.
 /// Normal drop abandons unread bytes and requests graceful shutdown.
@@ -121,16 +87,6 @@ pub struct ReadRingStream {
     remote: RemoteRegion,
     send_ring: RegisteredBufRanges,
     max_message_size: usize,
-}
-
-/// Drives read-ring I/O and shutdown through local retirement. Poll from
-/// establishment, even while the application is idle. Dropping this future
-/// before completion aborts the connection.
-#[must_use = "drive the read-ring connection alongside application I/O"]
-pub struct ReadRingDriver {
-    shared: Arc<Shared<Sender>>,
-    notifications: Notifications,
-    done: bool,
 }
 
 impl ReadRingStream {
@@ -186,8 +142,9 @@ impl ReadRingStream {
             ));
         }
         let memory = SharedRegisteredMemory::register(prepared.pd(), config.ring_capacity)?;
-        let control = RegisteredWords::register(prepared.pd(), &[0, 0, 0])?;
-        let sample = RegisteredBuf::register(prepared.pd(), vec![0; 8])?;
+        let control =
+            RegisteredWords::register(prepared.pd(), &[0; RingProtocol::Read.control_words()])?;
+        let sample = RegisteredBuf::register(prepared.pd(), vec![0; ReadFeedback::SIZE])?;
         let (token, receives) = prepost(&prepared, config.recv_pipeline + 1)?;
         let qp = prepared.establish().await?;
         if qp.capabilities()?.read_capacity == 0 {
@@ -204,34 +161,31 @@ impl ReadRingStream {
         )?;
         let token = exchange(&qp, token, bytes).await?;
         let (remote, remote_control, peer_window) = decode_read_token(token.as_slice())?;
-        let tx = Sender {
-            window: ReadWindow::new(
-                remote.capacity(),
-                config.send_pipeline,
-                config.min_free_threshold,
-                peer_window,
-            )?,
-            remote_control,
-            sample: Some(sample),
-            read: None,
-        };
+        let window = ReadWindow::new(
+            remote.capacity(),
+            config.send_pipeline,
+            config.min_free_threshold,
+            peer_window,
+        )?;
+        let tx = Sender::new(window, remote_control, sample);
         let send_ring = RegisteredBufRanges::new(qp.pd(), remote.capacity())?;
-        let notifications = Notifications::new(&qp, receives, role, remote_control, token);
-        let shared = Shared::new(qp, grant, control, false, tx, rx, config.send_pipeline)?;
+        let io = RingIo::new(&qp, receives, role, remote_control, token);
+        let shared = Shared::new(
+            qp,
+            grant,
+            control,
+            RingProtocol::Read,
+            tx,
+            rx,
+            config.send_pipeline,
+        )?;
         let stream = Self {
             shared: shared.clone(),
             remote,
             send_ring,
             max_message_size: config.max_message_size,
         };
-        Ok((
-            stream,
-            ReadRingDriver {
-                shared,
-                notifications,
-                done: false,
-            },
-        ))
+        Ok((stream, ReadRingDriver::new(shared, io)))
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
@@ -275,90 +229,6 @@ impl ReadRingStream {
             }
         }
         shared.end_post(cx, tx, attempted, posted || refresh, result)
-    }
-}
-
-impl ReadRingDriver {
-    /// Observe when the application drops the stream, not when it closes
-    /// writes. The detached wait retains neither the driver nor the QP.
-    pub fn released(&self) -> impl Future<Output = std::time::Instant> + Send + 'static + use<> {
-        self.shared.life.released()
-    }
-
-    fn poll_head(&self, cx: &mut Context<'_>) -> Result<bool> {
-        let shared = &self.shared;
-        let mut state = shared.state.lock().unwrap();
-        let sealed = state.sealed;
-        let Some(tx) = &mut state.tx else {
-            state.waiting_for_tx = true;
-            return Ok(false);
-        };
-        if let Some(ticket) = &mut tx.read {
-            let Poll::Ready((result, sample)) = Pin::new(ticket).poll(cx) else {
-                return Ok(false);
-            };
-            tx.read = None;
-            result?;
-            let (head, reposted) = sample.as_slice().split_at(4);
-            tx.window.on_feedback(
-                u32::from_ne_bytes(head.try_into().unwrap()),
-                u32::from_ne_bytes(reposted.try_into().unwrap()),
-            )?;
-            tx.sample = Some(sample);
-            drop(state);
-            // Unchanged samples also drive heartbeat retries.
-            shared.writer.wake();
-        } else if !sealed && tx.window.needs_head_read() && !shared.qp.is_closing() {
-            let mut tx = state.tx.take().unwrap();
-            drop(state);
-            let result = tx.refresh(&shared.qp);
-            shared.state.lock().unwrap().tx = Some(tx);
-            result?;
-            cx.waker().wake_by_ref();
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
-    fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let shared = &self.shared;
-        ready!(
-            self.notifications
-                .poll_receives(shared, cx, |event, reposted| {
-                    shared.on_write(event, reposted)?;
-                    Ok(true)
-                })
-        )?;
-        match self.poll_sends(cx) {
-            Poll::Ready(Err(error)) => self.notifications.fail_send(&self.shared, cx, error),
-            result => result,
-        }
-    }
-
-    fn poll_sends(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let shared = &self.shared;
-        let writes_drained = shared.collect_writes(cx)?;
-        let head_drained = self.poll_head(cx)?;
-        self.notifications
-            .poll_shutdown(shared, cx, writes_drained && head_drained, true)
-    }
-}
-
-impl Future for ReadRingDriver {
-    type Output = Result<()>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let result = ready!(self.turn(cx));
-        self.done = true;
-        Poll::Ready(self.shared.complete(result))
-    }
-}
-
-impl Drop for ReadRingDriver {
-    fn drop(&mut self) {
-        if !self.done {
-            self.shared.abort();
-        }
     }
 }
 

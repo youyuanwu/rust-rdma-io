@@ -1,9 +1,11 @@
 use super::*;
 use crate::v3::driver::tests::{CM_REMOVAL, cm_fixture};
 use crate::v3::op::private::Direction;
-use crate::v3::{CompletionMode, RdmaDriver, TokioReactor};
+use crate::v3::stream::{ReadRingConfig, ReadRingStream, StreamRole, ring_io::exchange};
+use crate::v3::{CompletionMode, DriverHandle, Listener, RdmaDriver, TokioReactor};
 use crate::wc::WorkCompletion;
 use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 async fn run_modes(case: impl AsyncFn(&DriverHandle, &Listener)) {

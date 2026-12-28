@@ -47,7 +47,7 @@ to isolate shutdown and is not included in the table.
 ## Why one byte matters
 
 With 62 bytes remaining, the server reads the client's 39-byte GOAWAY and
-returns its credit. The [credit window](../../rdma-io/src/v3/stream/ring/send.rs)
+returns its credit. The [credit window](../../rdma-io/src/v3/stream/ring/credit.rs)
 can now fit only 23 bytes of the client's 24-byte TLS alert before wrap.
 The server spends its own credit on its 39-byte GOAWAY.
 
@@ -58,7 +58,7 @@ The server spends its own credit on its 39-byte GOAWAY.
 
 Both HTTP/2 connections are driving writes rather than reads. Reposting a
 doorbell does not release a [receive record](../../rdma-io/src/v3/stream/ring/receive.rs);
-the reader must consume it before [credit return](../../rdma-io/src/v3/stream/credit.rs).
+the reader must consume it before [credit return](../../rdma-io/src/v3/stream/credit/driver.rs).
 Free ring bytes alone are insufficient. Five forced wakeups did not move
 either endpoint. Bounded, lossless read-ahead during blocked writes
 (128 bytes per endpoint in the probe) allowed both sides to finish.

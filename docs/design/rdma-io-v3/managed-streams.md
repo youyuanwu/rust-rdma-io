@@ -4,8 +4,8 @@
 
 **Status: implemented for all three protocols.**
 [`SendRecvDriver`](../../../rdma-io/src/v3/stream/send_recv.rs),
-[`ReadRingDriver`](../../../rdma-io/src/v3/stream/read.rs) and
-[`CreditRingDriver`](../../../rdma-io/src/v3/stream/credit.rs) use the
+[`ReadRingDriver`](../../../rdma-io/src/v3/stream/read/driver.rs) and
+[`CreditRingDriver`](../../../rdma-io/src/v3/stream/credit/driver.rs) use the
 [lifecycle state](../../../rdma-io/src/v3/stream/lifecycle.rs) to drain
 released streams without copying payloads. SEND/RECV recycles registered
 buffers; rings advance their [receive ledger](../../../rdma-io/src/v3/stream/ring/receive.rs).
