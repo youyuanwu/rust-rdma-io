@@ -9,7 +9,9 @@ use std::task::{Context, Poll, ready};
 
 use futures_io::{AsyncRead, AsyncWrite};
 
-use super::ring::{CreditWindow, ReceiveRing, decode_credit_token, encode_credit_token};
+use super::ring::{
+    CreditWindow, ReceiveRing, RingProtocol, decode_credit_token, encode_credit_token,
+};
 use super::ring_io::{Notifications, Shared, exchange, prepost};
 use super::{StreamAbort, StreamRole, post_error};
 use crate::v3::{
@@ -158,7 +160,7 @@ impl CreditRingStream {
         }
         let pd = prepared.pd();
         let memory = SharedRegisteredMemory::register(pd, config.ring_capacity)?;
-        let control = RegisteredWords::register(pd, &[0, 0])?;
+        let control = RegisteredWords::register(pd, &[0; RingProtocol::Credit.control_words()])?;
         let pool = RegisteredBufPool::new(
             pd,
             PoolConfig {
@@ -180,7 +182,15 @@ impl CreditRingStream {
         let (remote, remote_control) = decode_credit_token(token.as_slice())?;
         let tx = CreditWindow::new(remote.capacity(), config.send_window)?;
         let notifications = Notifications::new(&qp, receives, role, remote_control, token);
-        let shared = Shared::new(qp, grant, control, true, tx, rx, config.send_window)?;
+        let shared = Shared::new(
+            qp,
+            grant,
+            control,
+            RingProtocol::Credit,
+            tx,
+            rx,
+            config.send_window,
+        )?;
         let stream = Self {
             shared: shared.clone(),
             remote,

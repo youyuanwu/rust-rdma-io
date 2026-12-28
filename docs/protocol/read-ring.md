@@ -2,7 +2,7 @@
 
 [Protocol index and token layout](README.md#shared-ring-encoding) |
 [Stream](../../rdma-io/src/v3/stream/read.rs) |
-[Sender](../../rdma-io/src/v3/stream/ring/send.rs) |
+[Sender](../../rdma-io/src/v3/stream/ring/read.rs) |
 [Receiver](../../rdma-io/src/v3/stream/ring/receive.rs) |
 [Peer tests](../../rdma-io-tests/tests/safe_api_tests/rings.rs)
 

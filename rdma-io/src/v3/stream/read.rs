@@ -9,7 +9,9 @@ use std::task::{Context, Poll, ready};
 
 use futures_io::{AsyncRead, AsyncWrite};
 
-use super::ring::{ReadWindow, ReceiveRing, decode_read_token, encode_read_token};
+use super::ring::{
+    ReadFeedback, ReadWindow, ReceiveRing, RingProtocol, decode_read_token, encode_read_token,
+};
 use super::ring_io::{Notifications, Shared, exchange, prepost};
 use super::{StreamAbort, StreamRole, post_error};
 use crate::v3::{
@@ -186,8 +188,9 @@ impl ReadRingStream {
             ));
         }
         let memory = SharedRegisteredMemory::register(prepared.pd(), config.ring_capacity)?;
-        let control = RegisteredWords::register(prepared.pd(), &[0, 0, 0])?;
-        let sample = RegisteredBuf::register(prepared.pd(), vec![0; 8])?;
+        let control =
+            RegisteredWords::register(prepared.pd(), &[0; RingProtocol::Read.control_words()])?;
+        let sample = RegisteredBuf::register(prepared.pd(), vec![0; ReadFeedback::SIZE])?;
         let (token, receives) = prepost(&prepared, config.recv_pipeline + 1)?;
         let qp = prepared.establish().await?;
         if qp.capabilities()?.read_capacity == 0 {
@@ -217,7 +220,15 @@ impl ReadRingStream {
         };
         let send_ring = RegisteredBufRanges::new(qp.pd(), remote.capacity())?;
         let notifications = Notifications::new(&qp, receives, role, remote_control, token);
-        let shared = Shared::new(qp, grant, control, false, tx, rx, config.send_pipeline)?;
+        let shared = Shared::new(
+            qp,
+            grant,
+            control,
+            RingProtocol::Read,
+            tx,
+            rx,
+            config.send_pipeline,
+        )?;
         let stream = Self {
             shared: shared.clone(),
             remote,
@@ -299,11 +310,8 @@ impl ReadRingDriver {
             };
             tx.read = None;
             result?;
-            let (head, reposted) = sample.as_slice().split_at(4);
-            tx.window.on_feedback(
-                u32::from_ne_bytes(head.try_into().unwrap()),
-                u32::from_ne_bytes(reposted.try_into().unwrap()),
-            )?;
+            let feedback = ReadFeedback::decode(sample.as_slice())?;
+            tx.window.on_feedback(feedback.head, feedback.reposted)?;
             tx.sample = Some(sample);
             drop(state);
             // Unchanged samples also drive heartbeat retries.

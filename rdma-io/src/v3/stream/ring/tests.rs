@@ -14,6 +14,40 @@ fn doorbell(offset: u32, len: usize) -> RecvEvent {
 }
 
 #[test]
+fn control_reads_select_feedback_and_ready_from_native_word_fixtures() {
+    let credit = [0u32, u32::MAX].map(u32::to_ne_bytes).concat();
+    let read = [0x10203u32, 0xffff_fffe, u32::MAX]
+        .map(u32::to_ne_bytes)
+        .concat();
+    for (protocol, bytes) in [(RingProtocol::Credit, credit), (RingProtocol::Read, read)] {
+        let (prefix, ready) = bytes.split_at(protocol.ready_offset());
+        assert_eq!(ready, [0xff; 4]);
+        if protocol == RingProtocol::Read {
+            let feedback = ReadFeedback::decode(prefix).unwrap();
+            assert_eq!((feedback.head, feedback.reposted), (0x10203, 0xffff_fffe));
+            assert!(ReadFeedback::decode(&bytes).is_err());
+        } else {
+            assert!(ReadFeedback::decode(prefix).is_err());
+        }
+    }
+}
+
+#[test]
+fn only_credit_rings_accept_drained() {
+    for protocol in [RingProtocol::Credit, RingProtocol::Read] {
+        assert!(matches!(protocol.decode_marker(&[1]), Ok(RingMarker::Fin)));
+        assert!(protocol.decode_marker(&[]).is_err());
+        assert!(protocol.decode_marker(&[1, 2]).is_err());
+        assert!(protocol.decode_marker(&[3]).is_err());
+    }
+    assert!(matches!(
+        RingProtocol::Credit.decode_marker(&[2]),
+        Ok(RingMarker::Drained)
+    ));
+    assert!(RingProtocol::Read.decode_marker(&[2]).is_err());
+}
+
+#[test]
 fn setup_tokens_match_independent_wire_fixtures() {
     let ring =
         RemoteRegion::new(0x0807060504030201, 0xddccbbaa, 131072, RemoteAccess::Write).unwrap();
@@ -447,6 +481,29 @@ fn rejects_malformed_or_overlapping_doorbells_before_copy() {
     assert!(rx.on_write(doorbell(5, 4)).is_err());
     assert!(rx.on_write(doorbell(5, 0)).is_err());
     assert!(rx.on_write(doorbell(5, 2)).is_ok());
+}
+
+#[test]
+fn pending_refresh_survives_a_write_but_only_a_posted_read_uses_pipeline_space() {
+    let mut tx = ReadWindow::new(64, 4, 0, 8).unwrap();
+    assert!(matches!(
+        tx.try_write(1, 2, |_| unreachable!()),
+        Err(Error::WouldBlock)
+    ));
+    // A rejected READ has no ticket. Another write can still use the slot.
+    assert!(tx.needs_head_read());
+    tx.try_write(1, 1, |_| Ok(())).unwrap();
+    assert!(tx.needs_head_read());
+    assert!(tx.on_feedback(1, 1).is_err());
+    tx.head_read_posted().unwrap();
+    assert!(matches!(
+        tx.try_write(1, 1, |_| unreachable!()),
+        Err(Error::WouldBlock)
+    ));
+    assert!(!tx.needs_head_read());
+    tx.on_feedback(0, 0).unwrap();
+    assert!(!tx.needs_head_read());
+    tx.try_write(1, 1, |_| Ok(())).unwrap();
 }
 
 #[test]

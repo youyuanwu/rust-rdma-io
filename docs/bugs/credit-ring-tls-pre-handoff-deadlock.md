@@ -47,7 +47,7 @@ to isolate shutdown and is not included in the table.
 ## Why one byte matters
 
 With 62 bytes remaining, the server reads the client's 39-byte GOAWAY and
-returns its credit. The [credit window](../../rdma-io/src/v3/stream/ring/send.rs)
+returns its credit. The [credit window](../../rdma-io/src/v3/stream/ring/credit.rs)
 can now fit only 23 bytes of the client's 24-byte TLS alert before wrap.
 The server spends its own credit on its 39-byte GOAWAY.
 

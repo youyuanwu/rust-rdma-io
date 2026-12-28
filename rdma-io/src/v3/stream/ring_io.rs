@@ -11,7 +11,9 @@ use futures::future::{BoxFuture, Either, select};
 use futures::task::AtomicWaker;
 
 use super::lifecycle::Lifecycle;
-use super::ring::{ReceiveRing, RingWrite, TOKEN_SIZE};
+use super::ring::{
+    READY, ReadFeedback, ReceiveRing, RingMarker, RingProtocol, RingWrite, TOKEN_SIZE,
+};
 use super::{StreamRole, flushed, post_error};
 use crate::v3::registry::{Lane, LaneKey};
 use crate::v3::{
@@ -117,7 +119,7 @@ pub(super) struct Shared<T> {
     write_lane: Lane<Write>,
     grant: SharedExport,
     control: ExportedWords,
-    credits: bool,
+    protocol: RingProtocol,
     pub state: Mutex<State<T>>,
     reader: AtomicWaker,
     pub writer: AtomicWaker,
@@ -135,7 +137,7 @@ impl<T> Shared<T> {
         qp: QueuePair,
         grant: SharedExport,
         control: ExportedWords,
-        credits: bool,
+        protocol: RingProtocol,
         tx: T,
         rx: ReceiveRing,
         depth: usize,
@@ -145,7 +147,7 @@ impl<T> Shared<T> {
             qp,
             grant,
             control,
-            credits,
+            protocol,
             state: Mutex::new(State {
                 tx: Some(tx),
                 waiting_for_tx: false,
@@ -267,9 +269,9 @@ impl<T> Shared<T> {
     // Serialize publication with consumption and reposting so a delayed
     // publisher cannot overwrite a newer head with an older sample.
     fn publish_head(&self, rx: &ReceiveRing) {
-        if !self.credits {
+        if self.protocol == RingProtocol::Read {
             self.control
-                .store(0, u32::from_ne_bytes(rx.head_bytes()))
+                .store(ReadFeedback::HEAD_WORD, u32::from_ne_bytes(rx.head_bytes()))
                 .expect("word registrations are nonempty");
         }
     }
@@ -280,8 +282,9 @@ impl<T> Shared<T> {
         let id = state.rx.on_write(event)?;
         if reposted {
             state.rx.reposted(id)?;
-            if !self.credits {
-                self.control.store(1, state.rx.reposts())?;
+            if self.protocol == RingProtocol::Read {
+                self.control
+                    .store(ReadFeedback::REPOST_WORD, state.rx.reposts())?;
             }
         }
         if state.rx.credits() != before {
@@ -314,7 +317,7 @@ impl<T> Shared<T> {
                 if state.rx.credits() != before {
                     self.publish_head(&state.rx);
                     drop(state);
-                    if self.credits {
+                    if self.protocol == RingProtocol::Credit {
                         self.life.progress.wake();
                     }
                 }
@@ -418,9 +421,6 @@ impl<T> Shared<T> {
         Ok(drained)
     }
 }
-
-const FIN: u8 = 1;
-const DRAINED: u8 = 2;
 
 enum Shutdown {
     Data,
@@ -584,21 +584,19 @@ impl Notifications {
                 }
                 (result?, slot)
             };
-            if self.peer_drained || (self.peer_fin && !shared.credits) {
+            if self.peer_drained || (self.peer_fin && shared.protocol == RingProtocol::Read) {
                 return Err(Error::ConnectionFault("message after final ring marker"));
             }
             match event {
                 RecvEvent::Message { imm: None, .. } => {
-                    match slot.as_slice() {
-                        [FIN] if !self.peer_fin => {
+                    match shared.protocol.decode_marker(slot.as_slice())? {
+                        RingMarker::Fin if !self.peer_fin => {
                             self.peer_fin = true;
                             shared.state.lock().unwrap().peer_fin = true;
                             shared.reader.wake();
                         }
-                        [DRAINED]
-                            if shared.credits
-                                && self.peer_fin
-                                && !matches!(self.shutdown, Shutdown::Data) =>
+                        RingMarker::Drained
+                            if self.peer_fin && !matches!(self.shutdown, Shutdown::Data) =>
                         {
                             self.peer_drained = true;
                         }
@@ -647,16 +645,20 @@ impl Notifications {
 
     // Reuse the completed token RECV for both marker SENDs and the four-byte
     // finish READ. These operations never overlap one another.
-    fn post_marker(&mut self, qp: &QueuePair, cx: &mut Context<'_>, marker: u8) -> Result<()> {
+    fn post_marker(
+        &mut self,
+        qp: &QueuePair,
+        cx: &mut Context<'_>,
+        marker: RingMarker,
+    ) -> Result<()> {
         let mut slot = self.token.take().expect("idle control slot");
-        slot.as_mut_slice()[0] = marker;
+        slot.as_mut_slice()[0] = marker as u8;
         slot.set_len(1)?;
         match qp.try_submit(op::Send::new(slot)) {
             Ok(ticket) => {
-                self.shutdown = if marker == FIN {
-                    Shutdown::Fin(ticket)
-                } else {
-                    Shutdown::Drained(ticket)
+                self.shutdown = match marker {
+                    RingMarker::Fin => Shutdown::Fin(ticket),
+                    RingMarker::Drained => Shutdown::Drained(ticket),
                 };
             }
             Err(PostError::Rejected(Error::WouldBlock, op)) => self.token = Some(op.into_inner()),
@@ -666,10 +668,13 @@ impl Notifications {
         Ok(())
     }
 
-    fn probe(&mut self, qp: &QueuePair, cx: &mut Context<'_>) -> Result<()> {
+    fn probe<T>(&mut self, shared: &Shared<T>, cx: &mut Context<'_>) -> Result<()> {
         let sample = self.token.take().expect("idle control slot").slice(..4);
-        let ready_offset = self.remote_control.capacity() - 4;
-        match qp.try_submit(op::Read::new(sample, self.remote_control, ready_offset)) {
+        let ready_offset = shared.protocol.ready_offset();
+        match shared
+            .qp
+            .try_submit(op::Read::new(sample, self.remote_control, ready_offset))
+        {
             Ok(ticket) => self.shutdown = Shutdown::Probe(ticket),
             Err(PostError::Rejected(Error::WouldBlock, op)) => {
                 self.token = Some(op.into_inner().into_inner());
@@ -718,7 +723,7 @@ impl Notifications {
                 // A deferred credit can hide an already-dispatched premature
                 // DRAINED. Check the FIFO behind it before accepting local FIN.
                 if can_send_fin && self.repost.is_none() && self.deferred.is_none() {
-                    self.post_marker(qp, cx, FIN)?;
+                    self.post_marker(qp, cx, RingMarker::Fin)?;
                 }
                 return Poll::Pending;
             }
@@ -742,14 +747,14 @@ impl Notifications {
                 match u32::from_ne_bytes(sample.as_slice().try_into().expect("four-byte READ")) {
                     0 => {
                         self.token = Some(sample.into_inner());
-                        self.shutdown = if shared.credits {
+                        self.shutdown = if shared.protocol == RingProtocol::Credit {
                             Shutdown::DrainedSent
                         } else {
                             Shutdown::FinSent
                         };
                         cx.waker().wake_by_ref();
                     }
-                    u32::MAX => {
+                    READY => {
                         if qp.is_closing() {
                             return Poll::Ready(Err(Error::ConnectionFault(
                                 "disconnect before READY",
@@ -772,9 +777,9 @@ impl Notifications {
         if !self.peer_fin || !credits_drained || self.deferred.is_some() {
             return Poll::Pending;
         }
-        if shared.credits {
+        if shared.protocol == RingProtocol::Credit {
             if matches!(self.shutdown, Shutdown::FinSent) {
-                self.post_marker(qp, cx, DRAINED)?;
+                self.post_marker(qp, cx, RingMarker::Drained)?;
                 return Poll::Pending;
             }
             if !self.peer_drained {
@@ -782,15 +787,13 @@ impl Notifications {
             }
         }
         match self.role {
-            StreamRole::Connector => self.probe(qp, cx)?,
+            StreamRole::Connector => self.probe(shared, cx)?,
             StreamRole::Acceptor => {
                 let state = shared.state.lock().unwrap();
                 if state.status != Status::Active || qp.is_closing() {
                     return Poll::Ready(Err(Error::ConnectionFault("ring closed before READY")));
                 }
-                shared
-                    .control
-                    .store(if shared.credits { 1 } else { 2 }, u32::MAX)?;
+                shared.control.store(shared.protocol.ready_word(), READY)?;
                 self.shutdown = Shutdown::Closing;
             }
         }

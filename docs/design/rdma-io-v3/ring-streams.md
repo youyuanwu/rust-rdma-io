@@ -40,8 +40,14 @@ memory, poll CQs or implement a second submission queue.
 - The [wire codecs](../../../rdma-io/src/v3/stream/ring/wire.rs) check and
   encode the two setup tokens. Reject the wrong receive event type before
   decoding a token. Descriptors describe ranges, not trusted capabilities.
-- [CreditWindow and ReadWindow](../../../rdma-io/src/v3/stream/ring/send.rs)
-  serialize each write through an exclusive borrow and a synchronous
+- The [control layout](../../../rdma-io/src/v3/stream/ring/control.rs)
+  ties each tag to its control size, READY location and allowed markers.
+  The read ring's feedback sample excludes READY.
+- [CreditWindow](../../../rdma-io/src/v3/stream/ring/credit.rs) and
+  [ReadWindow](../../../rdma-io/src/v3/stream/ring/read.rs) share a
+  [byte ledger](../../../rdma-io/src/v3/stream/ring/ledger.rs) for ordered
+  spans and wrap. Only the read ring tracks notification debt separately.
+  Both serialize each write through an exclusive borrow and a synchronous
   posting callback. Pass the requested prefix after applying the configured
   maximum message size. Retain each accepted ticket, including padding.
   Deliver peer advances to the window only after the callback returns.

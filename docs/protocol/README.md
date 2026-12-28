@@ -79,5 +79,6 @@ free memory. See [memory ownership](../design/rdma-io-v3/ring-streams.md#three-d
 and [retirement](../design/rdma-io-v3/teardown.md).
 
 [Token codec](../../rdma-io/src/v3/stream/ring/wire.rs) |
+[Control layout and markers](../../rdma-io/src/v3/stream/ring/control.rs) |
 [Wire fixtures](../../rdma-io/src/v3/stream/ring/tests.rs) |
 [Shared ring driver](../../rdma-io/src/v3/stream/ring_io.rs)
