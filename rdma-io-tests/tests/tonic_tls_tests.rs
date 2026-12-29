@@ -195,17 +195,6 @@ async fn tonic_tls_over_rdma() {
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn tonic_tls_over_rdma_ring() {
-    run(
-        require_v3_device!(ib),
-        Protocol::CreditRing,
-        tls(),
-        tonic_tls_over_rdma_generic,
-    )
-    .await;
-}
-
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn tonic_tls_over_rdma_read_ring() {
     run(
         require_v3_device!(ib),
@@ -261,17 +250,6 @@ async fn concurrent_unary_load_tls_default() {
     run(
         require_v3_device!(ib),
         Protocol::SendRecv(SendRecvConfig::for_depth(8).unwrap()),
-        tls(),
-        concurrent_unary_load_tls,
-    )
-    .await;
-}
-
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
-async fn concurrent_unary_load_tls_ring() {
-    run(
-        require_v3_device!(ib),
-        Protocol::CreditRing,
         tls(),
         concurrent_unary_load_tls,
     )

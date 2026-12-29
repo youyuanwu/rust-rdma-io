@@ -31,7 +31,7 @@ submission path.
 send and receive capacities (the smaller of reserved queue depth and
 operation budget), outbound `read_capacity` and immediate-data support
 on this context. These are limits, not the number of slots currently free.
-Both rings check queue sizes before preposting. `read_capacity` is zero
+The read ring checks queue sizes before preposting. `read_capacity` is zero
 until establishment; the read ring checks it before publishing either key.
 
 `atomic_initiator` requires an IB/RoCE device advertising atomics and nonzero

@@ -108,9 +108,9 @@ to [bound the wait after release](../docs/design/rdma-io-v3/managed-streams.md#b
 For driver-wide escalation see the
 [shutdown contract](../docs/design/rdma-io-v3/stream-shutdown.md#deadlines-and-escalation).
 
-### Ring Buffer Transports
+### Read-ring transport
 
-`ReadRingStream` and `CreditRingStream` return the same `(stream, connection_driver)` pair.
+`ReadRingStream` returns a `(stream, connection_driver)` pair.
 Pass the stream directly to tonic. Drive the connection
 future independently on both endpoints, including reconnects.
 For example, with an application-owned `Arc<Mutex<JoinSet<rdma_io::Result<()>>>>`

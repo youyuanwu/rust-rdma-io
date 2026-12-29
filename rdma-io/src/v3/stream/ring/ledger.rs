@@ -33,14 +33,6 @@ impl Ledger {
         self.used
     }
 
-    pub(super) fn free(&self) -> usize {
-        self.capacity - self.used
-    }
-
-    pub(super) fn outstanding(&self) -> usize {
-        self.spans.len()
-    }
-
     /// The read ring leaves a gap, so an unchanged head releases nothing.
     pub(super) fn records_to_head(&self, head: u32) -> Result<usize> {
         let head = head as usize;

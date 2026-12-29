@@ -19,10 +19,10 @@ pub(super) use self::setup::{exchange, prepost, prepost_notifications};
 use self::shutdown::Barrier;
 use super::StreamRole;
 use super::lifecycle::Lifecycle;
-use super::ring::{ReceiveRing, RingProtocol};
+use super::ring::ReceiveRing;
 use crate::v3::registry::{Lane, LaneKey};
 use crate::v3::{
-    CloseReason, ExportedWords, QueuePair, RecvEvent, RegisteredBuf, RemoteRegion, SharedExport, op,
+    CloseReason, ExportedWords, QueuePair, RegisteredBuf, RemoteRegion, SharedExport, op,
 };
 use crate::{Error, Result};
 
@@ -59,7 +59,6 @@ pub(super) struct Shared<T> {
     write_lane: Lane<Write>,
     grant: SharedExport,
     control: ExportedWords,
-    protocol: RingProtocol,
     pub state: Mutex<State<T>>,
     reader: AtomicWaker,
     pub writer: AtomicWaker,
@@ -77,7 +76,6 @@ impl<T> Shared<T> {
         qp: QueuePair,
         grant: SharedExport,
         control: ExportedWords,
-        protocol: RingProtocol,
         tx: T,
         rx: ReceiveRing,
         depth: usize,
@@ -87,7 +85,6 @@ impl<T> Shared<T> {
             qp,
             grant,
             control,
-            protocol,
             state: Mutex::new(State {
                 tx: Some(tx),
                 waiting_for_tx: false,
@@ -173,7 +170,6 @@ impl RingIo {
         &mut self,
         shared: &Shared<T>,
         cx: &mut Context<'_>,
-        apply: impl FnMut(RecvEvent, bool) -> Result<bool>,
     ) -> Poll<Result<()>> {
         shared.life.progress.register(cx.waker());
         if shared.life.aborted() {
@@ -183,7 +179,7 @@ impl RingIo {
                 .unwrap_or(Error::ConnectionFault("ring aborted"))));
         }
         // Apply the ordered RQ before reporting an outbound or CM failure.
-        let received = self.incoming.drain(&mut self.barrier, shared, cx, apply);
+        let received = self.incoming.drain(&mut self.barrier, shared, cx);
         if let Err(error) = received {
             return Poll::Ready(Err(self.send_error.take().unwrap_or(error)));
         }

@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use rdma_io::v3::stream::{CreditRingStream, ReadRingStream, RrsocketStream, SendRecvStream};
+use rdma_io::v3::stream::{ReadRingStream, RrsocketStream, SendRecvStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tonic::transport::server::Connected;
 
@@ -42,7 +42,6 @@ macro_rules! posted_stream {
 
 posted_stream!(SendRecvStream);
 posted_stream!(ReadRingStream);
-posted_stream!(CreditRingStream);
 posted_stream!(RrsocketStream);
 
 impl<S> TokioRdmaStream<S> {

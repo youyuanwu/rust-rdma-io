@@ -7,21 +7,16 @@
 #![forbid(unsafe_code)]
 
 mod control;
-mod credit;
 mod ledger;
 mod read;
 mod receive;
 mod wire;
 
-pub(super) use control::{READY, ReadFeedback, RingMarker, RingProtocol};
-pub use credit::CreditWindow;
+pub(super) use control::{CONTROL_WORDS, FIN, READY, READY_WORD, ReadFeedback};
 pub use read::ReadWindow;
 pub use receive::{ReceiveRing, RecordId};
 pub(super) const MAX_RING_CAPACITY: usize = 1024 * 1024;
-pub use wire::{
-    RingWrite, TOKEN_SIZE, decode_credit_token, decode_read_token, encode_credit_token,
-    encode_read_token,
-};
+pub use wire::{RingWrite, TOKEN_SIZE, decode_read_token, encode_read_token};
 
 #[cfg(test)]
 mod tests;

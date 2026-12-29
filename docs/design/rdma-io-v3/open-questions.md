@@ -42,11 +42,8 @@ implementation or hardware test results. Each blocker applies to the layer named
 - [ ] **Graceful stream shutdown ([#99](https://github.com/youyuanwu/rust-rdma-io/issues/99)).**
   [Software loopback checks](stream-shutdown.md#implemented-streams) cover
   explicit SEND/RECV repost ordering on SIW and managed shutdown on RXE.
-  Repeat the HTTP/TLS matrix on MANA, including both ring protocols,
-  pending credits and bounded connection-driver shutdown.
-- [ ] **[HTTP/2 and TLS pre-handoff deadlock](../../bugs/credit-ring-tls-pre-handoff-deadlock.md).**
-  Reproduced on credit-ring before RDMA shutdown starts. Investigate
-  bidirectional write pressure separately from #99.
+  Repeat the HTTP/TLS matrix on MANA, including read-ring feedback
+  and bounded connection-driver shutdown.
 - [ ] **Blocking: concurrent ring writers can release unread bytes.**
   [Disjoint reservations](transport-migration.md#build-directly-on-v3) do not
   guarantee posting order. If the second reservation arrives first, advancing
@@ -110,12 +107,6 @@ implementation or hardware test results. Each blocker applies to the layer named
 
 ## Transport progress
 
-- [x] Validate [credit-ring protocol progress](ring-streams.md#protocol-progress)
-  with blocked application I/O, simultaneous bidirectional writes, wrap
-  padding and control traffic under send-queue pressure.
-- [x] Check credit-ring [receive budgets](ring-streams.md#setup-and-receive-budgets)
-  with asymmetric depths and message sizes on supported providers. Test
-  setup rejection on iWARP without adding fields to the wire format.
 - [x] Test read-ring progress on RXE, including head refresh while data
   is in flight, doorbell pressure and a control flush before disconnect.
 

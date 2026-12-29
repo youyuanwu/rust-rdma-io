@@ -233,21 +233,14 @@ handling needed.
 
 Registration bounds do not protect unread data within a ring. A **byte
 stream** needs flow control so the sender does not
-overwrite unread data or exhaust the receiver's doorbell WRs. The two ring
-transports here solve it differently — and the difference is the crux of a
-gotcha:
-
-- **Read-ring (pull, silent):** the receiver advances a *consumed-head* offset in
-  its own memory as it drains; the sender **pulls** that head with a one-sided
-  **Read** when refreshing its cached value. Writes can continue during
-  that READ. A blocked sender also uses READs as a
-  [heartbeat](../design/rdma-io-v3/ring-streams.md#read-ring-fast-path).
-- **Credit-ring (push, self-notifying):** the receiver **sends credits back** as
-  it drains, which land on the sender's CQ and wake it. The relief *is* a
-  notification.
-
-That "pull-based and silent vs push-based and self-notifying" distinction is why
-read-ring had a subtle bidirectional stall under concurrent gRPC streams — see
+overwrite unread data or exhaust the receiver's doorbell WRs. In the
+read ring, the receiver publishes a consumed byte head and a separate
+count of successfully reposted receives. The sender samples both with
+one eight-byte READ. Writes can continue within cached limits during that
+READ. A blocked sender also uses READs as a
+[heartbeat](../design/rdma-io-v3/ring-streams.md#read-ring-fast-path):
+publishing more capacity does not itself wake the sender. For an earlier
+bidirectional stall under concurrent gRPC streams see
 [read-ring-concurrent-stream-deadlock.md](../archive/v1/bugs/read-ring-concurrent-stream-deadlock.md).
 
 ## Three ways to learn "the data arrived": memory, CQ, kernel event
@@ -292,9 +285,9 @@ DMA'd update with no explicit flush; non-coherent setups need barriers.
 
 ### Why the transports here use the CQ, not memory polling
 
-On connections that support immediate data, both rings use `WRITE_WITH_IMM`.
+On connections that support immediate data, the read ring uses `WRITE_WITH_IMM`.
 A successful receive completion signals that the corresponding write has
-landed and carries the record's offset and length in the immediate word.
+landed. The immediate word supplies the offset and the completion supplies the length.
 The driver checks completion status and uses the QP number to route entries
 from a shared CQ to the right connection. In FD modes, channel readiness
 wakes the driver, which polls the CQ and wakes the relevant tasks.
@@ -319,11 +312,9 @@ Both modes still pay for dispatch, scheduling and stream copies. See the
 
 ## How this library's transports map to the mechanisms
 
-`SendRecvStream` uses posted payload buffers. `ReadRingStream` and
-`CreditRingStream` use WRITE_WITH_IMM with an offset and length, plus the
-pull and push protocols described above. All three implement standard
-async byte-stream traits, not a shared wire format. Both rings
-[copy out of externally mutable storage](../design/rdma-io-v3/ring-streams.md#receive-copy-boundary).
+`SendRecvStream` uses posted payload buffers. `ReadRingStream` uses
+WRITE_WITH_IMM and [copies out of externally mutable storage](../design/rdma-io-v3/ring-streams.md#receive-copy-boundary).
+Both implement standard async byte-stream traits, not a shared wire format.
 
 ## Where to go next
 
