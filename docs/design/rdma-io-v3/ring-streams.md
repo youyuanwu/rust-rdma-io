@@ -243,9 +243,103 @@ At 1 KiB, 4 KiB gained 11.1% busy and 15.9% FD over 1,500 bytes;
 doubling the limit again gave no clear improvement. For 4 KiB busy,
 throughput rose 67.5% but p99 increased from 3,581 to 4,147 us. Only
 the forced 1,500-byte limit with 8 KiB payloads recorded RXE RNR, retry
-and out-of-sequence increments (230 each). The [adaptive sizing policy](https://github.com/youyuanwu/net-bench#adaptive-native-ring-sizing)
-uses at least 8 KiB for that payload. These are software-provider
+and out-of-sequence increments (230 each). These are software-provider
 results, not hardware predictions.
+
+### FIFO send storage on MANA (reverted)
+
+The native read ring uses [registered range leases](registered-buffers.md#variable-size-local-ranges)
+at the peer's offsets. We reverted the FIFO allocator experiment because
+removing per-lease locking and range scans did not yield a consistent
+performance gain. This decision concerns local send storage only. The
+ordered record ledger and the separate rrsocket FIFO are unchanged.
+
+After reverting multi-WRITE submission, we revalidated FIFO alone on
+2026-12-29. Eight fresh pairs per load compared the original range
+allocator (`c248b58`) with FIFO (`755de8f`) using the same binaries as
+the first FIFO study. Both posted at most one payload per poll, with fixed
+4 KiB WRITEs, 128 KiB rings, two busy-poll workers per endpoint and two
+connections. Order alternated within each load. Each trial had 2 s warmup
+and 10 s measured, with per-connection diagnostics for echo. Rates are
+medians. Changes compare FIFO with range leases, first by arm medians
+and then by the median of the eight within-pair percentage changes.
+
+| Workload / requested depth | Range ops/s | FIFO ops/s | Median change | Median paired change | FIFO wins |
+|---|---:|---:|---:|---:|---:|
+| Echo 64 B / 32 | 201,136 | 194,208 | -3.44% | -6.67% | 2/8 |
+| Echo 64 B / 256 | 265,106 | 256,765 | -3.15% | -0.38% | 2/8 |
+| Echo 64 KiB / 4 | 6,262 | 6,237 | -0.40% | +1.12% | 5/8 |
+| TLS gRPC 64 B / 32 | 121,404 | 120,892 | -0.42% | -1.10% | 4/8 |
+
+All 64 trials completed with 94,400,082 measured operations, no request
+errors, MANA RNRs or requester timeouts, and no echo reply gaps of 100 ms
+or more. At requested depth 256, neither variant reached 256 in the fresh
+runs. Combining only the two matching 10 s studies at that load, FIFO won
+7 of 16 pairs. Median throughput fell 0.91% and median run p99.9 rose
+from 384 to 420.5 us.
+
+### Multiple WRITEs per poll on MANA (reverted)
+
+The native read ring posts at most one payload per write poll. A wrap
+can also require a padding WRITE.
+
+On 2026-12-29, [net-bench at `da3f44e`](https://github.com/youyuanwu/net-bench/tree/da3f44e1830e3bd0fd49949409a8a9c1ca4f191d)
+compared FIFO storage with one payload per poll (`755de8f`) against the
+same FIFO with up to eight (`40d9c54`). Both used fixed 4 KiB WRITEs,
+128 KiB rings, two busy-poll workers per endpoint and two connections.
+Each trial ran for 2 s of warmup and 10 s of measurement, with connection
+diagnostics for echo. The repeat reused the exact client and server
+binaries, not the later sizing experiment builds.
+
+The original four pairs and eight fresh pairs per load alternated which
+version ran first. Changes compare median operations/s for multiple
+versus single WRITEs. The paired column instead takes the median of the
+12 individual percentage changes. Wins count higher throughput.
+
+| Workload / depth per connection | Original | Repeat | Combined | Paired | Wins |
+|---|---:|---:|---:|---:|---:|
+| Echo 64 KiB / 4 | +2.19% | -1.10% | -0.01% | +0.52% | 7/12 |
+| TLS gRPC 64 KiB / 4 | +0.16% | -2.65% | -0.61% | -2.91% | 4/12 |
+| Echo 64 B / 32 | +5.33% | +8.08% | +8.53% | +5.55% | 10/12 |
+| TLS gRPC 64 B / 32 | -4.63% | -2.12% | -2.81% | -1.55% | 6/12 |
+
+The large transfers showed no clear throughput benefit. The 64 B echo
+gain repeated, but the [echo client](https://github.com/youyuanwu/net-bench/blob/da3f44e1830e3bd0fd49949409a8a9c1ca4f191d/crates/bench-common/src/echo.rs#L87)
+writes one request at a time and the server reads at most 16 such records
+per reply. Both fit in one 4 KiB WRITE, so this gain cannot be attributed
+to submitting multiple payloads per poll. All 96 trials completed with
+79,402,027 measured operations and no request errors, MANA RNRs or
+requester timeouts.
+
+### Adaptive WRITE sizing experiment (not retained)
+
+The native read ring keeps a fixed per-WR limit (4 KiB by default). An
+experimental sender based on `40d9c54` started each scalar or vectored
+write poll at 2 KiB and doubled the limit after each accepted payload,
+up to 32 KiB. With ample space, a 64 KiB write took six WRITEs (2, 4, 8,
+16, 32 and 2 KiB) instead of sixteen at 4 KiB. This was a local scheduling
+policy, not a tag 8 wire change. The separate rsocket implementation still
+uses its own transfer sizing.
+
+On Azure MANA (2026-12-29), both endpoints used two busy-poll workers,
+two connections, 64 KiB payloads and depth four per connection. Each run
+had 2 s warmup and 10 s measured. The 128 KiB study ran all six policy
+orders; the 512 KiB rows come from a separate three-round capacity sweep.
+Cells show median operations/s and median run p99 in microseconds.
+
+| Ring | Workload | Fixed 4 KiB | Fixed 32 KiB | Adaptive 2-32 KiB |
+|---|---|---:|---:|---:|
+| 128 KiB | Echo | 6,068 / 1,184.5 | 4,157 / 1,433.5 | 5,821 / 1,487.5 |
+| 128 KiB | TLS gRPC | 5,636 / 2,544 | 5,174 / 2,786 | 5,904 / 2,498 |
+| 512 KiB | Echo | 12,699 / 670 | 14,379 / 779 | 14,898 / 770 |
+| 512 KiB | TLS gRPC | 10,027 / 939 | 10,734 / 1,369 | 8,669 / 1,112 |
+
+Fewer WRITEs did not consistently improve throughput or latency. Against
+fixed 4 KiB, adaptive sizing raised echo p99 in all six 128 KiB rounds.
+At 512 KiB it improved median echo throughput by 17.3% but reduced median
+TLS gRPC throughput by 13.5%. These trade-offs did not justify an extra
+sender option. Ring capacity and the number of WRITEs per poll are
+independent decisions.
 
 ### Credit-ring WRITE size and coalescing
 
