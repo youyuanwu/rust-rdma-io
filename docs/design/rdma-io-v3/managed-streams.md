@@ -2,24 +2,22 @@
 
 [v3 overview](README.md) | [Stream shutdown](stream-shutdown.md) | [QP teardown](teardown.md)
 
-**Status: implemented for all three protocols.**
-[`SendRecvDriver`](../../../rdma-io/src/v3/stream/send_recv.rs),
-[`ReadRingDriver`](../../../rdma-io/src/v3/stream/read/driver.rs) and
-[`CreditRingDriver`](../../../rdma-io/src/v3/stream/credit/driver.rs) use the
+[`SendRecvDriver`](../../../rdma-io/src/v3/stream/send_recv.rs) and
+[`ReadRingDriver`](../../../rdma-io/src/v3/stream/read/driver.rs) use the
 [lifecycle state](../../../rdma-io/src/v3/stream/lifecycle.rs) to drain
 released streams without copying payloads. SEND/RECV recycles registered
-buffers; rings advance their [receive ledger](../../../rdma-io/src/v3/stream/ring/receive.rs).
+buffers; the read ring advances its [receive ledger](../../../rdma-io/src/v3/stream/ring/receive.rs).
 
 The stream owns application access;
 the connection driver owns protocol progress and transport lifetime from setup
-through retirement. `connect` and `accept` always return both for all
-three protocols. Dropping the stream signals release, not a transfer of
+through retirement. `connect` and `accept` return both.
+Dropping the stream signals release, not a transfer of
 ownership to another task. There is no separate unmanaged stream API.
 This changes the Rust API, not the wire protocols or the RDMA driver.
 
 **SEND/RECV uses hybrid receive collection.** The application polls
 receive tickets while writes are open. The connection driver takes over
-at write shutdown, application release or failure. Both rings keep
+at write shutdown, application release or failure. The read ring keeps
 driver-driven notification processing throughout the connection.
 
 ## Why a connection driver
@@ -88,7 +86,6 @@ All constructors return `(stream, connection_driver)` on success:
 |---|---|---|
 | SEND/RECV | `SendRecvStream` | `SendRecvDriver` |
 | Read ring | `ReadRingStream` | `ReadRingDriver` |
-| Credit ring | `CreditRingStream` | `CreditRingDriver` |
 
 ```rust
 // Connector: driver_handle is the DriverHandle for the running RdmaDriver.
@@ -217,12 +214,12 @@ validates each event. The stream registers the reader before testing
 state and consumes only the requested prefix. A peer FIN does not hide
 earlier bytes. A zero-length destination does not observe EOF.
 
-**Rings:** the driver always collects notifications, publishes record
+**Read ring:** the driver always collects notifications, publishes record
 metadata, reposts notifications early and wakes the reader. The
 stream [copies directly](ring-streams.md#receive-copy-boundary) into the
 caller's private destination. Only an ordered prefix both consumed and
 successfully reposted restores capacity. Keep consumed-head publication
-inline and wake credit-ring progress to return credits.
+inline.
 
 Use bounded progress turns. Register before checking for work, wake after
 publishing changes and retry transient posting contention even when no
@@ -352,7 +349,7 @@ does not establish application consumption or peer success.
 
 ### Outbound failure and receive draining
 
-All three drivers follow the [ring failure-drain pattern](../../../rdma-io/src/v3/stream/ring_io.rs).
+Both drivers follow the [ring failure-drain pattern](../../../rdma-io/src/v3/stream/ring_io.rs).
 An outbound error can be dispatched before a successful inbound reply
 and FIN. Failing the writer and completing the driver are separate steps:
 
@@ -504,8 +501,8 @@ is one example, not a library default.
 ## Migration and integration boundaries
 
 - SEND/RECV callers must now poll `SendRecvDriver` alongside I/O.
-  Ring callers replace `ReadRingProgress` and `CreditRingProgress` with
-  `ReadRingDriver` and `CreditRingDriver`, not an additional task. Replace
+  Read-ring callers replace `ReadRingProgress` with `ReadRingDriver`,
+  not an additional task. Replace
   `finish()` with a check of the connection driver's result after the exchange.
   Callers relying on abortive stream drop must request abort explicitly.
 - Tonic uses the same stream and driver pair.
@@ -584,7 +581,7 @@ and slot recycling. The [shutdown tests](stream-shutdown.md#implemented-streams)
 exercise receive ordering and failure on RXE and SIW, including the
 [last-slot FIN and failed-retirement regressions](stream-shutdown.md#sendrecv-review-fixes).
 
-- Exercise all three protocols with independent `RdmaDriver` instances, plain
+- Exercise both protocols with independent `RdmaDriver` instances, plain
   futures I/O without Tokio and Tokio I/O without tonic. Verify half-close
   preserves a final reply and dropping only one split half does not drain it.
 - Release without shutdown, after cancelling shutdown and with a partial

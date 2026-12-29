@@ -67,7 +67,7 @@ impl ReadWindow {
         threshold: usize,
         peer_window: u16,
     ) -> Result<Self> {
-        check_capacity(capacity, 1)?;
+        check_capacity(capacity)?;
         if pipeline < 3 || peer_window < 3 || threshold >= capacity - 1 {
             return Err(Error::InvalidArg("invalid read-ring limits".into()));
         }
@@ -86,7 +86,8 @@ impl ReadWindow {
     }
 
     /// `writes_in_flight` counts locally outstanding data and padding WRs.
-    /// Use the same posting contract as [`super::CreditWindow::try_write`]. Check
+    /// `post` must return `WouldBlock` only for an unposted WR. An accepted
+    /// padding WR remains charged even if the payload cannot be posted. Check
     /// [`Self::needs_head_read`] after success as well as backpressure.
     pub fn try_write(
         &mut self,

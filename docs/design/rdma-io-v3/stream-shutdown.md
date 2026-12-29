@@ -3,26 +3,25 @@
 [v3 overview](README.md) | [Current streams](transport-migration.md) | [QP teardown](teardown.md)
 
 **Design for [#99](https://github.com/youyuanwu/rust-rdma-io/issues/99).**
-All three streams implement directional shutdown. Their caller-driven
+SEND/RECV and the read ring implement directional shutdown. Their caller-driven
 connection drivers drain released streams, including those used by
 [tonic](../../../rdma-io-tonic/README.md#supervised-shutdown).
 The benchmarks supervise owners, transport shutdown and
 driver lifetime. Provider and fault-injection validation remain rollout work.
-Upgrade both endpoints together. Keep `rdma_io::v3` and the three concrete
-streams. Implement shutdown in the streams using public QP operations.
-Use [read-only word publication](#ring-control-region) to cover two
-words in one registration. No driver, operation registry, managed-pool or
+Upgrade both endpoints together. Implement shutdown in the streams using
+public QP operations. Use [read-only word publication](#ring-control-region)
+to cover three words in one registration. No driver, operation registry, managed-pool or
 CM changes. No new executor, background thread or CQ reader.
 
 The [connection driver contract](managed-streams.md#what-changes-from-the-current-shutdown-contract)
-replaces `finish()` and adapter handoff for all three protocols.
+replaces `finish()` and adapter handoff for both protocols.
 The wire barriers, capacity calculations
 and retirement requirements remain the same.
 See [SEND/RECV review fixes](#sendrecv-review-fixes) for the two
 shutdown failures reproduced on `fb398ac` and their regression tests.
 
 Disconnecting the QP after draining local writes can interrupt the peer's final reply,
-TLS `close_notify` or credit SEND. Picking a different endpoint to close
+TLS `close_notify` or feedback READ. Picking a different endpoint to close
 first just moves the race. FIN ends application data in one direction.
 Disconnect also requires knowing which protocol operations and receive
 reposts are still possible. Neither proves teardown succeeded.
@@ -30,7 +29,7 @@ reposts are still possible. Neither proves teardown succeeded.
 | Decision | Reason |
 |---|---|
 | SEND/RECV owns explicit receive tickets and uses messages only. | The stream can stop reposting itself. Keep iWARP and connections without RDMA READ usable. |
-| Both rings publish a separate control region ending in READY. | A final SEND cannot attest to its own completion. The connector can READ the acceptor's finish word without causing another acceptor SEND. |
+| The read ring publishes a separate control region ending in READY. | A final SEND cannot attest to its own completion. The connector can READ the acceptor's finish word without causing another acceptor SEND. |
 | Only the connector initiates graceful QP close. | The acceptor never disconnects while the connector's final operation is pending. Roles do not depend on who shuts down first. |
 
 The word complements FIN rather than replacing it. An RDMA READ does not
@@ -40,7 +39,7 @@ tell the reader where EOF falls in the ordered receive queue.
 
 | Operation | Success means | Does not wait for |
 |---|---|---|
-| `flush()` | All data and padding accepted before the flush completed locally. Both directions remain open. | Peer consumption, a returned credit or EOF |
+| `flush()` | All data and padding accepted before the flush completed locally. Both directions remain open. | Peer consumption, a head update or EOF |
 | Tokio `shutdown()` / futures `close()` | The write side is sealed, accepted data drained and one ordered FIN completed locally. Reads still work. | Peer FIN, a final reply or disconnect |
 | Read with nonempty destination | Return bytes in order. Return zero only after peer FIN and all preceding bytes, including a partial record, have been delivered. | Local shutdown or QP retirement |
 | Connection driver | [Local success](#what-counts-as-success): complete the stream barrier and QP retirement. Poll from establishment alongside the stream. | Application EOF or stream drop if both FINs were exchanged |
@@ -80,7 +79,7 @@ nor reposts a marker. The connection driver continues independently.
 
 **No backward compatibility.** Both endpoints must use the same stream
 protocol and shutdown semantics. This is a deployment requirement, not a
-negotiation. Both rings advertise the control region in their existing
+negotiation. Read-ring peers advertise the control region in their existing
 setup exchange, with one revised token SEND per direction. No CM private
 data, extra setup SEND, version probe or fallback. SEND/RECV still has no
 setup message, so a mismatched peer may fail only at shutdown. A missing
@@ -90,7 +89,6 @@ FIN is never clean EOF, even if CM reports a normal disconnect.
 |---|---|---|---|
 | SEND/RECV | FIN | FIN, DRAINED | Local FIN success and both peer markers |
 | Read ring | FIN | FIN | Both FINs and a successful READY read |
-| Credit ring | FIN, DRAINED | FIN, DRAINED | Both FINs, both DRAINEDs and a successful READY read |
 
 All markers are plain SENDs without immediate data, in the indicated order
 **per direction**. A local marker counts on successful ticket collection,
@@ -106,11 +104,11 @@ zero-length SGE. Require a real ordered
 zero-byte receive completion, including on iWARP; verify this explicitly.
 No change to empty messages on raw QPs.
 
-For both rings, FIN is exactly one byte `0x01` in either direction. It
+For the read ring, FIN is exactly one byte `0x01` in either direction. It
 carries no address or key. Reject wrong length, opcode or immediate flags.
 Copy the control byte from a completed plain SEND **before** reposting its
 slot. Never read payload bytes from a `RemoteWrite` notification slot.
-Markers neither consume ring bytes nor advance heads or credits.
+FIN neither consumes ring bytes nor advances the head or repost count.
 
 ### Ring control region
 
@@ -119,36 +117,32 @@ remote-write-only data ring and a remote-read-only control region. The
 control region is **not** carved out of ring capacity. Its aligned,
 independently stored `u32` words start at zero:
 
-| Byte range | Read ring | Credit ring |
-|---|---|---|
-| `0..4` | Native-endian consumed head | Reserved; remains zero |
-| `4..8` | Cumulative notification reposts | Finish state |
-| `8..12` | Finish state | Not present |
+| Byte range | Read ring |
+|---|---|
+| `0..4` | Native-endian consumed head |
+| `4..8` | Cumulative notification reposts |
+| `8..12` | Finish state |
 
 Both roles use the same layout. Only the acceptor sets its finish word;
-the connector's stays zero. Both rings use one control MR per endpoint.
-Credit returns remain cumulative
-`SEND_WITH_IMM`; credit ring never polls a head.
+the connector's stays zero. There is one control MR per endpoint.
 
-**Publication.** Both rings use
+**Publication.** Both peers use
 [`RegisteredWords::register`](../../../rdma-io/src/v3/remote.rs)
 and, after establishment, `qp.publish_words(memory)?`. The receipt gives a
 read-only descriptor, checked per-word release stores and the existing
-export ID and reclamation contract. Store `u32::MAX` in word 1 (credit)
-or 2 (read) without changing any other word. Keep
+export ID and reclamation contract. Store `u32::MAX` in word 2
+without changing any other word. Keep
 the registration and backing allocation alive through retirement, including
 on cancellation or failed setup. Word indices and the meaning of READY
 belong to the streams, not the core. A late head update must not clear READY.
 
-**Setup token.** Both rings use the same
-[32-byte layout](transport-migration.md#wire-contract). Credit
-ring grew from 20 to 32 bytes and adopted the read ring's field order. All
-multi-byte token fields are little-endian. The new tags distinguish the
-formats from the old grants; they are not a negotiation.
+**Setup token.** Both peers use the same
+[32-byte layout](transport-migration.md#wire-contract). All multi-byte
+token fields are little-endian. Tag 8 is not a negotiation.
 
 | Bytes | Field |
 |---|---|
-| `0..4` | `05 00 00 00` for credit ring, `08 00` and `u16` receive window for read ring |
+| `0..4` | `08 00` and `u16` receive window |
 | `4..12` | Data ring address |
 | `12..16` | Data ring capacity in bytes |
 | `16..20` | Data ring rkey |
@@ -158,7 +152,7 @@ formats from the old grants; they are not a negotiation.
 Prepost the 32-byte token receive first, then notification receives.
 Require a plain token SEND of exactly that length with the expected tag
 and zero reserved bytes. Preserve protocol-specific data capacity checks.
-Decode the read-only control grant as 8 bytes for credit ring or 12 for read ring.
+Decode the read-only control grant as 12 bytes.
 Check four-byte alignment, address overflow, distinct keys and disjoint
 data/control ranges. These checks cannot authenticate peer permissions or
 the actual MR extent. Reject invalid descriptors before issuing any READ.
@@ -204,32 +198,15 @@ flag. On one RC QP per stream:
   publishing the local consumed head and repost count for the still-writing peer. Do not
   wait for its head to catch up. The [pipelining, proactive refresh and
   heartbeat](ring-streams.md#read-ring-fast-path) are unchanged while open.
-- **Credit ring:** A's FIN forbids more A-to-B data but A must still
-  return credits for B-to-A data. Otherwise B can run out of credits while
-  sending its reply and never reach FIN. On **peer** FIN stop generating
-  credits for that direction: the peer has completed all its data WRs and
-  cannot reuse further space. Discard only unposted credit intent. Resolve
-  any racing post and collect every accepted credit SEND. After local FIN
-  success, peer FIN and this drain, each side posts DRAINED exactly once.
-  Do not wait for the peer's DRAINED before sending it. Accept valid credits
-  after FIN until peer DRAINED, never afterwards. DRAINED requires both
-  peer FIN and at least an accepted local FIN. It promises no more data or
-  credit posts, not that the application read every byte. The connector's
-  finish READ is still allowed.
 
-For simultaneous close neither FIN depends on receiving one. For credit
-ring, neither side can disconnect while the other still owes a credit
-completion: that completion precedes the other side's DRAINED post.
-For the other streams all payload work precedes FIN.
+For simultaneous close neither FIN depends on receiving one. All payload
+work precedes FIN.
 
-**DRAINED ordering.** Enforce peer FIN before DRAINED in the same receive
+**SEND/RECV DRAINED ordering.** Enforce peer FIN before DRAINED in the same receive
 FIFO. Across directions, reject DRAINED if observed before local FIN
 submission. When peer FIN is already processed, check for an immediately
 available premature marker before posting local FIN; do not wait for one
-or read past application data. A blocked credit repost or a credit waiting
-for the sender ledger interrupts this check. Resume the ordered receive
-queue before posting FIN; otherwise a previously dispatched DRAINED could
-be mistaken for a reply. If FIN posting is in progress, resolve its
+or read past application data. If FIN posting is in progress, resolve its
 outcome before validating a racing DRAINED. Acceptance suffices for this
 check; local FIN completion is still required for success.
 
@@ -304,32 +281,31 @@ Another ACK would just move this uncertainty to a different SEND.
 
 ### Ring finish barrier
 
-The connector reads **four bytes at offset 4 (credit) or 8 (read)** of the acceptor's
-[control region](#ring-control-region). Both protocols reuse the completed
-setup token receive buffer for one-byte marker SENDs and then a four-byte
+The connector reads **four bytes at offset 8** of the acceptor's
+[control region](#ring-control-region). The read ring reuses the completed
+setup token receive buffer for the FIN SEND and then a four-byte
 registered slice for finish READs. These operations cannot overlap, so
-neither ring needs an additional registration for probes. Check
-nonzero negotiated `read_capacity` at establishment on both read-ring
-endpoints and on the credit-ring connector. Fail unsupported setup rather
+no additional registration is needed for probes. Check
+nonzero negotiated `read_capacity` at establishment on both
+endpoints. Fail unsupported setup rather
 than switching protocols. SEND/RECV needs neither grant nor READ.
 
 ```text
 Connector                                      Acceptor
-exchange FINs; for credit ring also exchange DRAINEDs
+exchange FINs
                                                validate last inbound marker
                                                stop notification reposts
                                                collect last successful SQ ticket
                                                store READY locally
-READ control[4..8]     --------------------->  RNIC responds, no receive WR
+READ control[8..12]    --------------------->  RNIC responds, no receive WR
 collect READY          <---------------------  no acceptor SEND or send CQE
 request QP close       ------ disconnect --->  keep grant through retirement
 ```
 
 1. Each ring progress future owns its ordered receives, repost decisions
    and marker tickets. Classify the last inbound control **before** the
-   [usual repost](../../../rdma-io/src/v3/stream/ring_io/receive.rs). It is FIN for
-   read ring and DRAINED for credit ring. Stop reposts at that marker.
-   Continue collecting prior events, deferred credits and ticket results.
+   [usual repost](../../../rdma-io/src/v3/stream/ring_io/receive.rs).
+   Stop reposts at FIN. Continue collecting prior events and ticket results.
 2. The [acceptor](../../../rdma-io/src/v3/stream/ring_io/shutdown.rs)
    stores `READY = u32::MAX` exactly once, only after both
    directions' markers are accounted for, no post is provisional, receive
@@ -378,7 +354,6 @@ full-sized receives; holding an extra buffer outside the RQ does not help.
 | SEND/RECV connector | `D + 3`: data + one deferred repost + FIN + DRAINED |
 | SEND/RECV acceptor | `D + 2`: data + one deferred repost + FIN |
 | Read ring | One token + inbound pipeline + one FIN |
-| Credit ring | One token + both credit windows + FIN + DRAINED |
 
 For example, with `D = 2`, the connector can consume A but fail to repost
 its slot before B, C, FIN and DRAINED arrive. Four preposted slots leave
@@ -392,12 +367,11 @@ RQ rather than shrink the window. Account for the new depths in the
 [benchmark reservations][supervisor].
 
 [supervisor]: https://github.com/youyuanwu/net-bench/blob/41f14ace1bf5050cdfdabea71110f33ee465bc4c/crates/rdma-bench/src/streams.rs
-Size the explicit receive pool as well as the RQ. Both rings use a single
+Size the explicit receive pool as well as the RQ. The read ring uses a single
 32-byte setup receive and one-byte notification slots on both endpoints.
-One registered byte suffices for either ring marker.
+One registered byte suffices for FIN.
 For a shared driver, sum each local endpoint's role-specific reservation.
-Reuse freed SQ slots for markers and the final READ; preserve credit and
-head-read headroom.
+Reuse freed SQ slots for markers and the final READ; preserve head-read headroom.
 One FIFO RQ is not a reserved control lane. With `D = 1`, for example,
 three unread messages and FIN can consume all four connector entries.
 Rearming the last buffer before local FIN lets the peer send DRAINED
@@ -414,7 +388,7 @@ Connection drivers report **only this
 endpoint's result** using the [existing public QP API](../../../rdma-io/src/v3/qp.rs).
 Success requires **all** of:
 
-1. The role-specific barrier completed. All data, marker, credit and READ
+1. The role-specific barrier completed. All data, marker and READ
    tickets succeeded. Drain the explicit receive FIFO through retirement;
    a successful extra message behind the final marker is a protocol error.
 2. `qp.closed()` returned `LocalClose` on the connector or
@@ -660,7 +634,7 @@ of 24 tests covered the review fixes, blocked writer wakeups,
 zero-byte FIN, invalid controls, RPCs and TLS. SIW reported zero live RDMA
 resources after every pass. These are software loopback checks, not
 hardware performance or MANA qualification. SIW does not support the
-immediate-data operations required by the rings.
+immediate-data operations required by the read ring.
 
 ### Earlier feasibility probes
 
@@ -708,7 +682,7 @@ Follow-up probes on the same baseline found:
    FIN acceptance; do not require distinguishing those two histories.
 2. Run the EOF-delimited request/reply above in both directions, simultaneous
    shutdown, partial final reads, full queues, wrap padding and a response
-   larger than a credit window. Hold a credit SEND or head READ completion
+   larger than the receive window. Hold a head READ completion
    and assert disconnect cannot start. Check unchanged steady-state WRs.
 3. Use independent SEND/RECV drivers. Delay reading a partial reply with
    FIN already queued. Force one deferred repost, fill the data window and
@@ -719,12 +693,12 @@ Follow-up probes on the same baseline found:
    either side's final inbound marker and no wait for unused receives before
    disconnect. Exercise the SIW disconnect window. Compare RXE receive
    pressure and CPU with the managed-pool baseline at the same depth.
-4. Check both 32-byte tokens against independent wire fixtures. Reject old
+4. Check the 32-byte token against independent wire fixtures. Reject old
    tags, invalid capacities, misaligned or overlapping grants, malformed
    markers and missing READ capability. Verify one-byte FIN in both roles.
    Advance the head across wrap before and after READY; check independent
-   eight-byte feedback and four-byte READY reads and an untouched credit-ring reserved
-   word. Test zero and mixed finish samples and a peer that never sets READY.
+   eight-byte feedback and four-byte READY reads. Test zero and mixed finish
+   samples and a peer that never sets READY.
    Delay the acceptor's last SEND CQE after the connector receives the
    marker: the word must remain zero. Delay the successful READY READ CQE:
    disconnect must not start. Fail either ticket and require an error.
@@ -752,6 +726,6 @@ Follow-up probes on the same baseline found:
    on independent drivers and join connection drivers before either RDMA driver stops.
    Repeat the [MANA matrix](https://github.com/youyuanwu/rust-rdma-io/issues/99)
    without the retired API selector: HTTP/1.1 and gRPC, dedicated and shared
-   FD, both rings and SEND/RECV. Require clean exits at **both** endpoints,
+   FD, read ring and SEND/RECV. Require clean exits at **both** endpoints,
    zero request and protocol errors, successful retirement and no leaked
    registrations. Passing loopback tests alone does not close the issue.

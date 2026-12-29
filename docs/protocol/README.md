@@ -8,10 +8,10 @@ could deliver a ring setup token as application bytes.
 | Protocol | First message | What permits the next transfer? | End of stream |
 |---|---|---|---|
 | [SEND/RECV](send-recv.md) | Data or FIN | Local send slot; peer must keep receives posted | Empty SEND, then acceptor DRAINED |
-| [Credit ring](credit-ring.md) | 32-byte token, tag `05` | Unreleased records and bytes must fit the peer's window and ring | FIN, both DRAINED, READY at byte 4 |
 | [Read ring](read-ring.md) | 32-byte token, tag `08` | Separately sampled free bytes and reposted receives | FIN, READY at byte 8 |
 
-The rings are not libfabric `LFC*`/`LFR*` protocols or Linux rsocket.
+The read ring is not wire-compatible with libfabric `LFR2` or Linux rsocket.
+The credit ring (tag `05`) is retired. Migrate both peers to the same protocol.
 For the separate rsocket-compatible stream see [rrsocket](../design/rdma-io-v3/rrsocket.md).
 For Rust setup examples see [the v3 stream API](../design/rdma-io-v3/transport-migration.md).
 
@@ -39,7 +39,7 @@ For Rust setup examples see [the v3 stream API](../design/rdma-io-v3/transport-m
 
 ## Shared ring encoding
 
-Both rings require immediate data on InfiniBand/RoCE and coherent registered
+The read ring requires immediate data on InfiniBand/RoCE and coherent registered
 memory on Linux x86-64 or AArch64. Use matching native byte order. Token
 integers are little-endian; immediate values are the **raw `u32` bits**
 passed to and returned by verbs, with no additional byte swap. Control
@@ -48,7 +48,7 @@ below are half-open.
 
 | Token bytes | Field |
 |---|---|
-| `0..4` | Protocol-specific tag, reserved byte and window or reserved bytes |
+| `0..4` | `08 00` and the advertised `u16` notification window |
 | `4..12` | Payload base address, `u64` |
 | `12..16` | Payload capacity in bytes, `u32` |
 | `16..20` | Payload remote key, `u32` |
@@ -81,4 +81,4 @@ and [retirement](../design/rdma-io-v3/teardown.md).
 [Token codec](../../rdma-io/src/v3/stream/ring/wire.rs) |
 [Control layout and markers](../../rdma-io/src/v3/stream/ring/control.rs) |
 [Wire fixtures](../../rdma-io/src/v3/stream/ring/tests.rs) |
-[Shared ring driver](../../rdma-io/src/v3/stream/ring_io.rs)
+[Ring I/O](../../rdma-io/src/v3/stream/ring_io.rs)

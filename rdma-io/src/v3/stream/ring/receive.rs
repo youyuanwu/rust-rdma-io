@@ -1,9 +1,6 @@
 use std::collections::VecDeque;
 
-use super::{
-    RingWrite,
-    wire::{check_capacity, check_credit_window},
-};
+use super::{RingWrite, wire::check_capacity};
 use crate::v3::RecvEvent;
 use crate::{Error, Result};
 
@@ -21,8 +18,6 @@ struct Record {
 /// remotely writable storage.
 pub struct ReceiveRing {
     capacity: usize,
-    limit: usize,
-    window: usize,
     head: usize,
     used: usize,
     released: u64,
@@ -33,32 +28,20 @@ pub struct ReceiveRing {
 }
 
 impl ReceiveRing {
-    /// `window` is the agreed inbound credit count, not the total RQ depth.
-    pub fn credit(capacity: usize, window: usize) -> Result<Self> {
-        check_credit_window(capacity, window)?;
-        Ok(Self::new(capacity, capacity, window))
-    }
-
     /// The read ring leaves a one-byte gap. The sender enforces the agreed
     /// notification budget; the receiver validates against byte capacity.
     pub fn read(capacity: usize) -> Result<Self> {
-        check_capacity(capacity, 1)?;
-        Ok(Self::new(capacity, capacity - 1, capacity - 1))
-    }
-
-    fn new(capacity: usize, limit: usize, window: usize) -> Self {
-        Self {
+        check_capacity(capacity)?;
+        Ok(Self {
             capacity,
-            limit,
-            window,
             head: 0,
             used: 0,
             released: 0,
             reposts: 0,
-            records: VecDeque::with_capacity(window),
+            records: VecDeque::with_capacity(capacity - 1),
             next_read: 0,
             cursor: 0,
-        }
+        })
     }
 
     /// Validate an explicit RECV completion in posting order. Repost its
@@ -80,7 +63,7 @@ impl ReceiveRing {
         let span = write.span(self.capacity);
         let record_span = u16::try_from(span)
             .map_err(|_| Error::ConnectionFault("oversized ring data or padding"))?;
-        if span > self.limit - self.used || self.records.len() == self.window {
+        if span >= self.capacity - self.used {
             return Err(Error::ConnectionFault("ring receive window exceeded"));
         }
         let seq = self
@@ -113,7 +96,7 @@ impl ReceiveRing {
     }
 
     /// Copy one validated prefix directly into the caller's private buffer.
-    /// Both rings can combine contiguous records in one copy. Each record
+    /// A copy can combine contiguous records. Each record
     /// returns capacity only after its last byte is consumed and its RECV reposted.
     /// `copy` must fill the entire destination on success. An error leaves
     /// the cursor and returned capacity unchanged. No data is `WouldBlock`,
@@ -202,11 +185,6 @@ impl ReceiveRing {
             self.head = (self.head + span) % self.capacity;
             self.released += 1;
         }
-    }
-
-    /// Cumulative released records modulo 2^32 for credit-ring SEND_WITH_IMM.
-    pub fn credits(&self) -> u32 {
-        self.released as u32
     }
 
     /// Successful notification replacements, independent of byte consumption.

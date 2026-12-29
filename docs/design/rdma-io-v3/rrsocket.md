@@ -13,8 +13,7 @@ and [connection driver](../../../rdma-io/src/v3/stream/rrsocket/live/driver.rs).
 [MANA loopback](#live-validation-status) passed full-duplex credit rollover.
 The existing
 [Rust rsocket wrapper](../rsocket/README.md) calls librdmacm directly, so it provides an
-independent wire implementation without a separate C test peer. Keep the
-credit ring until both mixed pairings pass. The native stream must not
+independent wire implementation without a separate C test peer. The native stream must not
 negotiate a native ring tag or fall back to the wrapper.
 
 Target Linux `SOCK_STREAM` over IP-addressed RC with WRITE_WITH_IMM
@@ -207,8 +206,7 @@ Follow the existing [stream split](../../../rdma-io/src/v3/stream/mod.rs):
 `RrsocketStream` handles application I/O, `RrsocketDriver` processes ordered
 notifications, reposts, credits and shutdown, and the v3 driver polls the
 hardware. The protocol must progress even with no reader or writer polling.
-Use separate `rrsocket` state, not the credit ring's offset, fixed-size
-record, padding, or final READ logic.
+Use separate `rrsocket` state for the Linux wire protocol.
 
 Match [C send policy](https://github.com/linux-rdma/rdma-core/blob/v61.0/librdmacm/rsocket.c#L2797-L2878)
 for comparisons, not as a condition for accepting a peer. Require a free
@@ -422,8 +420,7 @@ the large-message control showed no consistent change.
    and reporting, extend the Rust wrapper using the existing bindings:
    set `RDMA_SQSIZE` and `RDMA_RQSIZE` before connect or listen, and
    query them on connected or accepted streams. These are librdmacm's
-   queue sizes, not necessarily hardware allocations. Only then consider
-   removing the custom credit ring and migrating its callers.
+   queue sizes, not necessarily hardware allocations.
 
 | Client | Server | Purpose |
 |---|---|---|

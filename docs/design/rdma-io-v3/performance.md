@@ -14,7 +14,7 @@ are historical, not a list of outstanding v3 tasks.
 |---|---|
 | [Read-ring receive coalescing](../rsocket/README.md#read-ring-receive-coalescing-vs-rsocket) | At 16 connections, depth four and 64 B, throughput rose 14.6% in busy-poll and 22.3% in dedicated FD. A longer single-connection FD check lost 4.5%. |
 | [4 KiB default WRITE limit](ring-streams.md#read-ring-write-size) | At 1 KiB and the same load, read-ring gained 11.1% busy and 15.9% FD over the 1,500 B limit. At 4 KiB, throughput improved but busy-poll p99 rose. This is a per-WR limit, not the MTU. |
-| [Credit-ring coalescing and 4 KiB WRITEs](ring-streams.md#credit-ring-write-size-and-coalescing) | With seven credits, the combined changes gained 18.6% busy and 21.7% FD at 64 B. The current default is 32 slots (128 KiB). Each record still consumes one credit. |
+| [Credit-ring coalescing and 4 KiB WRITEs](ring-streams.md#credit-ring-write-size-and-coalescing) (retired) | With seven credits, the combined changes gained 18.6% busy and 21.7% FD at 64 B. |
 | [Shared FD preset](completion-modes.md#sizing-shared-fd-queues) and [RXE measurements](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/local-rxe-streams.md#shared-fd-with-coalesced-rings) | The library still defaults to dedicated FD. Native benchmarks reserve the aggregate depths explicitly. At 16 connections and depth four, sharing increased 64 B throughput by 26.6% for read-ring, 2.6% for credit-ring and 26.9% for SEND/RECV. |
 
 These are **separate local RXE comparisons**. Do not add the percentages or

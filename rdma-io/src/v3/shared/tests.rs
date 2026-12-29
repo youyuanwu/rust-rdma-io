@@ -104,7 +104,7 @@ fn live_rxe_ring_copy_and_concurrent_overwrites() {
     let pd = ctx.alloc_pd().unwrap();
     // This fixture alone holds the key. Retain the MR on panic rather than
     // tearing it down with an unaccounted loopback WRITE.
-    let memory = ManuallyDrop::new(SharedRegisteredMemory::register(&pd, LEN).unwrap());
+    let memory = ManuallyDrop::new(SharedRegisteredMemory::register(&pd, LEN + 1).unwrap());
     let target = memory.descriptor(&pd).unwrap();
     let send = ctx.create_cq(16).unwrap();
     let recv = ctx.create_cq(16).unwrap();
@@ -138,7 +138,7 @@ fn live_rxe_ring_copy_and_concurrent_overwrites() {
     complete(2);
     let (result, mut src) = write.now_or_never().unwrap();
     result.unwrap();
-    let mut ring = ReceiveRing::credit(LEN, 1).unwrap();
+    let mut ring = ReceiveRing::read(LEN + 1).unwrap();
     ring.on_write(notification.now_or_never().unwrap().0.unwrap())
         .unwrap();
     let mut delivered = vec![0; LEN];
@@ -146,7 +146,7 @@ fn live_rxe_ring_copy_and_concurrent_overwrites() {
     assert_eq!(ring.read_into(&mut delivered[..7], copy).unwrap(), 7);
     assert_eq!(ring.read_into(&mut delivered[7..], copy).unwrap(), LEN - 7);
 
-    // Deliberately overwrite the same range without waiting for a credit.
+    // Deliberately overwrite the same range without waiting for the head.
     // A racing copy need not be a snapshot; verify the final stable write.
     let observed = AtomicBool::new(false);
     std::thread::scope(|scope| {

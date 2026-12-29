@@ -27,7 +27,7 @@ Evaluate Linux `SOCK_STREAM` rsockets in a new `rdma-io-rsocket` workspace
 crate. Keep the [native v3 streams](../rdma-io-v3/README.md) in `rdma-io`.
 The two crates share low-level bindings but neither depends on the other.
 An rsocket peer speaks librdmacm's protocol, not TCP or any of our
-SEND/RECV, credit-ring or read-ring protocols.
+SEND/RECV or read-ring protocols.
 
 Use rsocket as an **experimental interoperability and benchmark transport**,
 not a replacement for v3. The [RXE transfer tests](#compatibility-results)

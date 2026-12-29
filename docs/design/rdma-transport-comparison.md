@@ -2,9 +2,9 @@
 
 [v3 API](rdma-io-v3/README.md) | [Wire formats](rdma-io-v3/transport-migration.md#wire-contract) | [Performance roadmap](rdma-io-v3/performance.md) | [Benchmarks](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/README.md)
 
-Choose the protocol **at both endpoints**. The three native v3 streams and
-librdmacm rsocket expose ordered bytes, but are not wire-compatible with
-each other or with TCP. A read can split a write or span several writes.
+Choose the protocol **at both endpoints**. SEND/RECV, read ring and
+rsocket expose ordered bytes, but are not wire-compatible with each
+other or with TCP. A read can split a write or span several writes.
 Use application framing if message boundaries matter.
 
 ## Choosing a protocol
@@ -12,11 +12,11 @@ Use application framing if message boundaries matter.
 | Need | Start with | Main constraint |
 |---|---|---|
 | No remote payload key, or iWARP/SIW support | [SEND/RECV](rdma-io-v3/transport-migration.md#sendrecv-stream) | Each SEND must fit the peer's posted receive slot. No slot sizing negotiation. |
-| Peer explicitly announces reusable space | [Credit ring](rdma-io-v3/transport-migration.md#credit-ring-stream) | Each data or padding record needs a credit. Match each send window to the opposite receive window. |
-| Avoid credit messages during normal transfer | [Read ring](rdma-io-v3/transport-migration.md#read-ring-stream) | Requires outbound READs, matching pipeline depths and coherent, untorn four-byte head samples. |
+| Pipeline WRITEs using one-sided feedback | [Read ring](rdma-io-v3/transport-migration.md#read-ring-stream) | Requires outbound READs and coherent, untorn aligned words within an eight-byte READ. |
+| Use the Linux rsocket protocol in Rust | [rrsocket](rdma-io-v3/rrsocket.md) | Experimental; requires WRITE_WITH_IMM. |
 | Interoperate with an existing librdmacm rsocket peer | [Experimental rsocket](rsocket/README.md) | Independent crate and driver. Check native-library compatibility and shutdown limitations. |
 
-The native types are `SendRecvStream`, `CreditRingStream` and `ReadRingStream`
+The native types are `SendRecvStream`, `ReadRingStream` and `RrsocketStream`
 in [`rdma_io::v3::stream`](../../rdma-io/src/v3/stream/mod.rs). Select the
 concrete type at connect/accept and share application code through
 `futures_io` or Tokio `AsyncRead` and `AsyncWrite`. The [old transport
@@ -26,25 +26,25 @@ instead of trying to recover WR boundaries from a stream.
 
 ## Native data paths
 
-| | SEND/RECV | Credit ring | Read ring |
-|---|---|---|---|
-| Payload placement | SEND into the next posted receive buffer | WRITE_WITH_IMM into the peer's ring | WRITE_WITH_IMM into the peer's ring |
-| Setup after CM | No remote descriptor exchange | 32-byte token, tag 5 | 32-byte token, tag 6 |
-| Library defaults | One send and eight receive data slots, 64 KiB each | 128 KiB ring, 32 credits each way, 4 KiB WRITE limit | 128 KiB ring, 43-entry pipelines, 4 KiB WRITE limit, one-byte gap and 128-byte reserve |
-| Returning capacity | Repost the receive after consuming its payload | Cumulative released-record count via payload-free SEND_WITH_IMM | Publish consumed byte offset locally; sender refreshes it with a four-byte READ |
-| Write pressure | Wait for local send capacity; peer needs posted receives | Wait for both byte space and record credits | Pipeline within cached space while at most one head READ is outstanding |
-| End of stream | Zero-byte SEND for FIN; acceptor returns DRAINED | FIN and DRAINED control SENDs, then finish probe | FIN control SENDs, then finish probe |
+| | SEND/RECV | Read ring |
+|---|---|---|
+| Payload placement | SEND into the next posted receive buffer | WRITE_WITH_IMM into the peer's ring |
+| Setup after CM | No remote descriptor exchange | 32-byte token, tag 8 |
+| Library defaults | One send and eight receive data slots, 64 KiB each | 128 KiB ring, 43-entry send pipeline, 128 notifications, 4 KiB WRITE limit, one-byte gap and 128-byte reserve |
+| Returning capacity | Repost the receive after consuming its payload | Publish consumed byte offset and repost count; sender samples both with an eight-byte READ |
+| Write pressure | Wait for local send capacity; peer needs posted receives | Pipeline within cached space while at most one feedback READ is outstanding |
+| End of stream | Zero-byte SEND for FIN; acceptor returns DRAINED | FIN control SENDs, then finish probe |
 
-The native rings in [net-bench](https://github.com/youyuanwu/net-bench)
-use these defaults. Both match rsocket's 128 KiB of send and receive
+The native read ring in [net-bench](https://github.com/youyuanwu/net-bench)
+uses these defaults. It matches rsocket's 128 KiB of send and receive
 payload storage per direction, not its queue depths or wire protocol.
 
 ### What a ring does and does not save
 
 - The sender selects an offset in a separately registered payload region.
   The immediate word carries the offset; the completion supplies the length. A zero length skips
-  the tail before wrapping. Both protocols require immediate data on the
-  selected connection; neither silently falls back on iWARP.
+  the tail before wrapping. The read ring requires immediate data on the
+  selected connection; it does not silently fall back on iWARP.
 - Direct placement is **not zero-copy stream I/O**. The writer gathers bytes
   into registered storage. The reader [copies a checked contiguous prefix](rdma-io-v3/ring-streams.md#receive-copy-boundary)
   into private storage, up to 16 validated records at a time. It never lends
@@ -55,13 +55,12 @@ payload storage per direction, not its queue depths or wire protocol.
   placement. A free ring does not prevent receiver-not-ready (RNR) retries
   on IB/RoCE. Reposting a notification does not release unread bytes.
   Space returns in order only after consumption and successful repost.
-- Credit-ring can combine advances in one credit update; it does not send
-  one WR per repost. Read-ring [refreshes proactively and on pressure](rdma-io-v3/ring-streams.md#read-ring-fast-path),
+- Read-ring [refreshes proactively and on pressure](rdma-io-v3/ring-streams.md#read-ring-fast-path),
   including a heartbeat when blocked on doorbells. It does not READ each
   payload or require one READ per WRITE.
-- Both rings publish separate write-only payload and read-only control
-  regions. The connector uses an outbound READ for the [finish barrier](rdma-io-v3/stream-shutdown.md#ring-finish-barrier),
-  even on credit-ring. Releasing an individual record is not permission to
+- Each peer publishes separate write-only payload and read-only control
+  regions. The connector uses an outbound READ for the [finish barrier](rdma-io-v3/stream-shutdown.md#ring-finish-barrier).
+  Releasing an individual record is not permission to
   [reclaim the registration](rdma-io-v3/teardown.md#remote-access).
 
 ## Progress and completion modes
@@ -76,7 +75,7 @@ direction usable. Bound setup, shutdown and driver joins with deadlines.
 from the protocol. Dedicated `Fd` is the library default and isolates CQ
 failures per QP. `SharedFd` and `SharedFdSized` batch completions across
 QPs and park when idle, but share a capacity budget and failure domain.
-The `rdma` flavor uses dedicated FD; `rdma-shared-fd` sizes the shared
+The `rdma-read-fd` flavor uses dedicated FD; `rdma-read` sizes the shared
 queues for the workload. `BusyPoll`
 also shares queues but keeps polling while idle. Compare modes at the
 same load, not across different connection counts.

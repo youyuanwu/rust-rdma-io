@@ -4,10 +4,7 @@ use std::time::Duration;
 
 use openssl::ssl::{SslAcceptor, SslConnector};
 use rdma_io::device::Context;
-use rdma_io::v3::stream::{
-    CreditRingConfig, CreditRingStream, ReadRingConfig, ReadRingStream, SendRecvConfig,
-    SendRecvStream,
-};
+use rdma_io::v3::stream::{ReadRingConfig, ReadRingStream, SendRecvConfig, SendRecvStream};
 use rdma_io::v3::{RdmaDriver, TokioReactor};
 use rdma_io_tests::greeter_service::{GreeterClient, GreeterServer, MyGreeter};
 use rdma_io_tests::test_helpers::{bind_addr, connect_addr_for, retry_addr_in_use};
@@ -18,7 +15,6 @@ use tonic::transport::{Channel, Endpoint, Server};
 
 pub enum Protocol {
     SendRecv(SendRecvConfig),
-    CreditRing,
     ReadRing,
 }
 
@@ -76,7 +72,6 @@ pub async fn run(
 
     let server = match protocol {
         Protocol::SendRecv(config) => supervised!(SendRecvStream, config),
-        Protocol::CreditRing => supervised!(CreditRingStream, CreditRingConfig::default()),
         Protocol::ReadRing => supervised!(ReadRingStream, ReadRingConfig::default()),
     };
     tokio::time::timeout(Duration::from_secs(10), async {

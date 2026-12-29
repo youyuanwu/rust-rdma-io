@@ -124,12 +124,12 @@ impl<T> Shared<T> {
             }
             const DISCARD_BUDGET: usize = 32;
             state.sealed = true;
-            let before = state.rx.credits();
+            let before = state.rx.head_bytes();
             let mut discarded = 0;
             while discarded < DISCARD_BUDGET && state.rx.discard_record() {
                 discarded += 1;
             }
-            if state.rx.credits() != before {
+            if state.rx.head_bytes() != before {
                 self.publish_head(&state.rx);
             }
             more = discarded == DISCARD_BUDGET;

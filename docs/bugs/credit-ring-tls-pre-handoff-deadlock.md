@@ -1,6 +1,6 @@
 # Credit-ring: HTTP/2 and TLS can deadlock before stream handoff
 
-**Open. Reproduced on RXE with credit-ring.** Both endpoints can block
+**Historical. Reproduced on RXE with the retired credit ring.** Both endpoints can block
 writing final HTTP/2 or TLS bytes while neither reads. Neither reaches
 RDMA write shutdown or releases its adapter to the caller's supervisor
 (the *handoff*). The QPs and protocol progress tasks are still running.
@@ -47,7 +47,7 @@ to isolate shutdown and is not included in the table.
 ## Why one byte matters
 
 With 62 bytes remaining, the server reads the client's 39-byte GOAWAY and
-returns its credit. The [credit window](../../rdma-io/src/v3/stream/ring/credit.rs)
+returns its credit. The [credit window](https://github.com/youyuanwu/rust-rdma-io/blob/6473a706b26bea9cc42048d6a9bc7fbc9b10f920/rdma-io/src/v3/stream/ring/credit.rs)
 can now fit only 23 bytes of the client's 24-byte TLS alert before wrap.
 The server spends its own credit on its 39-byte GOAWAY.
 
@@ -58,7 +58,7 @@ The server spends its own credit on its 39-byte GOAWAY.
 
 Both HTTP/2 connections are driving writes rather than reads. Reposting a
 doorbell does not release a [receive record](../../rdma-io/src/v3/stream/ring/receive.rs);
-the reader must consume it before [credit return](../../rdma-io/src/v3/stream/credit/driver.rs).
+the reader must consume it before [credit return](https://github.com/youyuanwu/rust-rdma-io/blob/6473a706b26bea9cc42048d6a9bc7fbc9b10f920/rdma-io/src/v3/stream/credit/driver.rs).
 Free ring bytes alone are insufficient. Five forced wakeups did not move
 either endpoint. Bounded, lossless read-ahead during blocked writes
 (128 bytes per endpoint in the probe) allowed both sides to finish.

@@ -1,6 +1,5 @@
 //! Byte streams built on v3 operations and connection-owned progress.
 
-mod credit;
 mod lifecycle;
 mod read;
 pub mod ring;
@@ -8,7 +7,6 @@ mod ring_io;
 pub mod rrsocket;
 mod send_recv;
 
-pub use credit::{CreditRingConfig, CreditRingDriver, CreditRingStream};
 pub use read::{ReadRingConfig, ReadRingDriver, ReadRingStream};
 pub use rrsocket::{RrsocketConfig, RrsocketDriver, RrsocketStream};
 pub use send_recv::{SendRecvConfig, SendRecvDriver, SendRecvStream};
@@ -21,7 +19,7 @@ use std::sync::{Arc, Weak};
 /// Default receive ring and outbound payload storage per connection.
 pub const DEFAULT_RING_CAPACITY: usize = 128 * 1024;
 
-/// Default maximum payload per WRITE for both ring streams.
+/// Default maximum payload per read-ring WRITE.
 pub const DEFAULT_RING_MAX_MESSAGE_SIZE: usize = 4096;
 
 trait AbortTarget: Send + Sync {

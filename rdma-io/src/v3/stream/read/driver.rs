@@ -118,10 +118,7 @@ impl ReadRingDriver {
 
     fn turn(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let shared = &self.shared;
-        ready!(self.io.poll_receives(shared, cx, |event, reposted| {
-            shared.on_write(event, reposted)?;
-            Ok(true)
-        }))?;
+        ready!(self.io.poll_receives(shared, cx))?;
         match self.poll_sends(cx) {
             Poll::Ready(Err(error)) => self.io.fail_send(&self.shared, cx, error),
             result => result,
@@ -133,7 +130,7 @@ impl ReadRingDriver {
         let writes_drained = shared.collect_writes(cx)?;
         let head_drained = self.poll_head(cx)?;
         self.io
-            .poll_shutdown(shared, cx, writes_drained && head_drained, true)
+            .poll_shutdown(shared, cx, writes_drained && head_drained)
     }
 }
 

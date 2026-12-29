@@ -29,12 +29,11 @@ through a peer receive. The first [concrete byte stream](transport-migration.md#
 `rdma_io::v3::stream::SendRecvStream`, uses only this public API.
 The [ring module](../../../rdma-io/src/v3/stream/ring/mod.rs) provides
 wire codecs and flow-control state. The Linux
-[credit-ring stream](transport-migration.md#credit-ring-stream) uses
+[read-ring stream](transport-migration.md#read-ring-stream) uses
 library-owned heap storage and caller-driven protocol progress.
 It requires immediate data and assumes [coherent external writes](ring-streams.md#receive-copy-boundary).
-Both rings publish a separate [control region](transport-migration.md#wire-contract).
-The credit-ring connector and both [read-ring](transport-migration.md#read-ring-stream)
-endpoints require outbound READ capacity. Only the read ring samples the
+Both endpoints publish a separate [control region](transport-migration.md#wire-contract)
+and require outbound READ capacity. The read ring samples the
 head and repost count during data transfer and assumes untorn aligned words within an eight-byte READ.
 
 The experimental [rrsocket (Rust rsocket) stream](rrsocket.md) targets
@@ -48,7 +47,7 @@ passed mixed-peer exchanges and full-duplex credit rollover.
 
 **`rdma_io::v3` is a general-purpose async RDMA library.** Applications can
 use it directly or through a transport library built on its public API.
-The first three protocols exercise the API; they do not define its limits.
+The stream protocols exercise the API; they do not define its limits.
 
 **Public v3 APIs must be safe Rust.** This includes connection setup,
 stream I/O, remote memory and teardown. The implementation must enforce
@@ -61,7 +60,7 @@ concurrent heap copy-out is not a portable Rust memory-model guarantee.
 ```text
 Application using a transport          Application using RDMA directly
              |                                        |
-Transport library (Send/Recv, credit ring, read ring)  |
+Transport library (Send/Recv, read ring, rrsocket)     |
              |                                        |
              +----------- public v3 API --------------+
                                  |
@@ -240,10 +239,10 @@ Verbs                post work           dispatch completions
 | [Typed submission](operations.md#typed-submission) | How can a caller post now and await the result later? |
 | [Operation ownership](operation-ownership.md) | How do the ticket and driver share an `Arc`-backed operation cell? |
 | [Shutdown and DMA reclamation](teardown.md#shutdown-api) | How do close, abort and last-handle drop affect in-flight work? |
-| [Stream shutdown](stream-shutdown.md) | How can a writer send EOF without interrupting the peer's final response or credit returns? |
+| [Stream shutdown](stream-shutdown.md) | How can a writer send EOF without interrupting the peer's final response or feedback READ? |
 | [Managed streams](managed-streams.md) | How do the stream, connection driver and shared RDMA driver divide I/O and shutdown work? |
 | [Transport comparison](../rdma-transport-comparison.md) | Which native stream or rsocket peer fits my application? |
-| [Stream API and protocols](transport-migration.md) | How do the three concrete streams implement standard I/O traits and preserve their wire formats? |
+| [Stream API and protocols](transport-migration.md) | How do SEND/RECV and read ring implement standard I/O traits and preserve their wire formats? |
 | [Ring streams](ring-streams.md) | When may the peer reuse bytes, how do controls progress and what permits reclaiming a grant? |
 | [Registered buffers](registered-buffers.md) | How can applications encode, receive and forward data without staging copies? |
 | [Resource limits and failures](resources.md) | Which limits apply, when is capacity returned, and who sees an error? |
@@ -262,7 +261,7 @@ Verbs                post work           dispatch completions
    without constructing a transport. Resolve safety and progress for each
    operation before exposing it, not every [open question](open-questions.md)
    before starting the core.
-2. **Transport library.** SEND/RECV, credit ring and read ring use the public
+2. **Transport library.** SEND/RECV and read ring use the public
    operation API. Changes must meet the [ring accounting and safety gates](ring-streams.md#safety-and-release-gates).
    Preserve the [wire contract](transport-migration.md#wire-contract)
    and the [read-ring fast path](ring-streams.md#read-ring-fast-path).

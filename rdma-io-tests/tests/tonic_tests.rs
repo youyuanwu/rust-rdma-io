@@ -46,11 +46,6 @@ async fn greeter_default() {
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn greeter_ring() {
-    run(require_v3_device!(ib), Protocol::CreditRing, None, greeter).await;
-}
-
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn greeter_read_ring() {
     run(require_v3_device!(ib), Protocol::ReadRing, None, greeter).await;
 }
@@ -88,17 +83,6 @@ async fn server_stream_default() {
     run(
         require_v3_device!(),
         Protocol::SendRecv(SendRecvConfig::default()),
-        None,
-        server_stream,
-    )
-    .await;
-}
-
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn server_stream_ring() {
-    run(
-        require_v3_device!(ib),
-        Protocol::CreditRing,
         None,
         server_stream,
     )
@@ -156,17 +140,6 @@ async fn client_stream_default() {
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn client_stream_ring() {
-    run(
-        require_v3_device!(ib),
-        Protocol::CreditRing,
-        None,
-        client_stream,
-    )
-    .await;
-}
-
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn client_stream_read_ring() {
     run(
         require_v3_device!(ib),
@@ -210,17 +183,6 @@ async fn bidi_stream_default() {
     run(
         require_v3_device!(),
         Protocol::SendRecv(SendRecvConfig::default()),
-        None,
-        bidi_stream,
-    )
-    .await;
-}
-
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
-async fn bidi_stream_ring() {
-    run(
-        require_v3_device!(ib),
-        Protocol::CreditRing,
         None,
         bidi_stream,
     )
@@ -283,22 +245,11 @@ async fn concurrent_unary_load_default() {
     // the writer can transiently outrun the reader's recv reposts and overrun
     // the pool. On RoCE/IB that is RNR NAK (retried); iWARP has no RNR, so the
     // overrun is a fatal LOC_QP_OP_ERR that tears down the QP and surfaces as a
-    // BrokenPipe transport error. The ring transports (below) are credit/read
+    // BrokenPipe transport error. The read ring (below) is
     // flow-controlled and unaffected. See pipelined_transfer_default.
     run(
         require_v3_device!(ib),
         Protocol::SendRecv(SendRecvConfig::for_depth(8).unwrap()),
-        None,
-        concurrent_unary_load,
-    )
-    .await;
-}
-
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
-async fn concurrent_unary_load_ring() {
-    run(
-        require_v3_device!(ib),
-        Protocol::CreditRing,
         None,
         concurrent_unary_load,
     )
