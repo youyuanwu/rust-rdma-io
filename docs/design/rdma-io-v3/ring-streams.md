@@ -139,6 +139,15 @@ including padding.
 
 ## Receive ownership
 
+Receive metadata starts with room for one local notification window
+(`recv_pipeline`, 128 by default), or `C - 1` records if smaller. This
+is a reservation, not an admission limit: the receiver can repost before
+the application reads, so unread records can outnumber notifications.
+The queue grows on demand, doubling up to `C - 1` records for one-byte
+WRITEs. Growth can allocate under the stream lock; the queue retains its
+high-water capacity for reuse. Neither the configured payload capacity
+nor the advertised window changes.
+
 Process explicit RECV results in order. A `RemoteWrite` must have the
 expected 32-bit offset in the immediate word, a completion length of at most 65,535,
 and a checked, nonoverlapping range within the local ring. Padding is
@@ -170,6 +179,32 @@ Example: `C = 16`, tail `12`, then a six-byte write. Queue padding
 `(12, 4)` and data `(0, 6)`. If an older record is still held, neither
 can be returned, even if the new payload is consumed first. Once the gap
 closes, advance the head past all three records, including the older one.
+
+### Receive metadata on MANA
+
+Keep the smaller initial reservation for its memory savings. Reserving
+`C - 1` records did not make all pages resident immediately, but repeated
+pushes and pops eventually touched the entire allocation even with a
+shallow backlog. The comparison measured process peak RSS (`VmHWM`) at
+shutdown, not virtual reservation size or metadata alone.
+
+With seven connections, two busy-poll workers per endpoint and 4 KiB
+WRITEs, both endpoints used less peak RSS in all 32 alternating pairs.
+These covered echo and TLS gRPC at 64 B/depth 32 and 64 KiB/depth 4,
+each with 128 and 512 KiB rings, 2 s warmup and 10 s measurement. One
+128 KiB large-echo pair spanned a harness restart. The original sample
+was retained: cutoff and shutdown RSS are independent observations and
+can differ in either direction.
+
+For 64 KiB echo with a 512 KiB ring, throughput fell 12.5% between arm
+medians in the first four pairs but rose 3.8% in eight more pairs with
+the same binaries. Across all 12 pairs, median peak RSS fell by 21.16 MiB
+on the client and 21.02 MiB on the server. Median throughput went from
+42,705 to 42,120 echoes/s and median run p99 from 788 to 1,082 us.
+Median within-pair changes were -4.05% and +5.17%, respectively. A local
+replay of this aligned workload peaked at 64 records per receiver, below
+the initial 128. It did not exercise growth. The timing variation remains
+unexplained; these results do not establish performance parity.
 
 ## Read-ring fast path
 

@@ -48,7 +48,7 @@ impl Default for ReadRingConfig {
             max_message_size: super::DEFAULT_RING_MAX_MESSAGE_SIZE,
             min_free_threshold: 128,
             send_pipeline: 43,
-            recv_pipeline: 128,
+            recv_pipeline: super::ring::DEFAULT_RECV_PIPELINE,
         }
     }
 }
@@ -62,7 +62,7 @@ impl ReadRingConfig {
         {
             return Err(Error::InvalidArg("invalid read-ring configuration".into()));
         }
-        ReceiveRing::read(self.ring_capacity)
+        ReceiveRing::with_recv_window(self.ring_capacity, self.recv_pipeline)
     }
 
     fn depths(self) -> QueueDepths {
