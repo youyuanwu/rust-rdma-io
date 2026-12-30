@@ -1593,7 +1593,7 @@ pub(super) mod tests {
             let signal = Arc::new(Signal::default());
             let waker = Waker::from(signal.clone());
             let mut cx = Context::from_waker(&waker);
-            let mut run = Box::pin(driver.run());
+            let mut run = std::pin::pin!(driver.run());
             assert!(run.as_mut().poll(&mut cx).is_pending());
             assert_eq!(
                 signal.0.swap(false, Ordering::AcqRel),
