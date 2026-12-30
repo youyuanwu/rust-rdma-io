@@ -31,7 +31,9 @@ type Data = op::Write<op::WriteBuffers>;
 /// Local queue reservations and registered storage, independent of the peer.
 #[derive(Clone, Copy, Debug)]
 pub struct RrsocketConfig {
+    /// Bytes of registered local storage for outgoing DATA writes.
     pub send_capacity: usize,
+    /// Bytes of local receive storage, split into two equal halves.
     pub receive_capacity: usize,
     /// Total SQ entries, including four reserved for feedback and close.
     pub send_depth: u16,
@@ -52,6 +54,7 @@ impl Default for RrsocketConfig {
 }
 
 impl RrsocketConfig {
+    /// Validate the buffer and window settings and include the reserved control slots.
     pub fn queue_depths(self) -> Result<QueueDepths> {
         if self.send_depth <= CONTROL_SLOTS
             || self.recv_window == 0
@@ -188,6 +191,7 @@ pub struct RrsocketStream {
 }
 
 impl RrsocketStream {
+    /// Open an rsocket connection and return its stream and independently driven protocol task.
     pub async fn connect(
         driver: &DriverHandle,
         addr: SocketAddr,
@@ -199,6 +203,7 @@ impl RrsocketStream {
         Self::establish(prepared, config).await
     }
 
+    /// Accept one rsocket connection and return its stream and protocol task.
     pub async fn accept(
         listener: &Listener,
         config: RrsocketConfig,
@@ -274,14 +279,17 @@ impl RrsocketStream {
         Ok((Self { shared }, driver))
     }
 
+    /// Return the peer address recorded by RDMA CM, if available.
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.shared.qp.peer_addr()
     }
 
+    /// Request immediate connection teardown instead of a graceful half-close.
     pub fn abort(&self) {
         self.shared.abort();
     }
 
+    /// Obtain a weak cancellation handle that does not keep the connection alive.
     pub fn abort_handle(&self) -> StreamAbort {
         StreamAbort::new(&self.shared)
     }

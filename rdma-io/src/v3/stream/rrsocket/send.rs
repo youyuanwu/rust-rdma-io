@@ -13,9 +13,13 @@ const MAX_TRANSFER: usize = 65536;
 /// caller's buffers. The second local range is empty unless storage wraps.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DataWrite {
+    /// Byte range in the concatenated application input.
     pub source: Range<usize>,
+    /// Source ranges in registered send storage, split at wraparound.
     pub local: [Range<usize>; 2],
+    /// Peer-advertised writable region for this transfer.
     pub remote: RemoteRegion,
+    /// Destination byte offset within the remote region.
     pub offset: usize,
 }
 
@@ -30,7 +34,9 @@ impl DataWrite {
 /// Only `WouldBlock` with no accepted bytes permits retrying the entire input.
 #[derive(Debug)]
 pub struct WriteError {
+    /// Prefix length in bytes already accepted and not to be resubmitted.
     pub accepted: usize,
+    /// Reason the remaining input could not be posted.
     pub error: Error,
 }
 

@@ -20,9 +20,13 @@ use crate::qp::{QpHandle, QpId, QpInitAttr};
 /// Port space for CM connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortSpace {
+    /// Connection-oriented RDMA using the TCP port space, not a kernel TCP stream.
     Tcp,
+    /// Datagram communication using the UDP port space.
     Udp,
+    /// Native InfiniBand port space.
     Ib,
+    /// IP over InfiniBand port space.
     Ipoib,
 }
 
@@ -40,22 +44,39 @@ impl PortSpace {
 /// CM event types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmEventType {
+    /// The source and destination addresses have been resolved.
     AddrResolved,
+    /// The connection manager could not resolve the addresses.
     AddrError,
+    /// A route to the destination is available.
     RouteResolved,
+    /// Route resolution failed.
     RouteError,
+    /// A listener received a new connection request.
     ConnectRequest,
+    /// The peer responded to a connection request requiring local completion.
     ConnectResponse,
+    /// The connection attempt failed.
     ConnectError,
+    /// The remote endpoint could not be reached.
     Unreachable,
+    /// The remote endpoint rejected the connection request.
     Rejected,
+    /// The connection handshake completed.
     Established,
+    /// The connection manager reported a disconnect.
     Disconnected,
+    /// The device associated with the CM identifier is being removed.
     DeviceRemoval,
+    /// The multicast group join completed.
     MulticastJoin,
+    /// The multicast group operation failed.
     MulticastError,
+    /// The network address associated with the bound device changed.
     AddrChange,
+    /// The queue pair has left its time-wait state.
     TimewaitExit,
+    /// Native event number not recognized by this crate.
     Unknown(u32),
 }
 
@@ -123,8 +144,11 @@ impl ConnParam {
 /// transport padding on receipt. The transport can impose a limit below 255 bytes.
 #[derive(Clone, Default)]
 pub struct CmHandshake {
+    /// Resource depths and retry limits carried by the RC handshake.
     pub params: ConnParam,
+    /// Flow-control flag exchanged through the connection manager.
     pub flow_control: bool,
+    /// Application bytes copied from or supplied to the CM event.
     pub private_data: Vec<u8>,
 }
 
@@ -248,23 +272,34 @@ impl EventChannel {
 
 /// Owned RC notification, independent of the acknowledged native event.
 pub enum RcEvent {
+    /// The CM identifier has resolved its local and remote addresses.
     AddrResolved,
+    /// The CM identifier has resolved a path to the peer.
     RouteResolved,
     /// The acceptor owns this child ID and the peer's request data.
     ConnectRequest {
+        /// New connection identifier to accept or reject independently of the listener.
         child: CmId,
+        /// Parameters and private data supplied by the requesting peer.
         handshake: CmHandshake,
     },
+    /// The RC connection is ready for traffic.
     Established {
+        /// Connection parameters and private data from the establishment event.
         handshake: CmHandshake,
     },
+    /// The connection has disconnected.
     Disconnected,
+    /// The RDMA device is being removed.
     DeviceRemoval {
+        /// Native status reported with the device removal event.
         status: i32,
     },
     /// An unsuccessful or unsupported event, preserving its native status.
     Failed {
+        /// Original connection manager event type.
         kind: CmEventType,
+        /// Unmodified status from the native event.
         status: i32,
     },
 }
@@ -748,6 +783,7 @@ impl CmQueuePair {
         self.qp.as_raw()
     }
 
+    /// Identify this live queue pair when matching asynchronous device events.
     pub fn id(&self) -> QpId {
         self.qp.id()
     }

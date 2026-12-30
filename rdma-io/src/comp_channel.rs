@@ -37,10 +37,12 @@ pub struct CqEvent<'a> {
 }
 
 impl CqEvent<'_> {
+    /// Identity of the completion queue that triggered this notification.
     pub fn id(&self) -> CqId {
         CqId(self.cq as usize)
     }
 
+    /// Check whether this notification belongs to the supplied completion queue.
     pub fn matches(&self, cq: &CompletionQueue) -> bool {
         self.id() == cq.id()
     }

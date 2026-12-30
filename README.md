@@ -8,6 +8,41 @@ Safe Rust bindings for RDMA programming over [libibverbs](https://github.com/lin
 
 > **Primary target:** Azure Guest RDMA over MANA NICs using **Guest RDMA for Azure Boost** (preview). See the [Azure Boost announcement](https://techcommunity.microsoft.com/blog/azurecompute/announcing-public-preview-of-guest-rdma-for-azure-boost/4573027) and the [Azure MANA RoCEv2 benchmarks](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/archive/rdma-io/azure-mana-rocev2-small/README.md) for the tested environment and results.
 
+In the [net-bench](https://github.com/youyuanwu/net-bench) 64-byte echo test on Azure MANA,
+`rdma-read-fd` reached [2,218,786 echoes/s](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/azure-mana-f2als-v7/current/peak-throughput.md#best-confirmed-loads),
+**6.07x** the independently tuned kernel TCP peak.
+
+## Architecture
+
+```text
++---------------------------------------+-------------------------+
+| Native Rust applications              | rsocket applications    |
+| gRPC via rdma-io-tonic (optional)     |                         |
++---------------------------------------+-------------------------+
+| rdma-io v3 streams                    | rdma-io-rsocket         |
+| SEND/RECV, read-ring, Rust rrsocket   | Sync or Tokio adapter   |
+|                  |                    |             |           |
+|                  v                    |             |           |
+| rdma-io v3 operations                 |             |           |
+| Queue pairs, buffers, completions     |             |           |
++---------------------------------------+-------------------------+
+                   |                                  |
+                   v                                  v
++-----------------------------------------------------------------+
+| rdma-io-sys: bindings to libibverbs and librdmacm               |
++-----------------------------------------------------------------+
+                                 |
+                                 v
++-----------------------------------------------------------------+
+| RDMA provider: hardware NIC or software RDMA (RXE)              |
++-----------------------------------------------------------------+
+```
+
+Applications can use [v3 operations](docs/design/rdma-io-v3/README.md#using-the-core-directly)
+without a byte stream. [Rust rrsocket](docs/design/rdma-io-v3/rrsocket.md)
+implements the protocol on v3; [rdma-io-rsocket](docs/design/rsocket/README.md)
+calls librdmacm's rsocket API directly.
+
 ## Features
 
 - **Async RDMA networking** — Build full-duplex Rust services over Azure Guest RDMA and other libibverbs/librdmacm providers.
@@ -25,9 +60,11 @@ without default features; enable `tokio` for Tokio integration.
 
 | Crate | Description |
 |---|---|
+| [`rdma-io-sys`](rdma-io-sys/README.md) | Raw FFI bindings for libibverbs and librdmacm |
 | `rdma-io` | Core RDMA networking and transport APIs |
 | [`rdma-io-rsocket`](docs/design/rsocket/README.md) | Experimental synchronous and Tokio byte streams for librdmacm rsocket peers, independent of v3 |
-| `rdma-io-tonic` | tonic gRPC over RDMA |
+| [`rdma-io-tonic`](rdma-io-tonic/README.md) | tonic gRPC over RDMA |
+| [`rdma-io-tests`](rdma-io-tests/) | Integration tests and cross-host examples |
 
 ## Quick Start
 
@@ -115,11 +152,12 @@ outside the default search paths.
 
 ## Software RDMA Providers
 
-For development and testing without RDMA hardware, use one of the software providers:
+For development without RDMA hardware, choose a provider supported by your
+Linux kernel and the operations you need:
 
 | Provider | Type | Script | Notes |
 |---|---|---|---|
-| **[siw](https://github.com/torvalds/linux/tree/master/drivers/infiniband/sw/siw)** (Soft-iWARP) | iWARP | `sudo ./scripts/setup-siw.sh` | Recommended for testing; works on any Linux |
+| **[siw](https://github.com/torvalds/linux/tree/master/drivers/infiniband/sw/siw)** (Soft-iWARP) | iWARP | `sudo ./scripts/setup-siw.sh` | Requires the `siw` kernel module. Suitable for SEND/RECV, but not read-ring or Rust rsocket, which require WRITE with immediate data. |
 | **[rxe](https://github.com/torvalds/linux/tree/master/drivers/infiniband/sw/rxe)** (Soft-RoCE) | InfiniBand/RoCE | `sudo ./scripts/setup-rxe.sh` | Supports atomics and Write+Imm; can build from source via `just build-rxe` |
 
 Both scripts check for kernel modules, load them, create a device, and verify with `ibv_devices`.

@@ -155,7 +155,10 @@ the peer may never close.
 
 ### TLS (mTLS with OpenSSL)
 
-Enable the `tls` feature for TLS support via [`tonic-tls`](https://crates.io/crates/tonic-tls) and OpenSSL:
+Enable the `tls` feature for TLS support via [`tonic-tls`](https://crates.io/crates/tonic-tls)
+and OpenSSL. Each side must trust the certificate authority (CA) that issued
+the peer's certificate. Use `client_ca_cert` on the server and `server_ca_cert`
+on the client. The client's verification name must match the server certificate.
 
 Use `incoming` and `connector` from above before passing them to tonic.
 The adapter exposes socket-style flush for already-posted writes because
@@ -166,13 +169,16 @@ writes and sends a directional FIN; it does not disconnect the QP (see
 **Server:**
 
 ```rust
-use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
+use openssl::ssl::{AlpnError, SslAcceptor, SslMethod, SslVerifyMode, select_next_proto};
 
 let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
 builder.set_certificate(&server_cert)?;
 builder.set_private_key(&server_key)?;
+builder.cert_store_mut().add_cert(client_ca_cert)?;
 builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
-builder.set_alpn_protos(b"\x02h2")?;
+builder.set_alpn_select_callback(|_, offered| {
+    select_next_proto(b"\x02h2", offered).ok_or(AlpnError::ALERT_FATAL)
+});
 let acceptor = builder.build();
 
 let tls_incoming = tonic_tls::openssl::TlsIncoming::new(incoming, acceptor);
@@ -188,7 +194,7 @@ Server::builder()
 use openssl::ssl::{SslConnector, SslMethod};
 
 let mut builder = SslConnector::builder(SslMethod::tls_client())?;
-builder.cert_store_mut().add_cert(ca_cert)?;
+builder.cert_store_mut().add_cert(server_ca_cert)?;
 builder.set_certificate(&client_cert)?;
 builder.set_private_key(&client_key)?;
 builder.set_alpn_protos(b"\x02h2")?;
@@ -204,7 +210,8 @@ let channel = Endpoint::from_shared(uri)?
     .await?;
 ```
 
-> **Note:** ALPN must use wire format (`b"\x02h2"`), not the raw `b"h2"` string.
+The client advertises HTTP/2 and the server selects it from the offered
+protocols. Both protocol lists use ALPN wire format (`b"\x02h2"`).
 
 ## Exports
 

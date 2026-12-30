@@ -195,6 +195,7 @@ pub struct Send<B> {
 }
 
 impl<B: RdmaBuf> Send<B> {
+    /// Prepare a SEND of the buffer's readable bytes without immediate data.
     pub fn new(buf: B) -> Self {
         Self { buf, imm: None }
     }
@@ -243,6 +244,7 @@ pub struct Read<B> {
 }
 
 impl<B: RdmaBufMut> Read<B> {
+    /// Prepare a READ starting at a byte offset within the peer's region.
     pub fn new(buf: B, remote: RemoteRegion, offset: usize) -> Self {
         Self {
             buf,
@@ -336,6 +338,7 @@ pub struct CompareAndSwap<B> {
 }
 
 impl<B: RdmaBufMut> CompareAndSwap<B> {
+    /// Prepare a conditional replacement at the remote byte offset, saving the old word in `buf`.
     pub fn new(buf: B, remote: RemoteRegion, offset: usize, compare: u64, swap: u64) -> Self {
         Self {
             buf,
@@ -346,6 +349,7 @@ impl<B: RdmaBufMut> CompareAndSwap<B> {
         }
     }
 
+    /// Recover the result buffer from an unposted compare-and-swap.
     pub fn into_inner(self) -> B {
         self.buf
     }
@@ -384,6 +388,7 @@ pub struct FetchAndAdd<B> {
 }
 
 impl<B: RdmaBufMut> FetchAndAdd<B> {
+    /// Prepare an addition at the remote byte offset, saving the old word in `buf`.
     pub fn new(buf: B, remote: RemoteRegion, offset: usize, add: u64) -> Self {
         Self {
             buf,
@@ -393,6 +398,7 @@ impl<B: RdmaBufMut> FetchAndAdd<B> {
         }
     }
 
+    /// Recover the result buffer from an unposted fetch-and-add.
     pub fn into_inner(self) -> B {
         self.buf
     }
@@ -423,6 +429,7 @@ pub struct Write<B> {
 }
 
 impl<B: RdmaBuf> Write<B> {
+    /// Prepare a WRITE at the remote byte offset without an immediate notification.
     pub fn new(buf: B, remote: RemoteRegion, offset: usize) -> Self {
         Self {
             buf,
@@ -480,6 +487,7 @@ impl<B: Payload> private::Sealed<(Result<()>, B)> for Write<B> {
 pub struct Recv<B>(B);
 
 impl<B: RdmaBufMut> Recv<B> {
+    /// Prepare a receive using the buffer's writable capacity.
     pub fn new(buf: B) -> Self {
         Self(buf)
     }
@@ -494,9 +502,19 @@ impl<B: RdmaBufMut> Recv<B> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecvEvent {
     /// The returned receive buffer contains `len` bytes.
-    Message { len: usize, imm: Option<u32> },
+    Message {
+        /// Bytes delivered into the posted buffer.
+        len: usize,
+        /// Raw immediate word for SEND_WITH_IMM, absent for a plain SEND.
+        imm: Option<u32>,
+    },
     /// The payload went to a separate remote-write region, not the receive buffer.
-    RemoteWrite { len: usize, imm: u32 },
+    RemoteWrite {
+        /// Bytes reported for the remote WRITE, possibly zero for a notification.
+        len: usize,
+        /// Raw immediate word supplied by the writer.
+        imm: u32,
+    },
 }
 
 impl RecvEvent {

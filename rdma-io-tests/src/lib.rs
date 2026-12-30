@@ -1,5 +1,5 @@
-// This crate's tests live in the `tests/` directory as integration tests.
-// The build.rs generates protobuf code used by tonic_tests.rs.
+//! Shared fixtures for the RDMA integration tests in `tests/`.
+//! The build script generates protobuf bindings for the tonic tests.
 
 /// Shared test helpers for RDMA integration tests.
 pub mod test_helpers {

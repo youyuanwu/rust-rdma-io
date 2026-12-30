@@ -93,29 +93,53 @@ impl std::fmt::Debug for WorkCompletion {
 /// Work completion status codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WcStatus {
+    /// The work request completed successfully.
     Success,
+    /// The local buffer length was invalid for the operation.
     LocLenErr,
+    /// The local queue pair could not execute the operation.
     LocQpOpErr,
+    /// The local end-to-end context could not execute the operation.
     LocEecOpErr,
+    /// The local buffer violated memory protection requirements.
     LocProtErr,
+    /// The queue pair flushed the outstanding work request.
     WrFlushErr,
+    /// Binding a memory window failed.
     MwBindErr,
+    /// The responder returned an invalid response.
     BadRespErr,
+    /// The local adapter rejected a memory access.
     LocAccessErr,
+    /// The remote queue pair rejected an invalid request.
     RemInvReqErr,
+    /// The peer denied access to remote memory.
     RemAccessErr,
+    /// The peer could not complete the requested operation.
     RemOpErr,
+    /// The transport exhausted its retry count.
     RetryExcErr,
+    /// The peer remained receiver-not-ready until the retry budget was exhausted.
     RnrRetryExcErr,
+    /// The local adapter detected a reliable datagram domain violation.
     LocRddViolErr,
+    /// The remote endpoint aborted the operation.
     RemAbortErr,
+    /// The end-to-end context number was invalid.
     InvEecnErr,
+    /// The end-to-end context was in an invalid state.
     InvEecStateErr,
+    /// The adapter reported a fatal error.
     FatalErr,
+    /// The operation timed out waiting for a response.
     RespTimeoutErr,
+    /// The provider reported an unspecified completion error.
     GeneralErr,
+    /// The provider reported a tag matching error.
     TmErr,
+    /// The tag matching rendezvous transfer is incomplete.
     TmRndvIncomplete,
+    /// Unrecognized native work completion status.
     Unknown(u32),
 }
 
@@ -154,23 +178,41 @@ impl WcStatus {
 /// Work completion opcode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WcOpcode {
+    /// A message SEND completed.
     Send,
+    /// An outbound RDMA WRITE completed.
     RdmaWrite,
+    /// An outbound RDMA READ completed.
     RdmaRead,
+    /// A remote atomic compare-and-swap completed.
     CompSwap,
+    /// A remote atomic fetch-and-add completed.
     FetchAdd,
+    /// A memory window binding completed.
     BindMw,
+    /// A local memory key invalidation completed.
     LocalInv,
+    /// A TCP segmentation offload request completed.
     Tso,
+    /// A remote memory flush operation completed.
     Flush,
+    /// An atomic WRITE completed.
     AtomicWrite,
+    /// A posted receive completed with a message.
     Recv,
+    /// A remote WRITE with immediate data consumed a posted receive.
     RecvRdmaWithImm,
+    /// A tag was added to the matching list.
     TmAdd,
+    /// A tag was removed from the matching list.
     TmDel,
+    /// The tag matching list was synchronized.
     TmSync,
+    /// An incoming message matched a posted tag.
     TmRecv,
+    /// An incoming message did not match a posted tag.
     TmNoTag,
+    /// Unrecognized native completion opcode.
     Unknown(u32),
 }
 

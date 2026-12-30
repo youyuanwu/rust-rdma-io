@@ -19,9 +19,13 @@ struct Record {
 /// zero-byte WRITE at offset zero, without rotating the table slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreditWrite {
+    /// Peer's remote scatter-gather table.
     pub table: RemoteRegion,
+    /// Byte offset into the peer's table, zero for a credit-only update.
     pub offset: usize,
+    /// Encoded descriptor of a reusable receive half, if one is available.
     pub descriptor: Option<[u8; SGE_BYTES]>,
+    /// Raw WRITE_WITH_IMM bits carrying the updated DATA credit limit.
     pub immediate: u32,
 }
 

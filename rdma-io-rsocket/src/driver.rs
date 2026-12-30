@@ -204,6 +204,7 @@ impl RSocketDriver {
         Self::with_mode(RSocketDriverMode::default())
     }
 
+    /// Create a driver and handle using the selected readiness strategy.
     pub fn with_mode(mode: RSocketDriverMode) -> io::Result<(RSocketHandle, Self)> {
         let control = match mode {
             RSocketDriverMode::Blocking => {
@@ -531,10 +532,12 @@ pub struct AsyncRSocketListener {
 }
 
 impl AsyncRSocketListener {
+    /// Return the bound listener address, including the assigned port.
     pub fn local_addr(&self) -> SocketAddr {
         self.local
     }
 
+    /// Wait for one incoming connection and return the stream and peer address.
     pub async fn accept(&mut self) -> io::Result<(AsyncRSocketStream, SocketAddr)> {
         let registration = &self.registration;
         struct Wait<'a>(&'a Registration);
@@ -612,10 +615,12 @@ impl AsyncRSocketStream {
         })
     }
 
+    /// Return the local address captured during connection setup.
     pub fn local_addr(&self) -> SocketAddr {
         self.local
     }
 
+    /// Return the remote address captured during connection setup.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
     }

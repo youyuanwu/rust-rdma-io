@@ -51,7 +51,9 @@ impl StreamAbort {
 /// Connection role, independent of which endpoint finishes writing first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamRole {
+    /// The peer that initiates the connection.
     Connector,
+    /// The peer that accepts the connection.
     Acceptor,
 }
 

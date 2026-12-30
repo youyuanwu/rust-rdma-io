@@ -13,6 +13,7 @@ use tokio::io::unix::AsyncFd;
 /// Register event sources with the application's runtime. This does not
 /// start a task or take ownership of the original descriptor.
 pub trait Reactor: Send + Sync {
+    /// Runtime registration used to wait for file descriptor readiness.
     type Notifier: FdNotifier;
 
     /// Register a nonblocking descriptor. The notifier must own any duplicate

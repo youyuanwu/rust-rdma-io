@@ -14,7 +14,9 @@ use crate::pd::ProtectionDomain;
 /// Memory Window type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MwType {
+    /// Bind through the verbs memory-window bind operation.
     Type1 = 1,
+    /// Bind using a work request and support explicit remote-key invalidation.
     Type2 = 2,
 }
 

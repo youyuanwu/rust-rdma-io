@@ -10,7 +10,9 @@ use crate::{Error, Result};
 /// Dimensions of one local memory registration split into equal-sized slots.
 #[derive(Clone, Copy, Debug)]
 pub struct PoolConfig {
+    /// Capacity of each registered slot in bytes.
     pub buffer_size: usize,
+    /// Number of disjoint slots in the registration.
     pub buffer_count: usize,
 }
 
@@ -113,6 +115,7 @@ pub struct RegisteredBufRanges {
 }
 
 impl RegisteredBufRanges {
+    /// Register `capacity` bytes in `pd` for disjoint range leases.
     pub fn new(pd: &Arc<ProtectionDomain>, capacity: usize) -> Result<Self> {
         Ok(Self {
             storage: RegisteredStorage::single(pd, capacity)?,

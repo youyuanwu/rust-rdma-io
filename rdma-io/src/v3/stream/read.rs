@@ -31,11 +31,14 @@ use driver::Sender;
 /// for the token and FIN. Tag 8 requires upgraded peers on both ends.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadRingConfig {
+    /// Byte capacity of each local payload ring, independent of the notification window.
     pub ring_capacity: usize,
     /// Maximum payload per outbound WRITE (default 4 KiB). Larger writes
     /// are split across multiple stream operations.
     pub max_message_size: usize,
+    /// Bytes kept free in the peer's ring in addition to the one-byte gap.
     pub min_free_threshold: usize,
+    /// Maximum local payload WRITEs in flight, excluding the feedback READ slot.
     pub send_pipeline: usize,
     /// Notification slots advertised to the peer (3 to 65535).
     pub recv_pipeline: usize,

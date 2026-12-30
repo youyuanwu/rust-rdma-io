@@ -27,9 +27,13 @@ const TABLE_BYTES: usize = SLOTS as usize * wire::SGE_BYTES;
 /// byte order, unlike the big-endian CM header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer {
+    /// Initial number of DATA notifications permitted by the peer.
     pub credits: u16,
+    /// Whether the peer expects scatter-gather descriptors in big-endian order.
     pub big_endian: bool,
+    /// Remote table to which updated receive descriptors are written.
     pub table: RemoteRegion,
+    /// First writable half of the peer's receive buffer, advertised during setup.
     pub first_half: RemoteRegion,
 }
 

@@ -20,14 +20,23 @@ bitflags::bitflags! {
     /// Memory access flags for memory registration.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct AccessFlags: u32 {
+        /// Allow the local adapter to write into the region.
         const LOCAL_WRITE = IBV_ACCESS_LOCAL_WRITE;
+        /// Allow peer RDMA WRITEs; also requires `LOCAL_WRITE`.
         const REMOTE_WRITE = IBV_ACCESS_REMOTE_WRITE;
+        /// Allow peer RDMA READs.
         const REMOTE_READ = IBV_ACCESS_REMOTE_READ;
+        /// Allow peer atomic operations; also requires `LOCAL_WRITE`.
         const REMOTE_ATOMIC = IBV_ACCESS_REMOTE_ATOMIC;
+        /// Permit binding a memory window to this region.
         const MW_BIND = IBV_ACCESS_MW_BIND;
+        /// Address the region by offsets from zero instead of virtual addresses.
         const ZERO_BASED = IBV_ACCESS_ZERO_BASED;
+        /// Request on-demand paging of the registered memory.
         const ON_DEMAND = IBV_ACCESS_ON_DEMAND;
+        /// Promise that the region is backed by huge pages for explicit on-demand paging.
         const HUGETLB = IBV_ACCESS_HUGETLB;
+        /// Allow the adapter to relax ordering of incoming writes to this region.
         const RELAXED_ORDERING = IBV_ACCESS_RELAXED_ORDERING;
     }
 }

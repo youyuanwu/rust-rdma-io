@@ -24,7 +24,9 @@ use crate::{Error, Result};
 /// Each sender's buffer size must fit the peer's buffers; no sizes are negotiated.
 #[derive(Clone, Copy, Debug)]
 pub struct SendRecvConfig {
+    /// Registered slots for outstanding outbound messages.
     pub send: PoolConfig,
+    /// Base receive slots before adding repost and shutdown headroom.
     pub recv: PoolConfig,
 }
 
