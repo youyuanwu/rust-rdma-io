@@ -76,6 +76,11 @@ jobs:
           done
         timeout-minutes: 30
 
+      - name: Check public API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings -D missing-docs
+        run: cargo doc --locked --workspace --exclude rdma-io-sys --exclude rdma-io-tests --lib --all-features --no-deps
+
       - name: Doc tests
         run: cargo test --doc --workspace --features tokio
 

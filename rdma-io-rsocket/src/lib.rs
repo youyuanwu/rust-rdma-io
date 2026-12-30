@@ -1,5 +1,7 @@
 //! Experimental byte streams for peers using librdmacm's rsocket protocol.
-//! These are not TCP sockets and do not interoperate with the native v3 streams.
+//! These streams can communicate with `rdma_io::v3::stream::RrsocketStream`
+//! on InfiniBand/RoCE. They cannot communicate with plain TCP, v3 SEND/RECV
+//! or v3 read-ring peers.
 //! For multiple connections, use a recent librdmacm. Server shutdown stalled
 //! with four connections on Ubuntu's 50.0-2ubuntu0.2; upstream 66.0 completed
 //! the same RXE test. Listener teardown still has [backlog limitations](RSocketListener).
@@ -135,6 +137,7 @@ impl RSocketListener {
         Ok(Self { socket })
     }
 
+    /// Query the bound address, including the assigned port when binding to port zero.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.address(false)
     }
@@ -206,6 +209,7 @@ impl RSocketStream {
         }
     }
 
+    /// Open a blocking rsocket connection to the specified RDMA peer.
     pub fn connect(addr: SocketAddr) -> io::Result<Self> {
         let addr = SockAddr::from(addr);
         let socket = Socket::new(&addr)?;
@@ -213,18 +217,22 @@ impl RSocketStream {
         Ok(Self::new(socket))
     }
 
+    /// Query the local end of this connection.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.address(false)
     }
 
+    /// Query the remote end of this connection.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.socket.address(true)
     }
 
+    /// Make reads and writes return `WouldBlock` instead of waiting when enabled.
     pub fn set_nonblocking(&mut self, enabled: bool) -> io::Result<()> {
         self.socket.set_nonblocking(enabled)
     }
 
+    /// Shut down the selected direction or both directions. This call may block.
     pub fn shutdown(&mut self, how: Shutdown) -> io::Result<()> {
         let direction = match how {
             Shutdown::Read => libc::SHUT_RD,

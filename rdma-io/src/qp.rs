@@ -162,6 +162,7 @@ impl Drop for QueuePair {
 }
 
 impl QueuePair {
+    /// Return the identity used by asynchronous events for this live queue pair.
     pub fn id(&self) -> QpId {
         self.inner.id()
     }

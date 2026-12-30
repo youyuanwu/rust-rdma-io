@@ -9,8 +9,11 @@ pub(super) const MAX_DATA: usize = (1 << 29) - 1;
 /// Empty WRITE_WITH_IMM controls. They consume receives, not DATA credits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
+    /// Request full connection closure.
     Disconnect,
+    /// Signal that the connection is still alive without transferring data.
     Keepalive,
+    /// Close the sender's write half while leaving the reverse direction open.
     Shutdown,
 }
 
@@ -26,6 +29,7 @@ impl Control {
     }
 }
 
+/// Wrapping DATA credit limit and indication of an accompanying receive descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Credit {
     pub(super) limit: u16,
@@ -42,12 +46,16 @@ impl Credit {
 /// One ordered notification, validated against the receive completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Message {
+    /// DATA notification carrying the number of bytes written.
     Data(usize),
+    /// Credit update, optionally accompanied by a scatter-gather descriptor.
     Sgl(Credit),
+    /// Zero-length WRITE carrying a connection control message.
     Control(Control),
 }
 
 impl Message {
+    /// Decode the immediate word and validate the reported WRITE length against the message type.
     pub fn decode(event: RecvEvent) -> Result<Self> {
         let RecvEvent::RemoteWrite { len, imm } = event else {
             return Err(Error::ConnectionFault("expected rrsocket WRITE_WITH_IMM"));

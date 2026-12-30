@@ -5,12 +5,19 @@ use rdma_io_sys::*;
 /// QP type enum (typed wrapper over `ibv_qp_type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QpType {
+    /// Reliable connected transport.
     Rc,
+    /// Unreliable connected transport.
     Uc,
+    /// Unreliable datagram transport.
     Ud,
+    /// Extended reliable connection send queue pair.
     XrcSend,
+    /// Extended reliable connection receive queue pair.
     XrcRecv,
+    /// Raw packet queue pair.
     RawPacket,
+    /// Provider-defined queue pair type.
     Driver,
 }
 
@@ -46,13 +53,21 @@ impl QpType {
 /// QP state enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QpState {
+    /// Initial state with no active queues.
     Reset,
+    /// Initialized with local parameters, ready for receive posting.
     Init,
+    /// Ready to receive traffic from the peer.
     Rtr,
+    /// Ready to send and receive traffic.
     Rts,
+    /// Send queue draining or drained.
     Sqd,
+    /// Send queue error state.
     Sqe,
+    /// Error state in which outstanding work is flushed.
     Err,
+    /// Queue pair state not recognized by this wrapper.
     Unknown,
 }
 
@@ -90,10 +105,15 @@ bitflags::bitflags! {
     /// Send flags for work requests.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SendFlags: u32 {
+        /// Wait for prior RDMA READs and atomics on this RC queue before execution.
         const FENCE = IBV_SEND_FENCE;
+        /// Request a completion even when the queue does not signal every send.
         const SIGNALED = IBV_SEND_SIGNALED;
+        /// Mark this operation as solicited for the peer's completion notifications.
         const SOLICITED = IBV_SEND_SOLICITED;
+        /// Copy the payload into the work request during posting.
         const INLINE = IBV_SEND_INLINE;
+        /// Request transmit checksum offload on a supporting device.
         const IP_CSUM = IBV_SEND_IP_CSUM;
     }
 }
@@ -192,12 +212,19 @@ impl RecvWr {
 /// Opcode for send work requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WrOpcode {
+    /// Deliver a message into a posted receive.
     Send,
+    /// Deliver a message with an immediate word on the receive completion.
     SendWithImm(u32),
+    /// Write local data into a remote memory region.
     RdmaWrite,
+    /// Write remote memory and notify the peer through a posted receive.
     RdmaWriteWithImm(u32),
+    /// Read remote memory into a local buffer.
     RdmaRead,
+    /// Atomically compare and conditionally replace a remote word.
     AtomicCmpAndSwp,
+    /// Atomically increment a remote word and fetch its previous value.
     AtomicFetchAndAdd,
     /// Bind a Memory Window to an MR sub-region (Type 2).
     BindMw,

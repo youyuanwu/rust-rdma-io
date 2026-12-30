@@ -11,6 +11,7 @@ pub(super) fn check_capacity(capacity: usize) -> Result<()> {
 
 const READ_TAG: u8 = 8;
 const CONTROL_SIZE: usize = CONTROL_WORDS * size_of::<u32>();
+/// Encoded read-ring setup token length in bytes.
 pub const TOKEN_SIZE: usize = 32;
 
 fn check_grants(ring: RemoteRegion, control: RemoteRegion) -> Result<()> {
@@ -86,10 +87,12 @@ pub struct RingWrite {
 }
 
 impl RingWrite {
+    /// Starting byte offset in the peer's ring.
     pub fn offset(self) -> usize {
         self.offset
     }
 
+    /// Bytes written, or zero for a notification that skips the ring tail.
     pub fn payload_len(self) -> usize {
         self.len
     }

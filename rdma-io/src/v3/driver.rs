@@ -31,6 +31,7 @@ use crate::qp::QpInitAttr;
 use crate::wr::QpType;
 use crate::{Error, Result};
 
+/// How the driver shares completion queues and waits for new completions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CompletionMode {
     /// Dedicated queues per QP. Park on completion notifications when idle.
@@ -72,6 +73,7 @@ pub struct RdmaDriver {
 }
 
 impl RdmaDriver {
+    /// Start configuring a driver with dedicated completion queues by default.
     pub fn builder() -> DriverBuilder<()> {
         DriverBuilder {
             reactor: (),
@@ -96,6 +98,7 @@ pub struct DriverBuilder<R> {
 }
 
 impl<R> DriverBuilder<R> {
+    /// Set the runtime adapter for readiness notifications and timers.
     pub fn reactor<T: Reactor>(self, reactor: T) -> DriverBuilder<T> {
         DriverBuilder {
             reactor,
@@ -105,6 +108,7 @@ impl<R> DriverBuilder<R> {
         }
     }
 
+    /// Select the completion queue layout and polling strategy.
     pub fn completion_mode(mut self, mode: CompletionMode) -> Self {
         self.mode = mode;
         self
@@ -200,7 +204,9 @@ const SETUP_BUDGET: usize = 32;
 /// positive and fit in an `i32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueDepths {
+    /// Send work queue depth or aggregate send completion budget.
     pub send: u32,
+    /// Receive work queue depth or aggregate receive completion budget.
     pub recv: u32,
 }
 
@@ -239,12 +245,14 @@ impl QueueDepths {
 /// By default the caller posts receives explicitly, using default queue depths.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConnectionOptions {
+    /// Work queue entries reserved for this connection.
     pub depths: QueueDepths,
     /// A private receive pool, preposted and replenished by the driver.
     pub receive_pool: Option<PoolConfig>,
 }
 
 impl ConnectionOptions {
+    /// Set both per-connection work queue depths.
     #[must_use]
     pub fn depths(mut self, depths: QueueDepths) -> Self {
         self.depths = depths;
@@ -297,6 +305,7 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Return the listener's bound address, including the port assigned by RDMA CM.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
@@ -326,6 +335,7 @@ impl Listener {
             .map_err(|_| Error::ListenerClosed("accept queue closed"))?
     }
 
+    /// Accept an RC connection with default depths and caller-posted receives.
     pub async fn accept(&self) -> Result<QueuePair> {
         self.accept_with(ConnectionOptions::default()).await
     }
@@ -437,6 +447,7 @@ impl DriverHandle {
         rx.await.map_err(|_| self.setup_error())?
     }
 
+    /// Connect to an RC peer with default depths and caller-posted receives.
     pub async fn connect(&self, addr: SocketAddr) -> Result<QueuePair> {
         self.connect_with(addr, ConnectionOptions::default()).await
     }

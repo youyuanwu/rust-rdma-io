@@ -36,6 +36,7 @@ impl Drop for CompletionQueue {
 }
 
 impl CompletionQueue {
+    /// Return the identity used to match notifications while this queue exists.
     pub fn id(&self) -> CqId {
         CqId(self.inner as usize)
     }

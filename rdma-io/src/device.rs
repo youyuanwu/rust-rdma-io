@@ -110,11 +110,17 @@ impl Device {
 /// Resource identities are only valid while the event is unacknowledged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsyncEvent {
+    /// A fatal error stopped the identified queue pair.
     QpFatal(QpId),
+    /// The queue pair encountered an invalid request.
     QpRequestError(QpId),
+    /// The queue pair encountered an access violation.
     QpAccessError(QpId),
+    /// The identified completion queue failed.
     CqError(CqId),
+    /// The device reported a fatal error affecting the entire context.
     DeviceFatal,
+    /// Native event type without a decoded resource identity.
     Other(u32),
 }
 
@@ -154,10 +160,12 @@ pub struct AsyncEventGuard<'a> {
 }
 
 impl AsyncEventGuard<'_> {
+    /// Inspect the event before acknowledging it and releasing its resource references.
     pub fn event(&self) -> AsyncEvent {
         AsyncEvent::from_raw(&self.raw)
     }
 
+    /// Acknowledge the native event immediately rather than at the end of the scope.
     pub fn ack(self) {
         drop(self);
     }

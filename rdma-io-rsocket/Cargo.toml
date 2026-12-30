@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation.workspace = true
+readme = "README.md"
 description = "Experimental RDMA byte streams over librdmacm rsockets"
 
 [features]

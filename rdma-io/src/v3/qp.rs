@@ -24,13 +24,21 @@ use crate::{Error, Result};
 /// First terminal outcome. This does not establish that DMA has stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseReason {
+    /// The local endpoint requested an orderly close.
     LocalClose,
+    /// The local endpoint requested an abort.
     LocalAbort,
+    /// The peer disconnected through the connection manager.
     PeerDisconnected,
+    /// The connection manager failed during connection handling.
     CmFailure,
+    /// A queue pair fault terminated the connection.
     QpFailure,
+    /// The driver lost a completion queue serving this connection.
     CqFailure,
+    /// A device fault invalidated the connection.
     DeviceFailure,
+    /// The progress driver exited before normal connection termination.
     DriverExited,
 }
 
@@ -108,6 +116,7 @@ impl PreparedQueuePair {
         self.0.capabilities()
     }
 
+    /// Protection domain for registering buffers before establishment.
     pub fn pd(&self) -> &Arc<ProtectionDomain> {
         &self.0.pd
     }
@@ -199,7 +208,9 @@ pub struct QueuePair(Arc<Endpoint>);
 /// Usable operation capacities, including the driver's per-QP budget.
 #[derive(Clone, Copy, Debug)]
 pub struct QpCapabilities {
+    /// Maximum outstanding send-side operations, including READs and atomics.
     pub send_capacity: usize,
+    /// Maximum outstanding receive work requests.
     pub recv_capacity: usize,
     /// Concurrent outbound READs and atomics combined. Zero until established.
     pub read_capacity: usize,
@@ -207,6 +218,7 @@ pub struct QpCapabilities {
     pub atomic_initiator: bool,
     /// Can publish atomic grants on this connection.
     pub atomic_responder: bool,
+    /// Whether the connection supports SEND and WRITE with immediate data.
     pub immediate_data: bool,
 }
 
@@ -325,6 +337,7 @@ impl QueuePair {
         self.0.peer_addr
     }
 
+    /// Query the effective operation limits for this established queue pair.
     pub fn capabilities(&self) -> Result<QpCapabilities> {
         self.0.capabilities()
     }
@@ -593,6 +606,7 @@ impl QueuePair {
         self.0.life.closed().await
     }
 
+    /// Return the first terminal reason if known, without waiting for retirement.
     pub fn close_reason(&self) -> Option<CloseReason> {
         self.0.life.reason.get().copied()
     }

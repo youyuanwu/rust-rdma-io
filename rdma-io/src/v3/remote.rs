@@ -45,8 +45,11 @@ impl Drop for RetiredQp {
 /// Operations the peer may perform on an exported region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteAccess {
+    /// Allow remote READ operations.
     Read,
+    /// Allow remote WRITE operations.
     Write,
+    /// Allow both remote READ and WRITE operations.
     ReadWrite,
     /// Compare-and-swap and fetch-and-add only, not ordinary READ or WRITE.
     Atomic,
@@ -88,18 +91,22 @@ impl RemoteRegion {
         })
     }
 
+    /// Peer-advertised base address, not a local pointer.
     pub fn addr(self) -> u64 {
         self.addr
     }
 
+    /// Remote key to use when posting operations against the registration.
     pub fn rkey(self) -> u32 {
         self.rkey
     }
 
+    /// Length of the advertised range in bytes.
     pub fn capacity(self) -> usize {
         self.capacity
     }
 
+    /// Permissions declared by the peer's protocol.
     pub fn access(self) -> RemoteAccess {
         self.access
     }
@@ -214,10 +221,12 @@ pub struct ExportedWords {
 }
 
 impl ExportedWords {
+    /// Identifier for reclaiming this word registration through its queue pair.
     pub fn id(&self) -> ExportId {
         self.id
     }
 
+    /// Descriptor the peer can use to read the published words.
     pub fn descriptor(&self) -> RemoteRegion {
         self.descriptor
     }
@@ -518,10 +527,12 @@ pub struct SharedExport {
 }
 
 impl SharedExport {
+    /// Identifier for releasing this shared registration through its queue pair.
     pub fn id(&self) -> ExportId {
         self.id
     }
 
+    /// Descriptor the peer can use to write into the published buffer.
     pub fn descriptor(&self) -> RemoteRegion {
         self.descriptor
     }
