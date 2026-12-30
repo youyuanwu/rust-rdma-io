@@ -163,7 +163,7 @@ mod tests {
         let b = pool.try_acquire().unwrap();
         let mut first = Box::pin(pool.acquire());
         let mut cancelled = Box::pin(pool.acquire());
-        let mut last = Box::pin(pool.acquire());
+        let mut last = std::pin::pin!(pool.acquire());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(first.as_mut().poll(&mut cx).is_pending());
         assert!(cancelled.as_mut().poll(&mut cx).is_pending());
@@ -184,7 +184,7 @@ mod tests {
         let pool = SlotPool::new(1);
         let held = pool.try_acquire().unwrap();
         let mut first = Box::pin(pool.acquire());
-        let mut second = Box::pin(pool.acquire());
+        let mut second = std::pin::pin!(pool.acquire());
         let signal = Arc::new(Signal::default());
         let waker = Waker::from(signal.clone());
         let mut cx = Context::from_waker(&waker);
