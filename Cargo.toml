@@ -3,16 +3,17 @@ resolver = "2"
 members = ["rdma-io", "rdma-io-sys", "rdma-io-rsocket", "rdma-io-tests", "rdma-io-tonic"]
 
 package.edition = "2024"
+package.authors = [ "youyuanwu@outlook.com" ]
 package.license = "MIT"
 package.repository = "https://github.com/youyuanwu/rust-rdma-io"
 package.documentation = "https://github.com/youyuanwu/rust-rdma-io"
 
 [workspace.dependencies]
 # Internal crates
-rdma-io-sys = { path = "rdma-io-sys", version = "0.0.1" }
-rdma-io = { path = "rdma-io", version = "0.0.2" }
-rdma-io-rsocket = { path = "rdma-io-rsocket", version = "0.0.1" }
-rdma-io-tonic = { path = "rdma-io-tonic", version = "0.0.2" }
+rdma-io-sys = { path = "rdma-io-sys", version = "0.0.3" }
+rdma-io = { path = "rdma-io", version = "0.0.3" }
+rdma-io-rsocket = { path = "rdma-io-rsocket", version = "0.0.3" }
+rdma-io-tonic = { path = "rdma-io-tonic", version = "0.0.3" }
 
 # Core
 bitflags = "2"
